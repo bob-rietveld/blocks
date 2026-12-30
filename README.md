@@ -37,7 +37,7 @@ This needs a Substance that has the addresses for it ([bob-rietveld/substance#25
 
 R doesn't have to be installed. Blocks runs [webR](https://docs.r-wasm.org/webr/latest/), which is R made for web pages, in a hidden web view. Substance does the same.
 
-- The first run downloads R, and `library()` downloads the packages it needs. For the tidyverse that is about 100 MB in all. They are kept in `~/Library/Caches/local.blood.blocks`, so later runs work without internet.
+- The first run downloads R, and `library()` downloads the packages it needs. For the tidyverse that is about 100 MB in all. They are kept with the pages, in `~/Library/Application Support/Blocks/R`, where a clean-up of the Mac leaves them alone, so later runs work without internet. Once R has run, it starts with Blocks, so the first block doesn't wait for it.
 - After that, tidyverse is there at once. Blocks saves R with your packages already loaded, about 240 MB, and starts from that. It gets R ready as soon as you open a page with an R block.
 - Cmd+Enter runs the block you are in, and Cmd+Shift+Enter runs them all from the top. Blocks on a page share their variables.
 - Stop ends R, so its variables are gone and the page has to run again from the top.
