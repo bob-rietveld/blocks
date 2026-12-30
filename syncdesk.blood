@@ -1,0 +1,387 @@
+/// The window's side of `sync.blood`: when to save, look and fetch, and what the person sees of it.
+namespace blocks
+
+/// Typing has to pause for this long before a page is sent, in ms.
+const REST: i64 = 3_000
+/// How often Substance is asked for a newer version, in ms.
+const EVERY: i64 = 30_000
+
+pub struct Sync {
+    /// The document as Substance last gave it, for the open page. None for a page of this Mac only.
+    pub base: Option<Base> = .None
+    /// The chore that waits to be handed over, and whether one is on its way.
+    pub next: Option<Chore> = .None
+    pub busy: bool = false
+    /// The last edit that was seen, and when; and the edit up to which everything is sent.
+    pub rev: u64 = 0
+    pub since: i64 = 0
+    pub clean: u64 = 0
+    /// How the blocks were written that are on their way, and the edit they are from.
+    pub sent: Map<str, str> = Map.new()
+    pub order: Vec<str> = []
+    pub sent_rev: u64 = 0
+    pub look_at: i64 = 0
+    /// After something went wrong: when to try again.
+    pub try_at: i64 = 0
+    pub say: str = ""
+    /// What the person asked for and is waiting for: publishing, or an answer about replacing.
+    pub publish: bool = false
+    pub waiting: Option<Base> = .None
+    /// Whether this Substance has the addresses this needs, as far as is known.
+    pub old: bool = false
+    /// The list to choose from.
+    pub picking: bool = false
+    pub words: str = ""
+    pub docs: Vec<Doc> = []
+    pub docs_say: str = ""
+    /// Files that couldn't be fetched, so that they aren't asked for all the time.
+    pub lost: Set<str> = Set.new()
+    /// Counts the timer, so that there is one.
+    pub beat: u64 = 0
+}
+
+pub fn docs_id() -> ui.Id { ui.key("root").child("docs").child("panel").child("find") }
+
+priv fn clock_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
+
+/// A name for a new block: the moment it was made and a number.
+pub fn State.seed(mut s: State) needs { std.sys.Clock } { s.ed.seed = "b${std.time.wall_ns() / 1000}" ; s.ed.tidy() }
+
+/// Gets the open page ready to follow its document.
+pub fn State.follow(mut s: State) needs { std.sys.Fs } {
+    let file = s.pages[s.open].file.clone()
+    let old = s.sync.old
+    let (docs, picking) = (s.sync.docs.clone(), false)
+    let (busy, beat) = (s.sync.busy, s.sync.beat)
+    s.sync = Sync { base: if s.sent.doc.is_empty() { .None } else { read_base(s.dir, file) }, old, docs: move docs, picking, busy, beat, rev: s.ed.rev, clean: s.ed.rev }
+    if s.sync.base is .Some(b) {
+        // What was written while there was no connection still has to go.
+        if !changes_of(b, s.ed.blocks).is_empty() { s.sync.clean = 0 }
+        if !s.desk.connected { s.jobs.push(.Desk { want: .Look }) }
+    }
+}
+
+pub fn State.synced(s: State) -> bool { s.sync.base.is_some() }
+
+/// Whether blocks wait for the person to choose.
+pub fn State.torn(s: State) -> bool { for b in s.ed.blocks { if b.clash != 0 { return true } }; false }
+
+/// One look at whether something has to be done. Runs about once a second.
+pub fn State.beat(mut s: State) needs { std.sys.Clock, std.sys.Fs } {
+    let now = clock_ms()
+    if s.ed.rev != s.sync.rev { s.sync.rev = s.ed.rev; s.sync.since = now }
+    let .Some(base) = s.sync.base else { return }
+    if !s.desk.connected || s.sync.busy || s.sync.next.is_some() || s.sync.old || s.desk.step is .Sending && !s.sync.publish || !(s.ai.phase is .Off) || !(s.drag is .None) { return }
+    let file = s.pages[s.open].file.clone()
+    if now < s.sync.try_at { return }
+    if base.may_edit && s.sync.clean != s.ed.rev && (now - s.sync.since >= REST || s.sync.publish) { s.flush(); if s.sync.next.is_some() { return } }
+    if s.sync.publish && s.sync.clean == s.ed.rev {
+        s.sync.publish = false
+        if s.torn() { s.desk.step = .Ready; s.desk.note = "Some blocks were changed both here and in Substance. Choose which ones to keep first."; return }
+        s.sync.next = .Some(.Publish { file: move file, doc: base.doc.clone() })
+        return
+    }
+    let want: Vec<str> = []
+    for b in s.ed.blocks { for id in missing_files(b) { if !s.sync.lost.contains(id) && !want.contains(id) && want.len() < 8 { want.push(id.clone()) } } }
+    if !want.is_empty() { s.sync.next = .Some(.Files { file: move file, dir: s.dir.clone(), doc: base.doc.clone(), ids: move want }); return }
+    if now >= s.sync.look_at { s.sync.look_at = now + EVERY; s.sync.next = .Some(.Look { file: move file, doc: base.doc.clone() }) }
+}
+
+/// Sends what changed since the last time.
+pub fn State.flush(mut s: State) needs { std.sys.Fs } {
+    let .Some(base) = s.sync.base else { return }
+    let c = changes_of(base, s.ed.blocks)
+    if c.is_empty() { s.sync.clean = s.ed.rev; if !s.torn() { s.sync.say = "Saved in Substance" }; return }
+    s.save()
+    s.sync.sent = Map.new()
+    s.sync.order = []
+    for t in tops(s.ed.blocks) {
+        if t.clash == 0 { s.sync.sent.insert(t.id.clone(), t.json.clone()) }
+        if t.clash < 2 { s.sync.order.push(t.id.clone()) }
+    }
+    s.sync.sent_rev = s.ed.rev
+    s.sync.say = "Saving to Substance…"
+    s.sync.next = .Some(.Save { load: Shipment { file: s.pages[s.open].file.clone(), dir: s.dir.clone(), doc: base.doc.clone(), was: base.title.clone(), title: c.title.clone(), changes: c.list.clone(), files: c.files.clone() } })
+}
+
+/// Makes a document of a page that isn't in Substance yet.
+pub fn State.make_doc(mut s: State) needs { std.sys.Fs } {
+    s.sync.base = .Some(Base { doc: "", title: "", version: 0 })
+    if title_of(s.ed.blocks) == "Untitled" && s.ed.blocks[0].text.trim().is_empty() { s.ed.blocks[0] = Block.new(.Title, "Untitled"); s.ed.rev += 1; s.laid = 0 }
+    s.flush()
+}
+
+priv fn State.is_open(s: State, file: str) -> bool { s.open < s.pages.len() && s.pages[s.open].file == file }
+
+/// Takes in what Substance answered.
+pub fn State.take_notice(mut s: State, move n: Notice, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    s.sync.busy = false
+    let now = clock_ms()
+    match move n {
+        .Docs { list } => { s.sync.docs = move list; s.sync.docs_say = if s.sync.docs.is_empty() { "There are no documents in Substance yet." } else { "" } }
+        .Version { file, version } => {
+            let .Some(base) = s.sync.base else { return }
+            if !s.is_open(file) || version == base.version { return }
+            s.sync.next = .Some(.Fetch { file: move file, doc: base.doc.clone() })
+            if s.sync.clean != s.ed.rev { s.sync.say = "A new version is available" }
+        }
+        .Fetched { file, base } => s.take_document(file, base, mut cmds)
+        .Saved { file, receipt } => s.take_receipt(file, receipt)
+        .Files { file, got } => {
+            let files: Map<str, Plot> = Map.new()
+            for p in got { if p.src.is_empty() { let _ = s.sync.lost.insert(p.id.clone()) } else { files.insert(p.id.clone(), p.clone()) } }
+            if !s.is_open(file) || files.is_empty() { return }
+            for b in mut s.ed.blocks { let _ = put_files(mut b, files) }
+            for u in mut s.ed.undo { for b in mut u.blocks { let _ = put_files(mut b, files) } }
+            for p in got { let _ = s.shown.remove(p.src) }
+            s.touch(mut cmds)
+        }
+        .Published { file, url } => {
+            s.desk.step = .Ready
+            if s.is_open(file) {
+                if s.sync.base is .Some(b) { let next = b.clone(); next.article = url.clone(); let _ = write_base(s.dir, file, next); s.sync.base = .Some(move next) }
+                s.sent.article = url.clone()
+                s.sent.article_print = page_print(s.ed.blocks)
+                s.ed.rev += 1
+                s.sync.clean = s.ed.rev
+                s.save()
+            }
+            s.desk.note = "Published. Readers see the page as it is now."
+        }
+        .Refused { why, place, .. } => { s.desk.step = .MayNot; s.desk.note = move why; s.desk.place = move place }
+        .TooOld { file } => {
+            s.sync.old = true
+            s.sync.docs_say = "Opening documents needs a newer Substance than the one that runs now."
+            s.sync.say = ""
+            // A page that was to become a document goes the way it always could.
+            if s.is_open(file) && s.sync.base is .Some(b) && b.doc.is_empty() { s.sync.base = .None }
+            if s.desk.step is .Sending { s.desk.step = .Ready; s.jobs.push(.Desk { want: .Send { overwrite: false, fresh: false } }); s.desk.step = .Sending }
+        }
+        .Gone { file } => {
+            if s.desk.step is .Sending { s.desk.step = .Ready }
+            if !s.is_open(file) { s.sync.docs_say = "That document is gone, or belongs to another account."; return }
+            s.sync.say = "Not found in Substance"
+            s.sync.try_at = now + 600_000
+        }
+        .Failed { file, why, offline } => {
+            s.sync.docs_say = why.clone()
+            s.sync.try_at = now + (if offline { 15_000 } else { 60_000 })
+            if s.is_open(file) { s.sync.say = if offline { "Offline. Saved on this Mac" } else { "Couldn't save to Substance" } }
+            if s.sync.base is .Some(b) && b.doc.is_empty() { s.sync.base = .None }
+            s.sync.publish = false
+            if s.desk.step is .Sending { s.desk.step = .Ready }
+            s.desk.note = move why
+        }
+    }
+}
+
+/// What tells whether a page is still what the readers see.
+pub fn page_print(blocks: [Block]) -> str {
+    let all = blocks[0].text.clone()
+    for t in tops(blocks) { all.push(t.json) }
+    code_print(all)
+}
+
+/// After a change that isn't an edit: lays out again and saves.
+priv fn State.touch(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let clean = s.sync.clean == s.ed.rev
+    s.ed.rev += 1
+    if clean { s.sync.clean = s.ed.rev }
+    s.laid = 0
+    s.save_soon(mut cmds)
+}
+
+/// A document came in: for the open page, for one that waits, or as a new page.
+priv fn State.take_document(mut s: State, file: str, base: Base, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    if file.is_empty() {
+        if !s.can_leave() { return }
+        s.add_page_of(page_of(base))
+        s.sent = Sent { server: s.desk.server.clone(), doc: base.doc.clone(), url: base.url.clone(), article: base.article.clone() }
+        s.pages[s.open].doc = base.doc.clone()
+        s.ed.rev += 1
+        s.save()
+        let _ = write_base(s.dir, s.pages[s.open].file, base)
+        s.follow()
+        s.sync.say = "Saved in Substance"
+        s.sync.clean = s.ed.rev
+        s.sync.picking = false
+        cmds.focus(page_id())
+        return
+    }
+    if !s.is_open(file) { return }
+    let .Some(old) = s.sync.base else {
+        // A page that was sent before there was a way to keep up with its document.
+        s.sync.waiting = .Some(base.clone())
+        s.desk.step = .Conflict
+        if s.sent.print == s.desk.print { s.take_theirs(mut cmds) }
+        return
+    }
+    if !(s.ai.phase is .Off) { s.sync.look_at = 0; return }
+    let clean = s.sync.clean == s.ed.rev
+    s.merge(old, base)
+    let next = base.clone()
+    let _ = write_base(s.dir, file, next)
+    s.sent.article = base.article.clone()
+    s.sync.base = .Some(move next)
+    s.ed.rev += 1
+    s.sync.clean = if clean { s.ed.rev } else { 0 }
+    s.sync.rev = s.ed.rev
+    s.laid = 0
+    s.sync.say = if s.torn() { "Changed here and in Substance" } else if clean { "Updated from Substance" } else { "" }
+    s.save_soon(mut cmds)
+}
+
+/// Brings what changed in Substance into the page, and into the steps that can be undone, so that
+/// undoing something here doesn't undo what somebody else wrote.
+priv fn State.merge(mut s: State, old: Base, new: Base) {
+    let (caret, anchor) = (s.ed.caret, s.ed.anchor)
+    let (at, from) = (s.ed.blocks[caret.block].id.clone(), s.ed.blocks[anchor.block].id.clone())
+    s.ed.blocks = merged(s.ed.blocks, old, new)
+    s.ed.tidy()
+    s.ed.caret = s.ed.clamp(place_of(s.ed.blocks, at, caret))
+    s.ed.anchor = s.ed.clamp(place_of(s.ed.blocks, from, anchor))
+    s.ed.run = .None
+    for u in mut s.ed.undo { u.blocks = calm(merged(u.blocks, old, new)) }
+    for u in mut s.ed.redo { u.blocks = calm(merged(u.blocks, old, new)) }
+}
+
+/// A step to undo has no choices in it: there the page's own text counts.
+priv fn calm(move blocks: Vec<Block>) -> Vec<Block> {
+    let out: Vec<Block> = []
+    for b in blocks { if b.clash == 2 { continue }; let one = b.clone(); one.clash = 0; out.push(move one) }
+    out
+}
+
+priv fn place_of(blocks: [Block], id: str, was: Pos) -> Pos {
+    if !id.is_empty() { for i in 0..blocks.len { if blocks[i].id == id { return Pos { block: i, at: was.at } } } }
+    was
+}
+
+/// Takes the document as it is in Substance, in place of the page.
+pub fn State.take_theirs(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    let kept = std.mem.replace(mut s.sync.waiting, .None)
+    if move kept is .Some(base) {
+        s.ed.keep(.None)
+        s.ed.blocks = page_of(base)
+        s.ed.tidy()
+        s.ed.go(Pos {}, false)
+        s.settle_base(move base)
+        s.sync.clean = s.ed.rev
+        s.desk.step = .Ready
+        s.touch(mut cmds)
+    }
+}
+
+/// Puts the page in Substance in place of the document that is there.
+pub fn State.put_ours(mut s: State) needs { std.sys.Fs } {
+    let kept = std.mem.replace(mut s.sync.waiting, .None)
+    if move kept is .Some(base) { s.settle_base(move base); s.sync.clean = 0; s.flush() }
+}
+
+priv fn State.settle_base(mut s: State, move base: Base) needs { std.sys.Fs } {
+    let _ = write_base(s.dir, s.pages[s.open].file, base)
+    s.pages[s.open].doc = base.doc.clone()
+    s.sync.base = .Some(move base)
+}
+
+priv fn State.take_receipt(mut s: State, file: str, r: Receipt) needs { std.sys.Fs, std.sys.Clock } {
+    if !s.is_open(file) { return }
+    let .Some(old) = s.sync.base else { return }
+    let sent = std.mem.replace(mut s.sync.sent, Map.new())
+    adopt(mut s.ed.blocks, sent, r.saved)
+    s.ed.tidy()
+    // The steps to undo learn the addresses too, or undoing would send the pictures again.
+    for u in mut s.ed.undo { adopt(mut u.blocks, sent, r.saved) }
+    let calm = r.conflicts == 0 && r.from == old.version
+    let next = Base { doc: r.doc.clone(), title: r.title.clone(), version: if calm { r.version } else { r.from }, url: r.url.clone(), article: old.article.clone(), may_edit: true, blocks: after_save(old, s.sync.order, r.saved) }
+    let first = old.doc.is_empty()
+    if first {
+        s.sent = Sent { server: s.desk.server.clone(), doc: r.doc.clone(), url: r.url.clone() }
+        s.desk.step = .Ready
+    }
+    let settled = s.ed.rev == s.sync.sent_rev
+    s.ed.rev += 1
+    s.laid = 0
+    if settled { s.sync.clean = s.ed.rev; s.sync.rev = s.ed.rev }
+    s.settle_base(move next)
+    s.save()
+    s.sync.say = if settled { "Saved in Substance" } else { "" }
+    // Somebody else changed something in between: that has to come here as well.
+    if !calm { s.sync.next = .Some(.Fetch { file: file.clone(), doc: r.doc.clone() }) }
+    else { s.sync.look_at = clock_ms() + EVERY }
+}
+
+/// What to do with a block that was changed here and in Substance.
+@derive(Copy, Eq)
+pub enum Choice { Mine, Theirs, Both }
+
+pub fn State.choose(mut s: State, block: u64, how: Choice, mut cmds: ui.Cmds<Msg>) {
+    if block >= s.ed.blocks.len() || s.ed.blocks[block].clash == 0 { return }
+    s.ed.keep(.None)
+    let all = tops(s.ed.blocks)
+    let id = ""
+    for t in all { if t.from <= block && block < t.to { id = t.id.clone() } }
+    let out: Vec<Block> = [s.ed.blocks[0].clone()]
+    for t in all {
+        for i in t.from..t.to {
+            let b = s.ed.blocks[i].clone()
+            if t.id != id || t.clash == 0 { out.push(move b); continue }
+            let theirs = t.clash == 2
+            if (how is .Mine && theirs) || (how is .Theirs && !theirs) { continue }
+            b.clash = 0
+            if how is .Both && !theirs {
+                b.id = ""
+                if b.col is .Some(c) { b.col = .Some(Col { list: "${c.list}-2", id: "${c.id}-2", width: c.width.clone() }) }
+            }
+            out.push(move b)
+        }
+    }
+    if out.len() == 1 { out.push(Block {}) }
+    s.ed.blocks = move out
+    s.ed.tidy()
+    s.laid = 0
+    if !s.torn() { s.sync.say = "" }
+    s.save_soon(mut cmds)
+}
+
+/// Opens the list of documents.
+pub fn State.open_docs(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if !(s.ai.phase is .Off) || s.key_open || s.desk.open { return }
+    s.menu = .None
+    s.link_open = false
+    s.sync.picking = true
+    s.sync.words = ""
+    s.sync.docs_say = "Looking in Substance…"
+    s.jobs.push(.Desk { want: .List })
+    cmds.focus(docs_id())
+}
+
+/// The documents that fit what is typed.
+pub fn State.found_docs(s: State) -> Vec<Doc> {
+    let w = lower(s.sync.words.trim())
+    [d.clone() for d in s.sync.docs if w.is_empty() || lower("${d.title} ${d.folder}").contains(w)]
+}
+
+/// Opens a document: the page that has it already, or a new one.
+pub fn State.open_doc(mut s: State, id: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    for i in 0..s.pages.len() {
+        if s.pages[i].doc != id { continue }
+        s.sync.picking = false
+        if s.can_leave() { let _ = s.show(i) }
+        cmds.focus(page_id())
+        return
+    }
+    if s.sync.busy || s.sync.next.is_some() { s.sync.docs_say = "One moment…" }
+    s.sync.docs_say = "Opening…"
+    s.sync.next = .Some(.Fetch { file: "", doc: id.clone() })
+}
+
+/// What the bar says about the open page.
+pub fn State.standing_now(s: State) -> str {
+    if !(s.sync.base is .Some(_)) || s.note.starts_with("Couldn't") { return "" }
+    if s.torn() { return "Changed here and in Substance" }
+    if s.sync.base is .Some(b) && !b.may_edit { return "You can read this document" }
+    if !s.desk.connected { return "Saved on this Mac" }
+    if s.sync.clean != s.ed.rev && !s.sync.say.starts_with("Offline") && !s.sync.say.starts_with("Couldn't") && s.sync.say != "A new version is available" { return if s.sync.busy { "Saving to Substance…" } else { "Editing…" } }
+    s.sync.say.clone()
+}

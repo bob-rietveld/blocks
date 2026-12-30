@@ -1,0 +1,601 @@
+/// Blocks as Substance keeps them: ProseMirror's JSON, in and out.
+///
+/// What this app has no place for stays in `attrs` and `extras` as the JSON it came in, so a block
+/// that is read and written again loses nothing.
+namespace blocks
+
+const LOOKS: str = "\"backgroundColor\":\"default\",\"textColor\":\"default\",\"textAlignment\":\"left\""
+/// Stands in what is written for the id of a file that still has to be uploaded.
+const LOCAL: str = "blk-local~"
+
+// --- Settings -----------------------------------------------------------------
+
+priv fn fields_of_json(json: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if json.is_empty() { return out }
+    try {
+        let c = std.json.Cursor.new(json)
+        while c.next_field()? is .Some(f) { out.push((f.key_str()?, std.text.from_utf8_slice(f.value.raw()?)?)) }
+    } catch {
+        std.json.Bad => return []
+        std.Malformed => return []
+    }
+    out
+}
+
+/// A setting of a block, as text; empty when it isn't there.
+pub fn Block.attr(b: Block, name: str) -> str { attr_in(b.attrs, name) }
+
+pub fn attr_in(attrs: str, name: str) -> str {
+    for (k, raw) in fields_of_json(attrs) { if k == name { return plain_of(raw) } }
+    ""
+}
+
+/// JSON as text: what a string holds, nothing for null, and anything else as it is written.
+priv fn plain_of(raw: str) -> str {
+    if raw == "null" { return "" }
+    if !raw.starts_with("\"") { return raw.clone() }
+    std.json.decode<str>(raw) catch { _ => "" }
+}
+
+/// The settings with one of them changed. `raw` is JSON.
+pub fn with_attr(attrs: str, name: str, raw: str) -> str {
+    let out = "{"
+    let there = false
+    for (k, old) in fields_of_json(attrs) {
+        if out.len() > 1 { out.push(",") }
+        let mine = k == name
+        there = there || mine
+        out.push("${std.json.encode(k)}:${if mine { raw } else { old }}")
+    }
+    if !there {
+        if out.len() > 1 { out.push(",") }
+        out.push("${std.json.encode(name)}:$raw")
+    }
+    out.push("}")
+    out
+}
+
+pub fn Block.set_attr(mut b: Block, name: str, value: str) { b.attrs = with_attr(b.attrs, name, std.json.encode(value)) }
+
+/// The settings that any kind of text can have: colours and alignment.
+pub fn look_attrs(attrs: str) -> str {
+    let out = ""
+    for (k, raw) in fields_of_json(attrs) { if k == "backgroundColor" || k == "textColor" || k == "textAlignment" { out = with_attr(out, k, raw) } }
+    out
+}
+
+/// What the settings are when nobody chose any, in the order of Substance's schema.
+priv fn plain_attrs(b: Block) -> str {
+    match b.kind {
+        .Title => ""
+        .Text => "{$LOOKS}"
+        .Bullet => "{$LOOKS}"
+        .Number => "{$LOOKS}"
+        .Toggle => "{$LOOKS}"
+        .Todo => "{$LOOKS,\"checked\":false}"
+        .Quote => "{\"backgroundColor\":\"default\",\"textColor\":\"default\"}"
+        .Code => "{\"language\":\"text\"}"
+        .Divider => ""
+        .Table => "{\"textColor\":\"default\"}"
+        .Image => "{\"textAlignment\":\"left\",\"backgroundColor\":\"default\",\"name\":\"\",\"url\":\"\",\"caption\":\"\"}"
+        .R => "{\"output\":\"\",\"images\":\"\",\"charts\":\"\",\"plotStyle\":\"\",\"status\":\"idle\",\"ranAt\":\"\",\"sentFor\":\"\",\"folded\":false,\"cue\":\"auto\"}"
+        .Math => ""
+        .Diagram => "{\"folded\":false}"
+        .Control => "{\"name\":\"n\",\"label\":\"\",\"kind\":\"slider\",\"min\":10,\"max\":100,\"step\":10,\"options\":\"\",\"value\":\"50\",\"sentFor\":\"\"}"
+        .Part => "{\"kind\":\"note\",\"url\":\"\",\"alt\":\"\",\"look\":\"\",\"height\":0,\"title\":\"\",\"fold\":\"\"}"
+        .Caption => "{\"label\":\"\"}"
+        .Refs => "{\"bibtex\":\"\",\"all\":false}"
+        .Media => if b.src == "video" { "{\"textAlignment\":\"left\",\"backgroundColor\":\"default\",\"name\":\"\",\"url\":\"\",\"caption\":\"\"}" } else { "{\"backgroundColor\":\"default\",\"name\":\"\",\"url\":\"\",\"caption\":\"\"}" }
+        .Dash => "{\"page\":\"\",\"madeFrom\":\"\",\"error\":\"\",\"height\":0,\"width\":\"wide\",\"folded\":false}"
+        .App => ""
+        .Other => ""
+        _ => "{$LOOKS,\"level\":1,\"isToggleable\":false}"
+    }
+}
+
+priv fn type_of(b: Block) -> str {
+    match b.kind {
+        .Bullet => "bulletListItem"
+        .Number => "numberedListItem"
+        .Todo => "checkListItem"
+        .Toggle => "toggleListItem"
+        .Quote => "quote"
+        .Code => "codeBlock"
+        .Divider => "divider"
+        .Table => "table"
+        .Image => "image"
+        .R => "rcode"
+        .Math => "mathBlock"
+        .Diagram => "mermaid"
+        .Control => "control"
+        .Part => "part"
+        .Caption => "caption"
+        .Refs => "references"
+        .Media => if b.src.is_empty() { "file" } else { b.src.clone() }
+        .Dash => "dashboard"
+        _ => if b.kind.is_heading() { "heading" } else { "paragraph" }
+    }
+}
+
+pub fn Kind.level(k: Kind) -> u64 { match k { .H1 => 1, .H2 => 2, .H3 => 3, .H4 => 4, .H5 => 5, .H6 => 6, _ => 0 } }
+priv fn heading_of(level: str) -> Kind { match level { "2" => .H2, "3" => .H3, "4" => .H4, "5" => .H5, "6" => .H6, _ => .H1 } }
+
+// --- Things in a sentence ---------------------------------------------------------
+
+/// A thing that stands in a sentence: what it is, its source, and its settings.
+@derive(Eq, Show)
+pub struct Thing { pub kind: str, pub text: str = "", pub attrs: str = "" }
+
+pub fn thing_of(json: str) -> Thing {
+    let t = Thing { kind: "" }
+    for (k, raw) in fields_of_json(json) {
+        match k {
+            "type" => { t.kind = plain_of(raw) }
+            "attrs" => { t.attrs = raw.clone() }
+            "content" => { t.text = text_of_content(raw) }
+            _ => {}
+        }
+    }
+    if t.kind == "crossref" { t.text = attr_in(t.attrs, "label") }
+    t
+}
+
+priv fn text_of_content(raw: str) -> str {
+    let v = std.json.Value.parse(raw) catch { _ => return "" }
+    let out = ""
+    let i: u64 = 0
+    while v.at_view(i) is .Some(n) {
+        if str_at(n, "type") == "hardBreak" { out.push("\n") } else { out.push(str_at(n, "text")) }
+        i += 1
+    }
+    out
+}
+
+/// The JSON of a thing with another source. What it had besides, such as marks, stays.
+pub fn thing_with(json: str, text: str) -> str {
+    let t = thing_of(json)
+    if t.kind == "crossref" { return with_attr(json, "attrs", with_attr(t.attrs, "label", std.json.encode(text))) }
+    if text.is_empty() { return with_attr(json, "content", "[]") }
+    with_attr(json, "content", "[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]")
+}
+
+pub fn new_thing(kind: str, text: str) -> str {
+    match kind {
+        "crossref" => "{\"type\":\"crossref\",\"attrs\":{\"label\":${std.json.encode(text)},\"numberOnly\":false}}"
+        "rvalue" => "{\"type\":\"rvalue\",\"attrs\":{\"id\":\"\",\"value\":\"\",\"status\":\"idle\",\"error\":\"\",\"evaluated\":\"\",\"sentFor\":\"\",\"ranAt\":\"\"},\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]}"
+        _ => "{\"type\":\"$kind\",\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]}"
+    }
+}
+
+/// How a thing is written in Quarto.
+pub fn object_source(json: str) -> str {
+    let t = thing_of(json)
+    match t.kind {
+        "math" => "$${t.text}$"
+        "rvalue" => "`r ${t.text}`"
+        "footnote" => "^[${t.text}]"
+        "citation" => t.text.clone()
+        "crossref" => "@${t.text}"
+        _ => t.text.clone()
+    }
+}
+
+// --- Reading ------------------------------------------------------------------------
+
+priv fn str_at(v: std.json.Value, name: str) -> str {
+    let .Some(x) = v.get_view(name) else { return "" }
+    x.as_str() ?? ""
+}
+
+/// The blocks in one block of a document. None when it isn't one.
+pub fn read_top(json: str) -> Option<Vec<Block>> {
+    let v = std.json.Value.parse(json) catch { _ => return .None }
+    let out: Vec<Block> = []
+    if str_at(v, "type") != "columnList" { read_own(v, 0, .None, mut out); return .Some(move out) }
+    let list = if v.get_view("attrs") is .Some(a) { str_at(a, "id") } else { "" }
+    let columns = v.get_view("content")
+    let i: u64 = 0
+    while columns is .Some(all) && all.at_view(i) is .Some(column) {
+        i += 1
+        let .Some(a) = column.get_view("attrs") else { return .None }
+        let col = Col { list: list.clone(), id: str_at(a, "id"), width: if a.get_view("width") is .Some(w) { w.encode() } else { "1" } }
+        let inside = column.get_view("content")
+        let k: u64 = 0
+        while inside is .Some(own) && own.at_view(k) is .Some(b) { read_own(b, 0, .Some(col.clone()), mut out); k += 1 }
+        if k == 0 { return .None }
+    }
+    if i < 2 { return .None }
+    .Some(move out)
+}
+
+/// Keeps a block as it is, with all that is in it.
+priv fn keep_whole(v: std.json.Value, kind: Kind, id: str, depth: u64, col: Option<Col>, mut out: Vec<Block>) {
+    out.push(Block { kind, depth, col: col.clone(), id: id.clone(), attrs: v.encode() })
+}
+
+priv fn read_own(v: std.json.Value, depth: u64, col: Option<Col>, mut out: Vec<Block>) {
+    let id = if v.get_view("attrs") is .Some(a) { str_at(a, "id") } else { "" }
+    let .Some(content) = v.get_view("content") else { keep_whole(v, .Other, id, depth, col, mut out); return }
+    let .Some(node) = content.at_view(0) else { keep_whole(v, .Other, id, depth, col, mut out); return }
+    if str_at(v, "type") != "blockContainer" || (depth >= DEEPEST && content.len() > 1) { keep_whole(v, .Other, id, depth, col, mut out); return }
+    let kind = str_at(node, "type")
+    if kind == "app" { keep_whole(v, .App, id, depth, col, mut out); return }
+    let .Some(b) = read_node(node, kind) else { keep_whole(v, .Other, id, depth, col, mut out); return }
+    let one = b.clone()
+    one.id = move id
+    one.depth = depth
+    one.col = col.clone()
+    out.push(move one)
+    if content.at_view(1) is .Some(group) && group.get_view("content") is .Some(nested) {
+        let i: u64 = 0
+        while nested.at_view(i) is .Some(n) { read_own(n, depth + 1, col, mut out); i += 1 }
+    }
+}
+
+priv fn read_node(node: std.json.Value, kind: str) -> Option<Block> {
+    let attrs = if node.get_view("attrs") is .Some(a) { a.encode() } else { "" }
+    let b = Block { attrs: attrs.clone() }
+    match kind {
+        "paragraph" => {}
+        "heading" => { b.kind = heading_of(attr_in(attrs, "level")) }
+        "bulletListItem" => { b.kind = .Bullet }
+        "numberedListItem" => { b.kind = .Number }
+        "checkListItem" => { b.kind = .Todo; b.done = attr_in(attrs, "checked") == "true" }
+        "toggleListItem" => { b.kind = .Toggle }
+        "quote" => { b.kind = .Quote }
+        "codeBlock" => { b.kind = .Code }
+        "rcode" => { b.kind = .R }
+        "mathBlock" => { b.kind = .Math }
+        "mermaid" => { b.kind = .Diagram }
+        "dashboard" => { b.kind = .Dash }
+        "divider" => { b.kind = .Divider; return .Some(move b) }
+        "control" => { b.kind = .Control; return .Some(move b) }
+        "part" => { b.kind = .Part; b.folded = attr_in(attrs, "fold") == "closed" }
+        "caption" => { b.kind = .Caption }
+        "references" => { b = Block.new(.Refs, attr_in(attrs, "bibtex")); b.attrs = move attrs; return .Some(move b) }
+        "image" => {
+            let words = clean(attr_in(attrs, "caption"))
+            b = Block.new(.Image, words)
+            b.wide = shown_wide(attr_in(attrs, "previewWidth"))
+            b.attrs = move attrs
+            return .Some(move b)
+        }
+        "video" => { b.kind = .Media; b.src = "video"; return .Some(move b) }
+        "audio" => { b.kind = .Media; b.src = "audio"; return .Some(move b) }
+        "file" => { b.kind = .Media; b.src = "file"; return .Some(move b) }
+        "table" => return take_table(node, attrs)
+        _ => return .None
+    }
+    if b.kind.is_code() {
+        let code = if node.get_view("content") is .Some(c) { text_of_content(c.encode()) } else { "" }
+        let old = move attrs
+        b = Block.new(b.kind, code)
+        b.attrs = move old
+        if b.kind is .R { b.gave = outcome_in(b) }
+        return .Some(move b)
+    }
+    if node.get_view("content") is .Some(c) { take_inline(c, mut b) }
+    .Some(move b)
+}
+
+/// How much of the page a picture takes, from its width in Substance.
+priv fn shown_wide(width: str) -> u64 {
+    let w = std.num.parse_f64(width) catch { _ => return 100 }
+    if !(w > 0.0) { return 100 }
+    (std.num.clamp((w / 7.0).round(), 10.0, 100.0)).to_u64()
+}
+
+/// Adds the text, styles and things of a paragraph to `b`.
+priv fn take_inline(content: std.json.Value, mut b: Block) {
+    let i: u64 = 0
+    while content.at_view(i) is .Some(n) {
+        i += 1
+        let kind = str_at(n, "type")
+        if kind == "hardBreak" { b.text.push("\n"); b.marks.push(0); continue }
+        if kind != "text" { b.add_object(n.encode()); continue }
+        let mark: u32 = 0
+        let more = ""
+        if n.get_view("marks") is .Some(marks) {
+            let k: u64 = 0
+            while marks.at_view(k) is .Some(m) {
+                k += 1
+                match str_at(m, "type") {
+                    "bold" => { mark = mark | BOLD }
+                    "italic" => { mark = mark | ITALIC }
+                    "underline" => { mark = mark | UNDERLINE }
+                    "strike" => { mark = mark | STRIKE }
+                    "code" => { mark = mark | CODE }
+                    "link" => { mark = mark | b.link_to(if m.get_view("attrs") is .Some(a) { str_at(a, "href") } else { "" }) }
+                    _ => { if !more.is_empty() { more.push(",") }; more.push(m.encode()) }
+                }
+            }
+        }
+        if !more.is_empty() { mark = mark | b.extra_to("[$more]") }
+        let words = clean(str_at(n, "text")).replace(OBJECT, " ")
+        b.text.push(words)
+        for _ in 0..words.len() { b.marks.push(mark) }
+    }
+}
+
+priv fn take_table(node: std.json.Value, attrs: str) -> Option<Block> {
+    let rows: Vec<Vec<Block>> = []
+    let shape = "["
+    let wide: u64 = 0
+    let content = node.get_view("content")
+    let r: u64 = 0
+    while content is .Some(all) && all.at_view(r) is .Some(row) {
+        r += 1
+        let own: Vec<Block> = []
+        if shape.len() > 1 { shape.push(",") }
+        shape.push("[")
+        let cells = row.get_view("content")
+        let c: u64 = 0
+        while cells is .Some(list) && list.at_view(c) is .Some(cell) {
+            let look = if cell.get_view("attrs") is .Some(a) { a.encode() } else { "{}" }
+            // A cell over more than one column or row has no place here.
+            for span in ["colspan", "rowspan"] { let n = attr_in(look, span); if !n.is_empty() && n != "1" { return .None } }
+            if c > 0 { shape.push(",") }
+            shape.push("{\"type\":${std.json.encode(str_at(cell, "type"))},\"attrs\":$look}")
+            c += 1
+            let b = Block {}
+            let lines = cell.get_view("content")
+            let k: u64 = 0
+            while lines is .Some(ls) && ls.at_view(k) is .Some(line) {
+                if k > 0 { b.text.push("\n"); b.marks.push(0) }
+                if line.get_view("content") is .Some(words) { take_inline(words, mut b) }
+                k += 1
+            }
+            own.push(move b)
+        }
+        shape.push("]")
+        if c == 0 || (wide != 0 && c != wide) || c > MOST_COLUMNS { return .None }
+        wide = c
+        rows.push(move own)
+    }
+    if rows.is_empty() { return .None }
+    let b = table_of(rows)
+    b.attrs = with_attr(attrs, "_cells", "$shape]")
+    .Some(move b)
+}
+
+/// What a block's code gave in Substance, or on another computer.
+priv fn outcome_in(b: Block) -> Option<Outcome> {
+    let (output, images, charts, status, made_for) = (b.attr("output"), b.attr("images"), b.attr("charts"), b.attr("status"), b.attr("sentFor"))
+    let ran = status == "done" || status == "error"
+    if output.is_empty() && images.is_empty() && charts.is_empty() && !ran { return .None }
+    let fits = if made_for.is_empty() { ran } else { made_for == code_print(b.text) }
+    let g = Outcome { code: if fits { b.text.clone() } else { "" }, text: clean_output(output), failed: status == "error", at: b.attr("ranAt") }
+    for id in std.json.decode<Vec<str>>(images) catch { _ => [] } { g.plots.push(Plot { src: "", w: 0, h: 0, id: id.clone() }) }
+    if g.plots.is_empty() && !charts.is_empty() && g.text.is_empty() { g.text = "! This chart can be pointed at in Substance. Run the code to see it here." }
+    .Some(move g)
+}
+
+priv fn clean_output(text: str) -> str { text.replace("\r\n", "\n") }
+
+/// What tells for which code a result is: the start of its SHA-256.
+pub fn code_print(code: str) -> str { std.enc.hex_str(std.crypto.sha256(code))[0..32].clone() }
+
+// --- Writing --------------------------------------------------------------------------
+
+/// The settings of a block as Substance wants them: those it has, over the plain ones.
+priv fn full_attrs(b: Block) -> str {
+    let out = plain_attrs(b)
+    for (k, raw) in fields_of_json(b.attrs) { if !k.starts_with("_") { out = with_attr(out, k, raw) } }
+    match b.kind {
+        .Todo => { out = with_attr(out, "checked", if b.done { "true" } else { "false" }) }
+        .Refs => { out = with_attr(out, "bibtex", std.json.encode(b.text)) }
+        .Image => {
+            out = with_attr(out, "caption", std.json.encode(b.text))
+            if b.attr("url").is_empty() && !b.src.is_empty() { out = with_attr(out, "url", "\"upload:$LOCAL${b.src}~\"") }
+            let width = b.attr("previewWidth")
+            if shown_wide(width) != b.wide { out = with_attr(out, "previewWidth", if b.wide >= 100 { "null" } else { "${b.wide * 7}" }) }
+        }
+        .R => { out = r_attrs(b, out) }
+        _ => { if b.kind.is_heading() { out = with_attr(out, "level", "${b.kind.level()}") } }
+    }
+    out
+}
+
+priv fn put_text(mut attrs: str, name: str, value: str) { attrs = with_attr(attrs, name, std.json.encode(value)) }
+
+priv fn r_attrs(b: Block, attrs: str) -> str {
+    let out = attrs.clone()
+    let .Some(g) = b.gave else {
+        for name in ["output", "images", "charts", "plotStyle", "ranAt", "sentFor"] { put_text(mut out, name, "") }
+        put_text(mut out, "status", "idle")
+        return out
+    }
+    if !g.ours && !b.attr("status").is_empty() {
+        // What Substance made stays its own. Once the code is changed it says for which code it was.
+        if g.code != b.text && !g.code.is_empty() && b.attr("sentFor").is_empty() { put_text(mut out, "sentFor", code_print(g.code)) }
+        return out
+    }
+    let plots: Vec<str> = [if p.id.is_empty() { "$LOCAL${p.src}~" } else { p.id.clone() } for p in g.plots]
+    put_text(mut out, "output", g.text)
+    put_text(mut out, "images", if plots.is_empty() { "" } else { std.json.encode(plots) })
+    put_text(mut out, "charts", "")
+    put_text(mut out, "plotStyle", "")
+    put_text(mut out, "status", if g.failed { "error" } else { "done" })
+    put_text(mut out, "ranAt", g.at)
+    put_text(mut out, "sentFor", code_print(g.code))
+    out
+}
+
+/// The text of `b` as ProseMirror's inline nodes.
+priv fn write_inline_nodes(b: Block, from: u64, to: u64) -> str {
+    let out = ""
+    let i = from
+    while i < to {
+        if !out.is_empty() { out.push(",") }
+        if b.is_object(i) { out.push(b.extra(b.marks[i])); i += 3; continue }
+        if b.text.byte(i) == '\n' { out.push("{\"type\":\"hardBreak\"}"); i += 1; continue }
+        let end = i
+        while end < to && b.marks[end] == b.marks[i] && b.text.byte(end) != '\n' && !b.is_object(end) { end += 1 }
+        let m = b.marks[i]
+        let marks = ""
+        let code = (m & CODE) != 0
+        if code { add_mark(mut marks, "{\"type\":\"code\"}") }
+        else {
+            let styles: [(u32, str); 4] = [(BOLD, "bold"), (ITALIC, "italic"), (UNDERLINE, "underline"), (STRIKE, "strike")]
+            for (bit, name) in styles { if (m & bit) != 0 { add_mark(mut marks, "{\"type\":\"$name\"}") } }
+            let url = b.url_of(m)
+            if !url.is_empty() { add_mark(mut marks, "{\"type\":\"link\",\"attrs\":{\"href\":${std.json.encode(url)}}}") }
+        }
+        let extra = b.extra(m)
+        if extra.starts_with("[") {
+            let list = std.json.Value.parse(extra) catch { _ => .Null }
+            let k: u64 = 0
+            while list.at_view(k) is .Some(x) {
+                let kind = str_at(x, "type")
+                if !code || kind == "comment" || kind == "insertion" || kind == "deletion" || kind == "modification" { add_mark(mut marks, x.encode()) }
+                k += 1
+            }
+        }
+        out.push("{\"type\":\"text\",${if marks.is_empty() { "" } else { "\"marks\":[$marks]," }}\"text\":${std.json.encode(b.text[i..end].clone())}}")
+        i = end
+    }
+    out
+}
+
+priv fn add_mark(mut marks: str, json: str) { if !marks.is_empty() { marks.push(",") }; marks.push(json) }
+
+priv fn write_table_rows(b: Block) -> str {
+    let out = ""
+    let shape = std.json.Value.parse(raw_attr(b.attrs, "_cells")) catch { _ => .Null }
+    let row: u64 = 0
+    for c in b.cells() {
+        if c.col == 0 {
+            if c.row > 0 { out.push("]},") }
+            out.push("{\"type\":\"tableRow\",\"content\":[")
+            row = c.row
+        } else { out.push(",") }
+        // A new row or column looks like the one before it.
+        let kind = if row == 0 && shape.is_null() { "tableHeader" } else { "tableCell" }
+        let look = "{\"textColor\":\"default\",\"backgroundColor\":\"default\",\"textAlignment\":\"left\",\"colspan\":1,\"rowspan\":1,\"colwidth\":null}"
+        let near = std.num.min(row, std.num.max(shape.len(), 1) - 1)
+        if shape.at_view(near) is .Some(own) && own.at_view(std.num.min(c.col, std.num.max(own.len(), 1) - 1)) is .Some(one) {
+            kind = str_at(one, "type")
+            if one.get_view("attrs") is .Some(a) { look = a.encode() }
+        }
+        let words = write_inline_nodes(b, c.from, c.to)
+        out.push("{\"type\":\"$kind\",\"attrs\":$look,\"content\":[{\"type\":\"tableParagraph\"${if words.is_empty() { "" } else { ",\"content\":[$words]" }}}]}")
+    }
+    out.push("]}")
+    out
+}
+
+pub fn raw_attr(attrs: str, name: str) -> str {
+    for (k, raw) in fields_of_json(attrs) { if k == name { return raw.clone() } }
+    ""
+}
+
+priv fn write_node(b: Block) -> str {
+    let content = if b.kind is .Table { write_table_rows(b) }
+        else if b.kind is .Refs || b.kind is .Image || b.kind.is_bare() || b.text.is_empty() { "" }
+        else if b.kind.is_code() { "{\"type\":\"text\",\"text\":${std.json.encode(b.text)}}" }
+        else { write_inline_nodes(b, 0, b.text.len()) }
+    let attrs = full_attrs(b)
+    "{\"type\":\"${type_of(b)}\"${if attrs.is_empty() || attrs == "{}" { "" } else { ",\"attrs\":$attrs" }}${if content.is_empty() { "" } else { ",\"content\":[$content]" }}}"
+}
+
+/// Blocks `from..to` with those nested under them, all at `depth` or deeper.
+priv fn write_group(blocks: [Block], from: u64, to: u64) -> str {
+    let out = ""
+    let i = from
+    while i < to {
+        let b = blocks[i]
+        let end = i + 1
+        while end < to && blocks[end].depth > b.depth { end += 1 }
+        if !out.is_empty() { out.push(",") }
+        if b.kind is .Other || b.kind is .App {
+            let attrs = raw_attr(b.attrs, "attrs")
+            out.push(if attr_in(attrs, "id") == b.id { b.attrs.clone() } else { with_attr(b.attrs, "attrs", with_attr(attrs, "id", std.json.encode(b.id))) })
+            // Nothing can be put in it here, so what was moved under it goes after it.
+            if end > i + 1 { out.push(","); out.push(write_group(blocks, i + 1, end)) }
+        } else {
+            out.push("{\"type\":\"blockContainer\",\"attrs\":{\"id\":${std.json.encode(b.id)}},\"content\":[${write_node(b)}")
+            if end > i + 1 { out.push(",{\"type\":\"blockGroup\",\"content\":[${write_group(blocks, i + 1, end)}]}") }
+            out.push("]}")
+        }
+        i = end
+    }
+    out
+}
+
+/// One block of the document with all that is in it: blocks `from..to` here.
+@derive(Eq, Show)
+pub struct Top { pub id: str, pub from: u64, pub to: u64, pub clash: u64, pub json: str }
+
+/// Where each block of the document starts and ends here. The title isn't one of them.
+pub fn spans(blocks: [Block]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = 1
+    while i < blocks.len {
+        let end = i + 1
+        if blocks[i].col is .Some(c) { while end < blocks.len && blocks[end].col is .Some(d) && d.list == c.list { end += 1 } }
+        else { while end < blocks.len && blocks[end].depth > 0 && blocks[end].col is .None { end += 1 } }
+        out.push((i, end))
+        i = end
+    }
+    out
+}
+
+pub fn tops(blocks: [Block]) -> Vec<Top> {
+    let out: Vec<Top> = []
+    for (from, to) in spans(blocks) {
+        let first = blocks[from]
+        let .Some(c) = first.col else { out.push(Top { id: first.id.clone(), from, to, clash: first.clash, json: write_group(blocks, from, to) }); continue }
+        let columns = ""
+        let i = from
+        while i < to {
+            let .Some(own) = blocks[i].col else { break }
+            let end = i
+            while end < to && blocks[end].col is .Some(d) && d.id == own.id { end += 1 }
+            if !columns.is_empty() { columns.push(",") }
+            columns.push("{\"type\":\"column\",\"attrs\":{\"id\":${std.json.encode(own.id)},\"width\":${own.width}},\"content\":[${write_group(blocks, i, end)}]}")
+            i = end
+        }
+        out.push(Top { id: c.list.clone(), from, to, clash: first.clash, json: "{\"type\":\"columnList\",\"attrs\":{\"id\":${std.json.encode(c.list)}},\"content\":[$columns]}" })
+    }
+    out
+}
+
+/// A block of the document the way this app writes it, to compare with what is on the page.
+pub fn settled_json(json: str) -> str {
+    let .Some(blocks) = read_top(json) else { return json.clone() }
+    let page: Vec<Block> = [Block.new(.Title, "")]
+    for b in blocks { page.push(b.clone()) }
+    let all = tops(page)
+    if all.len() == 1 { all[0].json.clone() } else { json.clone() }
+}
+
+/// The files on this Mac that a block's JSON still waits for.
+pub fn waiting_files(json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = json.split(LOCAL)
+    for i in 1..parts.len() {
+        let end = parts[i].find("~") catch { _ => continue }
+        let name = parts[i][0..end].clone()
+        if is_picture_name(name) && !out.contains(name) { out.push(move name) }
+    }
+    out
+}
+
+pub fn with_file(json: str, name: str, id: str) -> str { json.replace("$LOCAL$name~", id) }
+
+/// The id in Substance of the file at an address, which ends in it.
+pub fn file_id(url: str) -> str {
+    let at = url.find("#") catch { _ => return "" }
+    let id = url[(at + 1)..url.len()]
+    for i in 0..id.len() { if !is_alnum(id.byte(i)) || id.byte(i) >= 128 { return "" } }
+    id.clone()
+}
+
+pub fn Block.media_name(b: Block) -> str {
+    let name = b.attr("name")
+    if !name.is_empty() { return name }
+    let said = b.attr("caption")
+    if !said.is_empty() { return said }
+    match b.src { "video" => "Video", "audio" => "Sound", _ => "File" }
+}

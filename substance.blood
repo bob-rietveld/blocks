@@ -39,6 +39,8 @@ pub enum Errand {
     Connect { server: str }
     Send { login: Login, parcel: Parcel }
     Leave { login: Login }
+    /// Work about the documents themselves; see `sync.blood`.
+    Do { login: Login, chore: Chore }
 }
 
 pub enum Word {
@@ -56,6 +58,7 @@ pub enum Word {
     Gone
     MayNotPublish { why: str, place: str }
     Sent { file: str, sent: Sent, note: str }
+    Note { notice: Notice }
 }
 
 pub enum Trouble { Stopped, SignedOut, Said { why: str } }
@@ -432,6 +435,11 @@ priv fn run_errand(e: Errand, news: std.sync.Channel<Word>, stop: std.sync.Chann
             .Leave { login } => {
                 let _ = post_form(login.revoke_url, [("token", if login.refresh.is_empty() { login.access.clone() } else { login.refresh.clone() }), ("client_id", login.client.clone())])
                 .Stopped
+            }
+            .Do { login, chore } => {
+                let own = login.clone()
+                let n = do_chore(mut own, chore, news)?
+                .Note { notice: move n }
             }
         }
     } catch {

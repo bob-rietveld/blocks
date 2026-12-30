@@ -1,0 +1,494 @@
+/// Documents of Substance kept as pages here: what changed on either side, and how the two become one.
+///
+/// Substance keeps the document. This Mac keeps the page, and beside it, in the folder `substance`,
+/// the document as Substance last gave it. What differs between those two is what still has to be sent.
+namespace blocks
+
+/// One block of a document as Substance has it. `print` is Substance's name for this very text.
+@derive(Eq, Show, std.Json)
+pub struct Kept { pub id: str, pub print: str, pub block: str }
+
+@derive(Eq, Show, std.Json)
+pub struct Base {
+    pub doc: str
+    pub title: str
+    pub version: u64
+    pub url: str = ""
+    pub article: str = ""
+    pub may_edit: bool = true
+    pub blocks: Vec<Kept> = []
+}
+
+/// A document in the list.
+@derive(Eq, Show)
+pub struct Doc { pub id: str, pub title: str, pub folder: str, pub url: str, pub may_edit: bool, pub changed: i64 }
+
+/// What is sent: the changes as JSON, and the blocks they are about as they were written.
+pub struct Changes { pub list: Vec<str> = [], pub files: Vec<str> = [], pub title: str = "" }
+
+pub fn Changes.is_empty(c: Changes) -> bool { c.list.is_empty() && c.title.is_empty() }
+
+fn base_path(dir: str, file: str) -> str { "$dir/substance/$file" }
+
+pub fn read_base(dir: str, file: str) -> Option<Base> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(base_path(dir, file)) catch { _ => return .None }
+    .Some(std.json.decode<Base>(text) catch { _ => return .None })
+}
+
+pub fn write_base(dir: str, file: str, base: Base) -> bool needs { std.sys.Fs } {
+    let ok = true
+    std.sys.Fs.make_dir_all("$dir/substance") catch { _ => { ok = false } }
+    std.sys.Fs.write_atomic(base_path(dir, file), std.json.encode(base)) catch { _ => { ok = false } }
+    ok
+}
+
+/// A document as a page.
+pub fn page_of(base: Base) -> Vec<Block> {
+    let out: Vec<Block> = [Block.new(.Title, clean(base.title).replace("\n", " "))]
+    for k in base.blocks { for b in read_top(k.block) ?? [] { out.push(b.clone()) } }
+    if out.len() == 1 { out.push(Block {}) }
+    out
+}
+
+/// The place of each block of the document, by its id.
+priv fn places(blocks: [Kept]) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for i in 0..blocks.len { out.insert(blocks[i].id.clone(), i) }
+    out
+}
+
+/// Which of `order` can stay where they are when it is put in this order: the longest row of places
+/// that goes up.
+pub fn staying(order: [u64]) -> Set<u64> {
+    let best: Vec<u64> = []
+    let from: Vec<Option<u64>> = []
+    let (top, at): (u64, Option<u64>) = (0, .None)
+    for i in 0..order.len {
+        let (n, prev): (u64, Option<u64>) = (1, .None)
+        for k in 0..i { if order[k] < order[i] && best[k] + 1 > n { n = best[k] + 1; prev = .Some(k) } }
+        best.push(n)
+        from.push(prev)
+        if n > top { top = n; at = .Some(i) }
+    }
+    let out: Set<u64> = Set.new()
+    while at is .Some(i) { let _ = out.insert(order[i]); at = from[i] }
+    out
+}
+
+/// What has to be sent to make the document what the page is. Blocks that wait for a choice are left out.
+pub fn changes_of(base: Base, blocks: [Block]) -> Changes {
+    let out = Changes {}
+    let title = blocks[0].text.trim()
+    if title != base.title.trim() { out.title = title.clone() }
+    let all = tops(blocks)
+    let known = places(base.blocks)
+    let here: Set<str> = Set.new()
+    let order: Vec<u64> = []
+    for t in all { let _ = here.insert(t.id.clone()); if t.clash == 0 && known.lookup(t.id) is .Some(k) { order.push(k) } }
+    let stay = staying(order)
+    for k in base.blocks { if !here.contains(k.id) { out.list.push(removal(k)) } }
+    // The blocks before the one at hand, and the new ones among them that go in together.
+    let row: Vec<str> = []
+    let fresh: Vec<str> = []
+    let start: u64 = 0
+    let inserts: Vec<str> = []
+    for t in all {
+        let old: Option<u64> = if t.clash == 0 { known.lookup(t.id) } else { .None }
+        let moved = old is .Some(k) && !stay.contains(k)
+        if t.clash != 0 || (old.is_some() && !moved) {
+            if !fresh.is_empty() { inserts.push(insertion(row, start, fresh)); fresh.clear() }
+            if t.clash < 2 { row.push(t.id.clone()) }
+            if old is .Some(k) && settled_json(base.blocks[k].block) != t.json {
+                out.list.push("{\"do\":\"replace\",\"id\":${std.json.encode(t.id)},\"print\":${std.json.encode(base.blocks[k].print)},\"block\":${t.json}}")
+                out.wait_for(t.json)
+            }
+            continue
+        }
+        if old is .Some(k) { out.list.push(removal(base.blocks[k])) }
+        if fresh.is_empty() { start = row.len() }
+        fresh.push(t.json.clone())
+        row.push(t.id.clone())
+        out.wait_for(t.json)
+    }
+    if !fresh.is_empty() { inserts.push(insertion(row, start, fresh)) }
+    for x in inserts { out.list.push(x.clone()) }
+    out
+}
+
+priv fn Changes.wait_for(mut c: Changes, json: str) { for f in waiting_files(json) { if !c.files.contains(f) { c.files.push(f.clone()) } } }
+
+priv fn removal(k: Kept) -> str { "{\"do\":\"remove\",\"id\":${std.json.encode(k.id)},\"print\":${std.json.encode(k.print)}}" }
+
+/// New blocks, and what they come after: the nearest block first, in case that one is gone.
+priv fn insertion(row: [str], start: u64, fresh: [str]) -> str {
+    let after: Vec<str> = []
+    for back in 0..std.num.min(start, 40) { after.push(row[start - 1 - back].clone()) }
+    let list = ""
+    for f in fresh { if !list.is_empty() { list.push(",") }; list.push(f) }
+    "{\"do\":\"insert\",\"after\":${std.json.encode(after)},\"blocks\":[$list]}"
+}
+
+// --- Two versions of one page ----------------------------------------------------
+
+struct Piece { id: str, blocks: Vec<Block> }
+
+priv fn piece_of(k: Kept, clash: u64) -> Piece {
+    let own = read_top(k.block) ?? []
+    for b in mut own { b.clash = clash }
+    Piece { id: k.id.clone(), blocks: move own }
+}
+
+/// The page with what changed in Substance between `old` and `new`. What only changed here stays, and
+/// where both changed the same block both are there, marked, until somebody chooses.
+pub fn merged(blocks: [Block], old: Base, new: Base) -> Vec<Block> {
+    let was = places(old.blocks)
+    let now = places(new.blocks)
+    let all = tops(blocks)
+    let out: Vec<Piece> = []
+    let here: Set<str> = Set.new()
+    for t in all {
+        if t.clash == 2 { continue }
+        let _ = here.insert(t.id.clone())
+        let mine: Vec<Block> = [blocks[i].clone() for i in t.from..t.to]
+        let before = was.lookup(t.id)
+        let after = now.lookup(t.id)
+        let .Some(n) = after else {
+            // Deleted there. What was changed here since isn't thrown away with it.
+            let same = before is .Some(k) && settled_json(old.blocks[k].block) == t.json
+            if same && t.clash == 0 { continue }
+            if before.is_some() || t.clash != 0 { for b in mut mine { b.clash = 3 } }
+            out.push(Piece { id: t.id.clone(), blocks: move mine })
+            continue
+        }
+        let theirs = new.blocks[n]
+        let still = before is .Some(k) && old.blocks[k].print == theirs.print
+        if still && t.clash == 0 { out.push(Piece { id: t.id.clone(), blocks: move mine }); continue }
+        let there = settled_json(theirs.block)
+        let untouched = t.clash == 0 && before is .Some(k) && settled_json(old.blocks[k].block) == t.json
+        if there == t.json || untouched { out.push(piece_of(theirs, 0)); continue }
+        for b in mut mine { b.clash = 1 }
+        out.push(Piece { id: t.id.clone(), blocks: move mine })
+        out.push(piece_of(theirs, 2))
+    }
+    // What is new there goes after the block it follows. What was deleted here comes back only when
+    // somebody wrote in it since.
+    for i in 0..new.blocks.len() {
+        let k = new.blocks[i]
+        if here.contains(k.id) { continue }
+        if was.lookup(k.id) is .Some(o) && old.blocks[o].print == k.print { continue }
+        let at: u64 = 0
+        let back = i
+        while back > 0 {
+            back -= 1
+            let found = false
+            for j in 0..out.len() { if out[j].id == new.blocks[back].id { at = j + 1; found = true } }
+            if found { break }
+        }
+        let _ = here.insert(k.id.clone())
+        out.insert(at, piece_of(k, 0)) catch { _ => {} }
+    }
+    if moved_there(old, new) && !moved_here(all, old) { out = in_order(out, new) }
+    let page: Vec<Block> = [blocks[0].clone()]
+    let title = new.title.trim()
+    if title != old.title.trim() && blocks[0].text.trim() == old.title.trim() { page = [Block.new(.Title, clean(title).replace("\n", " "))] }
+    for p in out { for b in p.blocks { page.push(b.clone()) } }
+    if page.len() == 1 { page.push(Block {}) }
+    carry(blocks, mut page)
+    page
+}
+
+priv fn moved_there(old: Base, new: Base) -> bool {
+    let was = places(old.blocks)
+    let last: u64 = 0
+    for k in new.blocks { if was.lookup(k.id) is .Some(at) { if at < last { return true }; last = at } }
+    false
+}
+
+priv fn moved_here(all: [Top], old: Base) -> bool {
+    let was = places(old.blocks)
+    let last: u64 = 0
+    for t in all { if was.lookup(t.id) is .Some(at) { if at < last { return true }; last = at } }
+    false
+}
+
+/// The pieces in the order of the document. One that is only here stays after the one before it.
+priv fn in_order(pieces: [Piece], new: Base) -> Vec<Piece> {
+    let now = places(new.blocks)
+    let out: Vec<Piece> = []
+    let i: u64 = 0
+    while i < pieces.len && !now.contains(pieces[i].id) { out.push(pieces[i].clone()); i += 1 }
+    for k in new.blocks {
+        for j in 0..pieces.len {
+            if pieces[j].id != k.id || (j > 0 && pieces[j - 1].id == k.id) { continue }
+            out.push(pieces[j].clone())
+            let next = j + 1
+            while next < pieces.len && (pieces[next].id == k.id || !now.contains(pieces[next].id)) { out.push(pieces[next].clone()); next += 1 }
+        }
+    }
+    out
+}
+
+/// Gives blocks that came in anew what only this Mac knows: files, what is folded, and what runs.
+priv fn carry(old: [Block], mut new: Vec<Block>) {
+    let files: Map<str, Plot> = Map.new()
+    let at: Map<str, u64> = Map.new()
+    for i in 0..old.len {
+        if !old[i].id.is_empty() { at.insert(old[i].id.clone(), i) }
+        for p in known_files(old[i]) { files.insert(p.id.clone(), p.clone()) }
+    }
+    for b in mut new {
+        let _ = put_files(mut b, files)
+        if b.id.is_empty() { continue }
+        if at.lookup(b.id) is .Some(i) {
+            let o = old[i]
+            if b.kind == o.kind { b.folded = o.folded; if b.kind is .R && b.text == o.text { b.job = o.job } }
+        }
+    }
+}
+
+/// The files of Substance that a block shows and that are on this Mac.
+pub fn known_files(b: Block) -> Vec<Plot> {
+    let out: Vec<Plot> = []
+    if b.kind is .Image && !b.src.is_empty() { let id = file_id(b.attr("url")); if !id.is_empty() { out.push(Plot { src: b.src.clone(), w: b.px_w, h: b.px_h, id: move id }) } }
+    if b.gave is .Some(g) { for p in g.plots { if !p.id.is_empty() && !p.src.is_empty() { out.push(p.clone()) } } }
+    out
+}
+
+/// The files of Substance that a block shows and that aren't here yet.
+pub fn missing_files(b: Block) -> Vec<str> {
+    let out: Vec<str> = []
+    if b.kind is .Image && b.src.is_empty() { let id = file_id(b.attr("url")); if !id.is_empty() { out.push(move id) } }
+    if b.gave is .Some(g) { for p in g.plots { if !p.id.is_empty() && p.src.is_empty() { out.push(p.id.clone()) } } }
+    out
+}
+
+pub fn put_files(mut b: Block, files: Map<str, Plot>) -> bool {
+    let new = false
+    if b.kind is .Image && b.src.is_empty() {
+        if files.lookup(file_id(b.attr("url"))) is .Some(p) { b.src = p.src.clone(); b.px_w = p.w; b.px_h = p.h; new = true }
+    }
+    if b.gave is .Some(g) {
+        let own = g.clone()
+        for p in mut own.plots { if p.src.is_empty() { if files.lookup(p.id) is .Some(f) { p.src = f.src.clone(); p.w = f.w; p.h = f.h; new = true } } }
+        b.gave = .Some(move own)
+    }
+    new
+}
+
+/// Takes over what Substance made of blocks that were sent: the addresses of pictures, and settings.
+/// `sent` is how each block was written. A block that was changed since only gets the addresses.
+pub fn adopt(mut blocks: Vec<Block>, sent: Map<str, str>, saved: [Kept]) {
+    let made: Map<str, Block> = Map.new()
+    let whole: Set<str> = Set.new()
+    for k in saved { for b in read_top(k.block) ?? [] { if !b.id.is_empty() { made.insert(b.id.clone(), b.clone()) } } }
+    for t in tops(blocks) {
+        if t.clash != 0 { continue }
+        let same = sent.lookup(t.id) is .Some(was) && was == t.json
+        for i in t.from..t.to {
+            let .Some(m) = made.lookup(blocks[i].id) else { continue }
+            if m.kind != blocks[i].kind { continue }
+            if same && !(m.kind is .Other || m.kind is .App) { blocks[i].attrs = m.attrs.clone(); if m.extras.len() == blocks[i].extras.len() && m.text == blocks[i].text { blocks[i].extras = m.extras.clone() } }
+            else if m.kind is .Image && blocks[i].attr("url").is_empty() { blocks[i].set_attr("url", m.attr("url")) }
+            if blocks[i].gave is .Some(g) && m.gave is .Some(n) && g.plots.len() == n.plots.len() {
+                let own = g.clone()
+                for p in 0..own.plots.len() { if own.plots[p].id.is_empty() { own.plots[p].id = n.plots[p].id.clone() } }
+                blocks[i].gave = .Some(move own)
+            }
+        }
+        if same { let _ = whole.insert(t.id.clone()) }
+    }
+    // Where Substance keeps something in another way than it was sent, its way counts.
+    let all = tops(blocks)
+    for back in 0..all.len() {
+        let t = all[all.len() - 1 - back]
+        if !whole.contains(t.id) { continue }
+        for k in saved {
+            if k.id != t.id || settled_json(k.block) == t.json { continue }
+            let own = read_top(k.block) ?? []
+            if own.is_empty() { break }
+            let old: Vec<Block> = [blocks[i].clone() for i in t.from..t.to]
+            carry(old, mut own)
+            for _ in t.from..t.to { let _ = blocks.remove(t.from) catch { _ => Block {} } }
+            for i in 0..own.len() { blocks.insert(t.from + i, own[i].clone()) catch { _ => {} } }
+            break
+        }
+    }
+}
+
+/// What the document is after a save that nobody came between: `order` is that of the page.
+pub fn after_save(base: Base, order: [str], saved: [Kept]) -> Vec<Kept> {
+    let old = places(base.blocks)
+    let new = places(saved)
+    let out: Vec<Kept> = []
+    for id in order {
+        if new.lookup(id) is .Some(i) { out.push(saved[i].clone()) } else if old.lookup(id) is .Some(i) { out.push(base.blocks[i].clone()) }
+    }
+    out
+}
+
+// --- Talking to Substance -----------------------------------------------------------
+
+/// A save on its way. Without a `doc` it makes a new document.
+pub struct Shipment { pub file: str, pub dir: str, pub doc: str, pub was: str, pub title: str, pub changes: Vec<str>, pub files: Vec<str> }
+
+/// What Substance answered to a save.
+@derive(Eq, Show)
+pub struct Receipt { pub doc: str, pub url: str, pub title: str, pub from: u64, pub version: u64, pub saved: Vec<Kept>, pub conflicts: u64 }
+
+/// Work about documents. One goes at a time.
+pub enum Chore {
+    List
+    /// Asks which version there is.
+    Look { file: str, doc: str }
+    Fetch { file: str, doc: str }
+    Save { load: Shipment }
+    Files { file: str, dir: str, doc: str, ids: Vec<str> }
+    Publish { file: str, doc: str }
+}
+
+pub enum Notice {
+    Docs { list: Vec<Doc> }
+    Version { file: str, version: u64 }
+    Fetched { file: str, base: Base }
+    Saved { file: str, receipt: Receipt }
+    /// A file that came in. One without a name can't be shown.
+    Files { file: str, got: Vec<Plot> }
+    Published { file: str, url: str }
+    Refused { file: str, why: str, place: str }
+    /// This Substance can't do this yet.
+    TooOld { file: str }
+    Gone { file: str }
+    Failed { file: str, why: str, offline: bool }
+}
+
+priv fn Chore.file(c: Chore) -> str {
+    match c { .List => "", .Look { file, .. } => file.clone(), .Fetch { file, .. } => file.clone(), .Save { load } => load.file.clone(), .Files { file, .. } => file.clone(), .Publish { file, .. } => file.clone() }
+}
+
+/// Asks Substance something, with a sign-in that still works.
+priv fn inquire(mut login: Login, path: str, body: str, news: std.sync.Channel<Word>) -> Answer needs { std.sys.Process, std.sys.Clock } fails { Trouble } {
+    login = renewed(login, false, news)?
+    let at = "${login.server}/blocks/$path"
+    let a = fetch(at, login.access, .Text { kind: "application/json", text: body.clone() })
+    if a.status == 401 {
+        login = renewed(login, true, news)?
+        a = fetch(at, login.access, .Text { kind: "application/json", text: body.clone() })
+        if a.status == 401 { fail .SignedOut }
+    }
+    a
+}
+
+priv fn id_body(doc: str) -> str { "{\"documentId\":${std.json.encode(doc)}}" }
+
+priv fn kept_list(move c: std.json.Cursor) -> Vec<Kept> fails { std.json.Bad } {
+    let out: Vec<Kept> = []
+    while c.next_elem()? is .Some(k) { out.push(Kept { id: k.str_or("id", "")?, print: k.str_or("print", "")?, block: k.str_or("block", "")? }) }
+    out
+}
+
+pub fn read_docs(json: str) -> Vec<Doc> {
+    let out: Vec<Doc> = []
+    try {
+        let list = std.json.Cursor.new(json).field("documents")?
+        while list.next_elem()? is .Some(d) {
+            out.push(Doc { id: d.str_or("id", "")?, title: d.str_or("title", "")?, folder: d.opt_str("folder")? ?? "", url: d.str_or("url", "")?, may_edit: d.bool_or("mayEdit", false)?, changed: d.f64_or("changedAt", 0.0)?.to_i64() })
+        }
+    } catch { std.json.Bad => {} }
+    out
+}
+
+pub fn read_document(json: str) -> Option<Base> {
+    try {
+        let c = std.json.Cursor.new(json)
+        .Some(Base { doc: c.str_or("id", "")?, title: c.str_or("title", "")?, version: c.u64_or("version", 0)?, url: c.str_or("url", "")?, article: c.opt_str("article")? ?? "", may_edit: c.bool_or("mayEdit", false)?, blocks: kept_list(c.field("blocks")?)? })
+    } catch { std.json.Bad => .None }
+}
+
+pub fn read_receipt(json: str) -> Option<Receipt> {
+    try {
+        let c = std.json.Cursor.new(json)
+        let hits: u64 = 0
+        let list = c.field("conflicts")?
+        while list.next_elem()? is .Some(_) { hits += 1 }
+        .Some(Receipt { doc: c.str_or("id", "")?, url: c.str_or("url", "")?, title: c.str_or("title", "")?, from: c.u64_or("from", 0)?, version: c.u64_or("version", 0)?, saved: kept_list(c.field("saved")?)?, conflicts: hits })
+    } catch { std.json.Bad => .None }
+}
+
+pub fn save_body(p: Shipment, ids: [str]) -> str {
+    let list = ""
+    for c in p.changes {
+        let one = c.clone()
+        for i in 0..std.num.min(p.files.len(), ids.len) { one = with_file(one, p.files[i], ids[i]) }
+        if !list.is_empty() { list.push(",") }
+        list.push(one)
+    }
+    let title = if p.title.is_empty() { "" } else { "\"title\":{\"was\":${std.json.encode(p.was)},\"now\":${std.json.encode(p.title)}}," }
+    "{\"documentId\":${if p.doc.is_empty() { "null" } else { std.json.encode(p.doc) }},$title\"changes\":[$list],\"files\":${std.json.encode(ids.to_vec())}}"
+}
+
+/// Does one chore. `login` is renewed on the way when it has to be.
+pub fn do_chore(mut login: Login, c: Chore, news: std.sync.Channel<Word>) -> Notice needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let file = c.file()
+    let a = match c {
+        .List => inquire(mut login, "documents", "{}", news)?
+        .Look { doc, .. } => inquire(mut login, "version", id_body(doc), news)?
+        .Fetch { doc, .. } => inquire(mut login, "read", id_body(doc), news)?
+        .Publish { doc, .. } => inquire(mut login, "publish", id_body(doc), news)?
+        .Files { dir, doc, ids, .. } => {
+            login = renewed(login, false, news)?
+            let got: Vec<Plot> = []
+            for id in ids { got.push(bring_file(login, dir, doc, id)) }
+            return .Files { file: move file, got: move got }
+        }
+        .Save { load } => {
+            login = renewed(login, false, news)?
+            let ids: Vec<str> = []
+            for name in load.files { ids.push(upload(login, load.dir, name)?) }
+            inquire(mut login, "save", save_body(load, ids), news)?
+        }
+    }
+    let why = text_in(a.body, "error")
+    if a.status == 404 { return if why.is_empty() { .TooOld { file: move file } } else { .Gone { file: move file } } }
+    if a.status != 200 { return .Failed { file: move file, why: said(a), offline: a.status == 0 } }
+    let odd = "Substance gave an answer that Blocks can't read."
+    match c {
+        .List => .Docs { list: read_docs(a.body) }
+        .Look { .. } => .Version { file: move file, version: number_in(a.body, "version").to_u64() }
+        .Fetch { .. } => if read_document(a.body) is .Some(base) { .Fetched { file: move file, base: base.clone() } } else { .Failed { file: move file, why: move odd, offline: false } }
+        .Save { .. } => if read_receipt(a.body) is .Some(r) { .Saved { file: move file, receipt: r.clone() } } else { .Failed { file: move file, why: move odd, offline: false } }
+        .Publish { .. } => {
+            let problem = text_in(a.body, "problem")
+            if !problem.is_empty() { .Refused { file: move file, why: move problem, place: if text_in(a.body, "signIn").is_empty() { "settings#publishing" } else { "settings#ai/permissions" } } }
+            else { .Published { file: move file, url: text_in(a.body, "url") } }
+        }
+        .Files { .. } => .Files { file: move file, got: [] }
+    }
+}
+
+/// Fetches one file of a document into the `images` folder. The answer has no name when that failed.
+priv fn bring_file(login: Login, dir: str, doc: str, id: str) -> Plot needs { std.sys.Process, std.sys.Fs } {
+    let none = Plot { src: "", w: 0, h: 0, id: id.clone() }
+    std.sys.Fs.make_dir_all("$dir/images") catch { _ => return none }
+    let part = "$dir/images/.coming"
+    let body = "{\"documentId\":${std.json.encode(doc)},\"fileId\":${std.json.encode(id)}}"
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.args = ["-q", "-K", "-"]
+    let settings = "${fetch_config("${login.server}/blocks/file", login.access, .Text { kind: "application/json", text: move body })}output = ${curl_quote(part)}\nmax-filesize = 60000000\n"
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { _ => return none }
+    let sent = true
+    child.write_all(settings) catch { _ => { sent = false } }
+    child.close_stdin()
+    let all = std.bytes.Bytes.new()
+    while sent {
+        let ended = false
+        let n = child.read_stdout_within(mut all, 200_000_000) catch { e => { ended = !(e.kind is .TimedOut); 1 } }
+        if n == 0 || ended { break }
+    }
+    child.abort()
+    let status = answer_of(all.to_str() catch { _ => "" }).status
+    let bytes = read_file(part) ?? []
+    std.sys.Fs.remove(part) catch { _ => {} }
+    if status != 200 || bytes.is_empty() { return none }
+    let .Some(kept) = keep_file(dir, bytes, "") else { return none }
+    Plot { src: kept.src.clone(), w: kept.w, h: kept.h, id: id.clone() }
+}
