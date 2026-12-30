@@ -1,4 +1,4 @@
-<img src="docs/logo.png" width="128" alt="Blocks logo: a letter B made of three blocks">
+<img src="docs/logo.png" width="128" alt="Blocks logo: a red drop made of three stacked blocks, with an orange sun in it">
 
 # Blocks
 
