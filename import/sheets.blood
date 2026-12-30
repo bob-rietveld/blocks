@@ -1,0 +1,310 @@
+/// Excel workbooks.
+namespace blocks.importer
+
+/// How a cell's number is shown.
+priv struct Shape { date: bool = false, time: bool = false, percent: bool = false, commas: bool = false, places: Option<u64> = .None, front: str = "", back: str = "" }
+
+pub fn read_book(a: zip.Archive) -> Doc fails { Error } {
+    let main = first_of(rels_of(a, ""), "officeDocument")
+    if main.is_empty() { main = "xl/workbook.xml" }
+    let t = xml_of(part(a, main))
+    let rels = rels_of(a, main)
+    let list = t.find(0, "sheets")
+    if list == 0 { fail .Malformed { what: "there is no list of sheets" } }
+    let old_days = t.attr(t.find(0, "workbookPr"), "date1904")
+    let from_1904 = old_days == "1" || old_days == "true"
+    let shared: Vec<str> = []
+    let st = xml_of(part(a, first_of(rels, "sharedStrings")))
+    for s in st.all(0, "si") { shared.push(shown_text(st, s)) }
+    let shapes = shapes_of(xml_of(part(a, first_of(rels, "styles"))))
+    let d = Doc {}
+    let hidden: u64 = 0
+    let sheets = t.all(list, "sheet")
+    for s in sheets {
+        if t.attr(s, "state").contains("idden") { hidden += 1; continue }
+        let path = target(rels, t.attr(s, "r:id"))
+        let bytes = part(a, path)
+        if bytes.is_empty() { continue }
+        if sheets.len() > 1 { d.blocks.push(blocks.Block.new(.H2, blocks.clean(t.attr(s, "name")))) }
+        d.sheet(text_of(bytes), shared, shapes, from_1904, rels_of(a, path))
+        // Pictures that lie on the sheet.
+        let own = rels_of(a, path)
+        let art = first_of(own, "drawing")
+        if art.is_empty() { continue }
+        let dt = xml_of(part(a, art))
+        let to = rels_of(a, art)
+        for p in dt.all(0, "pic") {
+            let pic = part(a, target(to, dt.attr(dt.find(p, "blip"), "embed")))
+            if !pic.is_empty() { let b = d.picture(move pic, dt.attr(dt.find(p, "cNvPr"), "descr")); d.blocks.push(move b) }
+        }
+    }
+    if hidden > 0 { d.blocks.push(blocks.Block.new(.Text, if hidden == 1 { "One hidden sheet was left out." } else { "$hidden hidden sheets were left out." })) }
+    d
+}
+
+/// The text of a cell, without the small readings above Japanese words.
+priv fn shown_text(t: Tree, n: u64) -> str {
+    let out = ""
+    for k in t.nodes[n].kids {
+        if t.nodes[k].name == "t" { out.push(t.words(k)) }
+        if t.nodes[k].name == "r" { out.push(t.words(t.kid(k, "t"))) }
+    }
+    out
+}
+
+/// `BC12` as a column and a row, from 0.
+priv fn place_of(name: str) -> (u64, u64) {
+    let col: u64 = 0
+    let row: u64 = 0
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c >= 'A' && c <= 'Z' && col < 100_000 { col = col * 26 + (c - 'A').to_u64() + 1 }
+        if c >= '0' && c <= '9' && row < 100_000_000 { row = row * 10 + (c - '0').to_u64() }
+    }
+    (std.num.max(col, 1) - 1, std.num.max(row, 1) - 1)
+}
+
+priv struct Spot { row: u64, col: u64, text: str }
+
+/// Reads a sheet tag by tag, since it can have a million cells.
+priv fn Doc.sheet(mut d: Doc, text: str, shared: [str], shapes: [Shape], from_1904: bool, rels: [Rel]) {
+    let spots: Vec<Spot> = []
+    let links: Vec<(u64, u64, str)> = []
+    let p = Puller {}
+    let row: u64 = 0
+    let next: u64 = 0
+    let at: (u64, u64) = (0, 0)
+    let kind = ""
+    let style: u64 = 0
+    let value = ""
+    let reading = false
+    let is_first = true
+    let first: u64 = 0
+    let last: u64 = 0
+    let lines: u64 = 0
+    loop {
+        match p.next(text) {
+            .End => break
+            .Text { text } => { if reading { value.push(text) } }
+            .Open { name, attrs, closed } => {
+                if name == "row" {
+                    row = std.num.max(whole(attr_in(attrs, "r")), if is_first { 1 } else { row + 2 }) - 1
+                    is_first = false
+                    next = 0
+                } else if name == "c" {
+                    let r = attr_in(attrs, "r")
+                    at = if r.is_empty() { (next, row) } else { place_of(r) }
+                    next = at.0 + 1
+                    kind = attr_in(attrs, "t")
+                    style = whole(attr_in(attrs, "s"))
+                    value = ""
+                } else if (name == "v" || name == "t") && !closed { reading = true } else if name == "rPh" { reading = false } else if name == "hyperlink" {
+                    let to = blocks.web_address(target(rels, attr_in(attrs, "r:id")))
+                    if !to.is_empty() { let (c, r) = place_of(attr_in(attrs, "ref").split(":")[0]); links.push((r, c, to)) }
+                }
+            }
+            .Close { name } => {
+                if name == "v" || name == "t" { reading = false }
+                if name == "c" && !value.is_empty() {
+                    let shown = match kind {
+                        "s" => { let i = whole(value); if i < shared.len { shared[i].clone() } else { "" } }
+                        "b" => if value == "1" { "TRUE" } else { "FALSE" }
+                        "" => number_text(value, shapes, style, from_1904)
+                        "n" => number_text(value, shapes, style, from_1904)
+                        _ => value.clone()
+                    }
+                    if !shown.trim().is_empty() {
+                        if spots.is_empty() { first = at.1 }
+                        if spots.is_empty() || at.1 != last { lines += 1 }
+                        last = at.1
+                        // More rows than the page shows are counted, not kept.
+                        if at.1 >= first && at.1 - first <= MOST_ROWS { spots.push(Spot { row: at.1, col: at.0, text: move shown }) }
+                    }
+                }
+            }
+        }
+    }
+    if spots.is_empty() { return }
+    let left = spots[0].col
+    let right = left
+    for s in spots { left = std.num.min(left, s.col); right = std.num.max(right, s.col) }
+    // One more than the most, so that the table says it was cut.
+    let wide = std.num.min(right - left + 1, blocks.MOST_COLUMNS + 1)
+    let rows: Vec<Vec<blocks.Block>> = []
+    for s in spots {
+        while rows.len() <= s.row - first { rows.push([]) }
+        let c = s.col - left
+        if c >= wide { continue }
+        let line = s.row - first
+        while rows[line].len() <= c { rows[line].push(blocks.Block {}) }
+        let url = ""
+        for l in links { if l.0 == s.row && l.1 == s.col { url = l.2.clone() } }
+        let one = blocks.Block {}
+        one.add(blocks.clean(s.text), 0, url)
+        rows[line][c] = move one
+    }
+    let cut = last - first + 1 > MOST_ROWS && lines > MOST_ROWS / 2
+    if cut { while rows.len() > MOST_ROWS { let _ = try rows.pop() } }
+    d.table(move rows)
+    if cut { d.blocks.push(blocks.Block.new(.Text, "Only the first $MOST_ROWS rows are here; the sheet goes on to row ${last + 1}.")) }
+}
+
+priv fn attr_in(attrs: [Attr], name: str) -> str { for a in attrs { if a.name == name { return a.value.clone() } }; "" }
+
+priv fn shapes_of(t: Tree) -> Vec<Shape> {
+    let own: Vec<(u64, str)> = []
+    for f in t.all(0, "numFmt") { own.push((whole(t.attr(f, "numFmtId")), t.attr(f, "formatCode"))) }
+    let out: Vec<Shape> = []
+    let list = t.find(0, "cellXfs")
+    if list == 0 { return out }
+    for x in t.all(list, "xf") {
+        let id = whole(t.attr(x, "numFmtId"))
+        let code = ""
+        for o in own { if o.0 == id { code = o.1.clone() } }
+        if code.is_empty() {
+            code = match id {
+                1 => "0"
+                2 => "0.00"
+                3 => "#,##0"
+                4 => "#,##0.00"
+                9 => "0%"
+                10 => "0.00%"
+                _ => if (id >= 14 && id <= 17) || (id >= 27 && id <= 31) { "yyyy-mm-dd" } else if (id >= 18 && id <= 21) || (id >= 45 && id <= 47) { "hh:mm:ss" } else if id == 22 { "yyyy-mm-dd hh:mm" } else { "" }
+            }
+        }
+        out.push(shape_of(code))
+    }
+    out
+}
+
+/// Reads a format such as `"€" #,##0.00` or `d mmm yyyy`.
+priv fn shape_of(code: str) -> Shape {
+    let s = Shape {}
+    let i: u64 = 0
+    let digits = false
+    let dot = false
+    let places: u64 = 0
+    while i < code.len() {
+        let c = code.byte(i)
+        if c == ';' { break }
+        if c == '"' {
+            let end = code.find_from("\"", i + 1) catch { _ => code.len() }
+            let said = code[(i + 1)..end].clone()
+            if digits { s.back.push(said) } else { s.front.push(said) }
+            i = end + 1
+            continue
+        }
+        if c == '[' {
+            let end = code.find_from("]", i) catch { _ => code.len() }
+            let inside = code[(i + 1)..end].clone()
+            if inside.starts_with("$") {
+                // `[$€-413]` has the sign and then the language.
+                let said = inside[1..inside.len()].clone()
+                let sign = said.split("-")[0].clone()
+                if digits { s.back.push(sign) } else { s.front.push(sign) }
+            }
+            if inside == "h" || inside == "hh" || inside == "mm" || inside == "ss" { s.time = true }
+            i = end + 1
+            continue
+        }
+        if c == '\\' || c == '_' || c == '*' { i += 2; continue }
+        if c == '$' && !digits { s.front.push("$") }
+        if c == '0' || c == '#' || c == '?' { digits = true; if dot { places += 1 } }
+        if c == '.' { dot = true }
+        if c == ',' && digits { s.commas = true }
+        if c == '%' { s.percent = true }
+        if c == 'y' || c == 'Y' || c == 'd' || c == 'D' { s.date = true }
+        if c == 'h' || c == 'H' || c == 's' { s.time = true }
+        if c == 'm' && !digits && !s.time && !code.contains("h") && !code.contains("s") { s.date = true }
+        i += 1
+    }
+    if digits && !s.date && !s.time { s.places = .Some(places) }
+    if code == "General" || code == "@" { return Shape {} }
+    s
+}
+
+/// `x` with `places` digits after the point.
+pub fn fixed(x: f64, places: u64, commas: bool) -> str {
+    let minus = x < 0.0
+    let v = if minus { -x } else { x }
+    if !(v < 1.0e17) { return "$x" }
+    let scale: f64 = 1.0
+    let n = places
+    while n > 0 && v * scale * 10.0 < 9.0e17 { scale = scale * 10.0; n -= 1 }
+    let all = (v * scale + 0.5).to_u64()
+    let unit = scale.to_u64()
+    let left = "${all / unit}"
+    let out = if minus && all > 0 { "-" } else { "" }
+    for i in 0..left.len() {
+        if commas && i > 0 && (left.len() - i) % 3 == 0 { out.push(",") }
+        out.push(left[i..(i + 1)])
+    }
+    if places > n {
+        let tail = "${all % unit}"
+        out.push(".")
+        for _ in tail.len()..(places - n) { out.push("0") }
+        out.push(tail)
+    }
+    out
+}
+
+/// A number with up to 15 digits and no zeros at the end, as a cell without a format shows it.
+priv fn plain(raw: str) -> str {
+    if raw.len() < 16 && !raw.contains("E") && !raw.contains("e") { return raw.clone() }
+    let x = std.num.parse_f64(raw) catch { _ => return raw.clone() }
+    let v = if x < 0.0 { -x } else { x }
+    if v >= 1.0e15 || (v < 1.0e-9 && v > 0.0) { return raw.clone() }
+    let whole_digits: u64 = 1
+    let top: f64 = 10.0
+    while v >= top { top = top * 10.0; whole_digits += 1 }
+    let out = fixed(x, 15 - whole_digits, false)
+    if out.contains(".") {
+        let end = out.len()
+        while end > 0 && out.byte(end - 1) == '0' { end -= 1 }
+        if end > 0 && out.byte(end - 1) == '.' { end -= 1 }
+        return out[0..end].clone()
+    }
+    out
+}
+
+priv fn number_text(raw: str, shapes: [Shape], style: u64, from_1904: bool) -> str {
+    if style >= shapes.len { return plain(raw) }
+    let s = shapes[style]
+    let x = std.num.parse_f64(raw) catch { _ => return raw.clone() }
+    if (s.date || s.time) && x >= 0.0 && x < 2_958_466.0 { return moment(x, s.date, s.time, from_1904) }
+    if s.percent { return "${fixed(x * 100.0, s.places ?? 0, s.commas)}%" }
+    if s.places is .Some(n) { return "${s.front}${fixed(x, std.num.min(n, 12), s.commas)}${s.back}" }
+    plain(raw)
+}
+
+/// A day counted from the start of 1900 (or 1904), as `2026-03-01` and `14:30`.
+priv fn moment(x: f64, date: bool, time: bool, from_1904: bool) -> str {
+    let all = (x * 86400.0 + 0.5).to_u64()
+    let day = all / 86400
+    let secs = all % 86400
+    let out = ""
+    if date {
+        // Excel thinks 1900 had a 29 February, so days before March 1900 are one off.
+        let n = day + if from_1904 { 1462 } else if day < 60 { 1 } else { 0 }
+        // Days since 1 March of the year 0, which is 693,899 days before 30 December 1899.
+        let z = n + 693_899
+        let era = z / 146_097
+        let doe = z % 146_097
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+        let mp = (5 * doy + 2) / 153
+        let dd = doy - (153 * mp + 2) / 5 + 1
+        let mm = if mp < 10 { mp + 3 } else { mp - 9 }
+        let yy = yoe + era * 400 + if mm <= 2 { 1 } else { 0 }
+        out.push("$yy-${two(mm)}-${two(dd)}")
+    }
+    if time && (secs > 0 || !date) {
+        if date { out.push(" ") }
+        let hours = secs / 3600 + if date { 0 } else { day * 24 }
+        out.push("${two(hours)}:${two(secs / 60 % 60)}")
+        if secs % 60 != 0 { out.push(":${two(secs % 60)}") }
+    }
+    out
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }

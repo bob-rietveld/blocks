@@ -1,0 +1,353 @@
+/// Reads documents of many kinds into the blocks of a page. Modelled on Firecrawl's anydoc: one
+/// reader for each format, all of them filling the same document.
+///
+/// Nothing here opens a file or goes on the web. The bytes come in, and blocks and pictures come out.
+namespace blocks.importer
+
+pub enum Format { Docx, Pptx, Xlsx, Odt, Ods, Odp, Epub, Rtf, Html, Markdown, Text, Csv, Pdf }
+
+@derive(Eq, Show)
+pub enum Error {
+    /// Not a kind of document this reads.
+    Unsupported { what: str }
+    Encrypted
+    Malformed { what: str }
+    TooLarge
+    /// A PDF of scanned pages: pictures of text, without text.
+    NeedsOcr
+}
+
+/// What a person can be told about it.
+pub fn Error.words(e: Error) -> str {
+    match e {
+        .Unsupported { what } => what.clone()
+        .Encrypted => "it is protected with a password"
+        .Malformed { what } => "it seems damaged ($what)"
+        .TooLarge => "it is too large"
+        .NeedsOcr => "it only has pictures of text, or text in fonts that can't be read"
+    }
+}
+
+/// A document. Picture blocks have `#` and a place in `pictures` as their `src`, or a path beside the
+/// document when the document only names it.
+pub struct Doc {
+    pub title: str = ""
+    pub blocks: Vec<blocks.Block> = []
+    pub pictures: Vec<Vec<u8>> = []
+    /// Notes at the foot, in the order they are asked for.
+    pub notes: Vec<blocks.Block> = []
+}
+
+pub const MOST_ROWS: u64 = 1000
+pub const DEEPEST: u64 = 200
+
+/// The endings of files this reads, for the panel that asks for one.
+pub const ENDINGS: [str; 26] = ["docx", "docm", "dotx", "pptx", "pptm", "ppsx", "xlsx", "xlsm", "odt", "ods", "odp", "epub", "rtf", "html", "htm", "xhtml", "md", "markdown", "txt", "text", "csv", "tsv", "pdf", "ott", "log", "mkd"]
+
+priv fn ending_of(name: str) -> str {
+    let parts = name.split("/")
+    let last = parts[parts.len() - 1].split(".")
+    if last.len() < 2 { "" } else { blocks.lower(last[last.len() - 1]) }
+}
+
+pub fn zip_options() -> zip.Options { zip.Options { max_entry_bytes: 200_000_000, max_inflated_bytes: 200_000_000, max_inflate_bytes: 600_000_000 } }
+
+/// The kind of document, from what is in it. Only plain text needs the name to tell its kinds apart.
+pub fn format_of(bytes: [u8], name: str) -> Format fails { Error } {
+    let ending = ending_of(name)
+    let head = bytes[0..std.num.min(bytes.len, 1024)]
+    if std.bytes.find_byte_opt(head, '%') is .Some(_) && has(head, "%PDF-") { return .Pdf }
+    if starts(bytes, "{\\rtf") { return .Rtf }
+    if bytes.len > 8 && bytes[0] == 0xd0 && bytes[1] == 0xcf && bytes[2] == 0x11 && bytes[3] == 0xe0 {
+        // The old container: a document from before 2007, or a new one with a password.
+        if has16(bytes, "EncryptedPackage") { fail .Encrypted }
+        fail .Unsupported { what: "it is in the format from before 2007; save it as .docx, .xlsx or .pptx first" }
+    }
+    if starts(bytes, "PK") {
+        let a = open_zip(bytes)?
+        if part(a, "word/document.xml").len() > 0 { return .Docx }
+        if part(a, "ppt/presentation.xml").len() > 0 { return .Pptx }
+        if part(a, "xl/workbook.xml").len() > 0 { return .Xlsx }
+        let kind = text_of(part(a, "mimetype"))
+        if kind.contains("opendocument.text") { return .Odt }
+        if kind.contains("opendocument.spreadsheet") { return .Ods }
+        if kind.contains("opendocument.presentation") { return .Odp }
+        if kind.contains("epub") || part(a, "META-INF/container.xml").len() > 0 { return .Epub }
+        let types = text_of(part(a, "[Content_Types].xml"))
+        if types.contains("wordprocessingml") { return .Docx }
+        if types.contains("sheet.binary") { fail .Unsupported { what: "it is a binary workbook; save it as .xlsx first" } }
+        fail .Unsupported { what: "it isn't a kind of document that can be read" }
+    }
+    match ending {
+        "csv" => return .Csv
+        "tsv" => return .Csv
+        "md" => return .Markdown
+        "markdown" => return .Markdown
+        "mkd" => return .Markdown
+        _ => {}
+    }
+    for i in 0..head.len { if head[i] == 0 && !(bytes[0] >= 0xfe || bytes[1] >= 0xfe) { fail .Unsupported { what: "it isn't a kind of document that can be read" } } }
+    let start = blocks.lower(text_of(head).trim())
+    if ending == "html" || ending == "htm" || ending == "xhtml" || start.starts_with("<!doctype html") || start.starts_with("<html") { return .Html }
+    .Text
+}
+
+/// Documents written without styles have headings that are only bold, and lists with typed marks.
+priv fn Doc.guess(mut d: Doc) {
+    for b in mut d.blocks {
+        if !(b.kind is .Text) { continue }
+        b.trim()
+        if b.text.is_empty() { continue }
+        for (mark, depth) in LIST_MARKS { if b.text.starts_with(mark) { b.cut(0, mark.len()); b.kind = .Bullet; b.depth = depth; break } }
+        if !(b.kind is .Text) || b.text.len() > 90 || b.text.contains("\n") { continue }
+        let bold = true
+        for i in 0..b.marks.len() { if b.marks[i] & blocks.BOLD == 0 && b.text.byte(i) != ' ' { bold = false; break } }
+        let last = b.text.byte(b.text.len() - 1)
+        if bold && last != '.' && last != ',' && last != ':' && last != ';' { b.kind = .H3 }
+    }
+}
+
+const LIST_MARKS: [(str, u64); 4] = [("• ", 0), ("◦ ", 1), ("▪ ", 2), ("⁃ ", 1)]
+
+/// Reads a document. `name` is its file name.
+pub fn read(bytes: [u8], name: str) -> Doc fails { Error } {
+    let format = format_of(bytes, name)?
+    let doc = match format {
+        .Pdf => read_pdf(bytes)?
+        .Rtf => read_rtf(bytes)
+        .Docx => read_word(open_zip(bytes)?)?
+        .Pptx => read_slides(open_zip(bytes)?)?
+        .Xlsx => read_book(open_zip(bytes)?)?
+        .Odt => read_open(open_zip(bytes)?)?
+        .Ods => read_open(open_zip(bytes)?)?
+        .Odp => read_open(open_zip(bytes)?)?
+        .Epub => read_epub(open_zip(bytes)?)?
+        .Html => read_html(text_of(bytes))
+        .Csv => read_rows(bytes)?
+        .Markdown => read_markdown(text_of(bytes))
+        .Text => read_text(text_of(bytes))
+    }
+    if format is .Docx || format is .Odt || format is .Rtf { doc.guess() }
+    doc.finish(name)
+    doc
+}
+
+/// Adds the notes, drops what is empty, and finds the title.
+priv fn Doc.finish(mut d: Doc, name: str) {
+    if !d.notes.is_empty() {
+        d.blocks.push(blocks.Block { kind: .Divider })
+        for n in d.notes { d.blocks.push(n.clone()) }
+    }
+    let out: Vec<blocks.Block> = []
+    for b in d.blocks {
+        let one = b.clone()
+        one.trim()
+        if one.text.is_empty() && !one.kind.is_solid() { continue }
+        // Lines of code in blocks of their own are one piece of code.
+        if one.kind is .Code && !out.is_empty() && out[out.len() - 1].kind is .Code && d.joins(out[out.len() - 1], one) { out[out.len() - 1].add("\n${one.text}", 0, ""); continue }
+        if one.kind is .H1 || one.kind is .H2 || one.kind is .H3 { for i in 0..one.marks.len() { one.marks[i] = one.marks[i] & ~blocks.BOLD } }
+        for (box, done) in [("☐", false), ("☑", true), ("☒", true)] {
+            if one.text.starts_with(box) && !one.kind.is_solid() { one.cut(0, box.len()); one.trim(); one.kind = .Todo; one.done = done }
+        }
+        out.push(move one)
+    }
+    if !out.is_empty() && (out[0].kind is .H1 || (out[0].kind is .H3 && d.title.is_empty()) || out[0].kind is .Title) && out[0].text.len() < 200 {
+        d.title = out[0].text.replace("\n", " ")
+        let _ = try out.remove(0)
+    }
+    if d.title.trim().is_empty() {
+        let parts = name.split("/")
+        let last = parts[parts.len() - 1]
+        let end = ending_of(name).len()
+        d.title = if end > 0 && last.len() > end + 1 { last[0..(last.len() - end - 1)].clone() } else { last.clone() }
+    }
+    d.title = blocks.clean(d.title).trim().clone()
+    d.blocks = move out
+}
+
+priv fn Doc.joins(d: Doc, a: blocks.Block, b: blocks.Block) -> bool { let _ = d; a.done && b.done }
+
+/// Takes spaces off both ends.
+pub fn blocks.Block.trim(mut b: blocks.Block) {
+    if b.kind is .Code || b.kind is .Table { return }
+    let from: u64 = 0
+    let to = b.text.len()
+    while from < to && b.text.byte(from) <= 32 { from += 1 }
+    while to > from && b.text.byte(to - 1) <= 32 { to -= 1 }
+    if to < b.text.len() { let n = b.text.len(); b.cut(to, n) }
+    if from > 0 { b.cut(0, from) }
+}
+
+/// Adds a picture's bytes and answers the block that shows it.
+pub fn Doc.picture(mut d: Doc, move bytes: Vec<u8>, caption: str) -> blocks.Block {
+    let at = d.pictures.len()
+    d.pictures.push(move bytes)
+    let b = blocks.Block { kind: .Image, src: "#$at" }
+    b.add(blocks.clean(caption).replace("\n", " "), 0, "")
+    b
+}
+
+/// One cell out of the blocks that were in it. Pictures can't be in a cell; they go to `left`.
+pub fn cell_of(from: [blocks.Block], mut left: Vec<blocks.Block>) -> blocks.Block {
+    let out = blocks.Block {}
+    let first = true
+    for b in from {
+        if b.kind is .Image { left.push(b.clone()); continue }
+        let one = b.clone()
+        one.flatten()
+        one.trim()
+        if one.text.is_empty() { continue }
+        if !first { out.add("\n", 0, "") }
+        if b.kind is .Bullet || b.kind is .Number { out.add("• ", 0, "") }
+        out.append(one)
+        first = false
+    }
+    out
+}
+
+/// Adds a table made of `rows`, without rows and columns at the end that are empty.
+pub fn Doc.table(mut d: Doc, move rows: Vec<Vec<blocks.Block>>) {
+    while !rows.is_empty() && is_bare(rows[rows.len() - 1]) { let _ = try rows.pop() }
+    let cols: u64 = 0
+    for r in rows { for c in 0..r.len() { if !r[c].text.trim().is_empty() { cols = std.num.max(cols, c + 1) } } }
+    if rows.is_empty() || cols == 0 { return }
+    let cut = rows.len() > MOST_ROWS
+    let all = rows.len()
+    let short: Vec<Vec<blocks.Block>> = []
+    for i in 0..std.num.min(all, MOST_ROWS) { short.push(rows[i].slice(0, std.num.min(rows[i].len(), cols))) }
+    d.blocks.push(blocks.table_of(short))
+    if cut || cols > blocks.MOST_COLUMNS {
+        d.blocks.push(blocks.Block.new(.Text, "This table was cut to its first ${short.len()} rows and ${std.num.min(cols, blocks.MOST_COLUMNS)} columns; it has $all rows and $cols columns."))
+    }
+}
+
+priv fn is_bare(row: [blocks.Block]) -> bool { for c in row { if !c.text.trim().is_empty() { return false } }; true }
+
+priv fn read_markdown(text: str) -> Doc {
+    let d = Doc {}
+    let body = text.replace("\r\n", "\n")
+    // Settings between two `---` lines at the top are not part of the text.
+    if body.starts_with("---\n") {
+        let end = body.find_from("\n---\n", 3) catch { _ => 0 }
+        if end > 0 {
+            let top = body[4..std.num.max(end, 4)].clone()
+            for l in top.split("\n") { if l.starts_with("title:") { d.title = l[6..l.len()].trim().replace("\"", "").replace("'", "") } }
+            body = body[(end + 5)..body.len()].clone()
+        }
+    }
+    d.blocks = blocks.read_md(body, true)
+    if !d.title.is_empty() && !d.blocks.is_empty() && d.blocks[0].kind is .H1 && d.blocks[0].text != d.title { d.blocks.insert(0, blocks.Block.new(.H1, d.title)) catch { _ => {} } }
+    d
+}
+
+/// Plain text: empty lines part paragraphs, and lines that were wrapped by hand are joined.
+priv fn read_text(text: str) -> Doc {
+    let d = Doc {}
+    for p in text.replace("\r\n", "\n").replace("\r", "\n").split("\n\n") {
+        let lines = p.split("\n")
+        let long = true
+        for i in 0..lines.len() { if i + 1 < lines.len() && lines[i].len() < 55 { long = false } }
+        if long && lines.len() > 1 {
+            let b = blocks.Block {}
+            for l in lines { if !b.text.is_empty() { b.add(" ", 0, "") }; b.add(blocks.clean(l).trim(), 0, "") }
+            d.blocks.push(move b)
+        } else { for l in lines { d.blocks.push(blocks.Block.new(.Text, blocks.clean(l))) } }
+    }
+    d
+}
+
+/// Values parted by commas, tabs, semicolons or bars.
+priv fn read_rows(raw: [u8]) -> Doc fails { Error } {
+    let text = text_of(raw)
+    let bytes = std.bytes.of_str(text)
+    let first = text.split("\n")[0].clone()
+    let sign: u8 = ','
+    let most: u64 = 0
+    let signs: [u8; 4] = [',', '\t', ';', '|']
+    for c in signs {
+        let n: u64 = 0
+        let quoted = false
+        for i in 0..first.len() { if first.byte(i) == '"' { quoted = !quoted }; if first.byte(i) == c && !quoted { n += 1 } }
+        if n > most { most = n; sign = c }
+    }
+    let d = Doc {}
+    let rows: Vec<Vec<blocks.Block>> = []
+    let cur = csv.Cursor.new(csv.bom_len(bytes), 1)
+    let rec = csv.OwnedRecord.new()
+    let opts = csv.Options { delimiter: sign }
+    loop {
+        let got = cur.next_record(bytes, opts, mut rec) catch { _ => fail .Malformed { what: "the quotes don't match" } }
+        if got is .None { break }
+        let row: Vec<blocks.Block> = []
+        for i in 0..rec.len() { row.push(blocks.Block.new(.Text, blocks.clean(std.text.from_utf8_lossy(rec.field(i)).trim()))) }
+        rows.push(move row)
+    }
+    d.table(move rows)
+    d
+}
+
+pub fn starts(b: [u8], s: str) -> bool { b.len >= s.len() && std.bytes.eq(b[0..s.len()], s) }
+
+pub fn has(b: [u8], s: str) -> bool {
+    let i: u64 = 0
+    while i + s.len() <= b.len { if b[i] == s.byte(0) && std.bytes.eq(b[i..(i + s.len())], s) { return true }; i += 1 }
+    false
+}
+
+/// Whether the bytes have `s` written with two bytes for each letter.
+priv fn has16(b: [u8], s: str) -> bool {
+    let i: u64 = 0
+    while i + s.len() * 2 <= b.len {
+        if b[i] == s.byte(0) && b[i + 1] == 0 {
+            let same = true
+            for k in 0..s.len() { if b[i + k * 2] != s.byte(k) { same = false; break } }
+            if same { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn open_zip(bytes: [u8]) -> zip.Archive fails { Error } {
+    zip.Archive.from_bytes_with(bytes, zip_options()) catch {
+        zip.Error.ArchiveTooLarge { .. } => fail .TooLarge
+        zip.Error.AggregateTooLarge { .. } => fail .TooLarge
+        zip.Error.EntryTooLarge { .. } => fail .TooLarge
+        _ => fail .Malformed { what: "its parts can't be unpacked" }
+    }
+}
+
+/// One file in the container; empty when it isn't there or can't be unpacked.
+pub fn part(a: zip.Archive, path: str) -> Vec<u8> { a.bytes(path, zip_options()) catch { _ => [] } }
+
+/// Bytes as text, whatever they were written in.
+pub fn text_of(b: [u8]) -> str {
+    if b.len >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf { return std.text.from_utf8_lossy(b[3..b.len]) }
+    if b.len >= 2 && ((b[0] == 0xff && b[1] == 0xfe) || (b[0] == 0xfe && b[1] == 0xff)) {
+        let units: Vec<u16> = []
+        let little = b[0] == 0xff
+        let i: u64 = 2
+        while i + 1 < b.len { units.push(if little { b[i].to_u16() + b[i + 1].to_u16() * 256 } else { b[i].to_u16() * 256 + b[i + 1].to_u16() }); i += 2 }
+        return std.utf16.utf16_to_utf8_lossy(units)
+    }
+    std.text.from_utf8_slice(b) catch { _ => std.text.from_windows_1252(b) }
+}
+
+/// `path` as seen from the file `base`: `../media/a.png` from `ppt/slides/s.xml`.
+pub fn beside(base: str, path: str) -> str {
+    if path.starts_with("/") { return path[1..path.len()].clone() }
+    let at = base.split("/")
+    let _ = try at.pop()
+    for p in path.split("/") {
+        if p == ".." { let _ = try at.pop() } else if p != "." && !p.is_empty() { at.push(p.clone()) }
+    }
+    std.text.join(at, "/")
+}
+
+/// Text with `%20` and so on made whole.
+pub fn unescape(s: str) -> str {
+    if !s.contains("%") { return s.clone() }
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, s)
+    out
+}

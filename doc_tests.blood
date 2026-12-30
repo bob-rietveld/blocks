@@ -1,0 +1,262 @@
+/// Editing, Markdown and saving.
+namespace blocks.doc_tests
+
+priv fn page(lines: [str]) -> blocks.Editor {
+    let all: Vec<blocks.Block> = [blocks.Block.new(.Title, "Page")]
+    for l in lines { for b in blocks.from_md(l) { all.push(b.clone()) } }
+    blocks.Editor.new(move all)
+}
+
+priv fn at(mut e: blocks.Editor, block: u64, at: u64) { e.go(blocks.Pos { block, at }, false) }
+priv fn to(mut e: blocks.Editor, block: u64, at: u64) { e.go(blocks.Pos { block, at }, true) }
+priv fn typed(mut e: blocks.Editor, text: str) {
+    let i: u64 = 0
+    while i < text.len() {
+        let next = std.text.next_grapheme(text, i)
+        let s = text[i..next].clone()
+        i = next
+        if s == " " { e.space() } else if s == "\n" { e.enter() } else { e.type_text(s) }
+    }
+}
+priv fn md(e: blocks.Editor) -> str { blocks.to_md(e.blocks[1..e.blocks.len()]) }
+/// Every mark list is as long as its text, and the caret is in the page.
+priv fn sound(e: blocks.Editor) -> bool {
+    for b in e.blocks { if b.text.len() != b.marks.len() { return false } }
+    e.clamp(e.caret) == e.caret && e.clamp(e.anchor) == e.anchor && e.blocks[0].kind is .Title
+}
+
+test "typing marks at the start of a line changes the block" {
+    let e = blocks.Editor.empty()
+    typed(mut e, "Plan\n# Goals\n- milk\nbread\n\n1. one\ntwo\n\n[] call\n\n> said\n\n")
+    assert e.blocks[0].text == "Plan"
+    assert md(e) == "# Goals\n\n- milk\n- bread\n1. one\n2. two\n- [ ] call\n\n> said\n\n&nbsp;"
+    assert sound(e)
+}
+
+test "marks around a word style it" {
+    let e = blocks.Editor.empty()
+    at(mut e, 1, 0)
+    typed(mut e, "a **bold** and *it* `x` ~~no~~ 2*3*4 end")
+    assert e.blocks[1].text == "a bold and it x no 2*3*4 end"
+    assert e.blocks[1].marks[2] == blocks.BOLD
+    assert e.blocks[1].marks[7] == 0u8
+    assert e.blocks[1].marks[11] == blocks.ITALIC
+    assert e.blocks[1].marks[14] == blocks.CODE
+    assert e.blocks[1].marks[16] == blocks.STRIKE
+    assert sound(e)
+}
+
+test "return splits, backspace joins" {
+    let e = page(["one two"])
+    at(mut e, 1, 3)
+    e.enter()
+    assert md(e) == "one\n\n two"
+    e.backspace(false)
+    assert md(e) == "one two"
+    assert e.caret == blocks.Pos { block: 1, at: 3 }
+    at(mut e, 1, 0)
+    e.enter()
+    assert md(e) == "&nbsp;\n\none two"
+    assert e.caret == blocks.Pos { block: 2, at: 0 }
+}
+
+test "backspace takes the style off before joining" {
+    let e = page(["text", "- a\n    - b"])
+    at(mut e, 3, 0)
+    e.backspace(false)
+    assert e.blocks[3].depth == 0
+    e.backspace(false)
+    assert e.blocks[3].kind == .Text
+    e.backspace(false)
+    assert md(e) == "text\n\n- ab"
+}
+
+test "deleting across blocks joins the ends and undo brings them back" {
+    let e = page(["one", "two", "three"])
+    at(mut e, 1, 2)
+    to(mut e, 3, 3)
+    e.backspace(false)
+    assert md(e) == "onee"
+    e.do_undo()
+    assert md(e) == "one\n\ntwo\n\nthree"
+    assert e.selecting()
+    e.do_redo()
+    assert md(e) == "onee"
+    assert sound(e)
+}
+
+test "a run of typing is one undo step" {
+    let e = page(["x"])
+    at(mut e, 1, 1)
+    typed(mut e, "abc")
+    e.do_undo()
+    assert md(e) == "x"
+}
+
+test "dividers" {
+    let e = page(["a", "---", "b"])
+    at(mut e, 3, 0)
+    e.backspace(false)
+    assert md(e) == "a\n\nb"
+    at(mut e, 1, 1)
+    typed(mut e, "\n---\n")
+    assert e.blocks[2].kind == .Divider
+    assert e.caret == blocks.Pos { block: 3, at: 0 }
+    at(mut e, 2, 0)
+    typed(mut e, "z")
+    assert e.blocks[3].text == "z"
+    e.go(blocks.Pos { block: 2, at: 0 }, false)
+    to(mut e, 3, 1)
+    e.backspace(false)
+    assert sound(e)
+}
+
+test "code keeps its lines and indent" {
+    let e = page(["```\nif x:\n```"])
+    assert e.blocks[1].text == "if x:"
+    at(mut e, 1, 5)
+    e.enter(); e.indent(true); typed(mut e, "y"); e.enter()
+    assert e.blocks[1].text == "if x:\n    y\n    "
+    e.backspace(false); e.backspace(false); e.backspace(false); e.backspace(false)
+    e.enter()
+    assert e.blocks[1].text == "if x:\n    y"
+    assert e.caret == blocks.Pos { block: 2, at: 0 }
+}
+
+test "styles on a selection" {
+    let e = page(["one two", "three"])
+    at(mut e, 1, 4)
+    to(mut e, 2, 5)
+    e.toggle_mark(blocks.BOLD)
+    assert md(e) == "one **two**\n\n**three**"
+    assert e.has_mark(blocks.BOLD)
+    e.toggle_mark(blocks.BOLD)
+    assert md(e) == "one two\n\nthree"
+    e.set_kind(.Todo)
+    assert md(e) == "- [ ] one two\n- [ ] three"
+    e.set_kind(.Todo)
+    assert md(e) == "one two\n\nthree"
+}
+
+test "blocks move and indents close up" {
+    let e = page(["- a\n- b\n- c"])
+    at(mut e, 2, 0)
+    e.indent(true)
+    assert md(e) == "- a\n    - b\n- c"
+    e.shift(false)
+    assert md(e) == "- b\n- a\n- c"
+    assert e.caret.block == 1
+    e.shift(true); e.shift(true); e.shift(true)
+    assert md(e) == "- a\n- c\n- b"
+    e.move_blocks(3, 3, 1)
+    assert md(e) == "- b\n- a\n- c"
+    assert sound(e)
+}
+
+test "pasting" {
+    let e = page(["start end"])
+    at(mut e, 1, 6)
+    e.insert(blocks.from_md("**mid** "))
+    assert md(e) == "start **mid**end"
+    e.insert(blocks.from_md("x\n\n- a\n- b"))
+    assert md(e) == "start **mid**x\n\n- a\n- bend"
+    assert e.caret == blocks.Pos { block: 3, at: 1 }
+    at(mut e, 0, 4)
+    e.insert(blocks.from_md("a\nb"))
+    assert e.blocks[0].text == "Pagea b"
+    assert sound(e)
+}
+
+test "Markdown survives a round trip" {
+    let cases = [
+        "# One\n\n## Two\n\n### Three\n\ntext"
+        "- a\n    - b\n        1. c\n        2. d\n- e"
+        "- [ ] open\n- [x] done"
+        "**bold *both* bold** *it* ~~gone~~ `code *x*`"
+        "```\nlet a = 1\n\n  b\n```\n\n---\n\n> quote"
+        "\\# not a heading\n\n\\- not a list\n\n1\\. nor this\n\nsnake_case and 2 \\* 3 \\* 4"
+        "line one<br>line two\n\n&nbsp;\n\nend"
+        "***all***"
+    ]
+    for c in cases {
+        let once = blocks.from_md(c)
+        let back = blocks.to_md(once)
+        assert blocks.from_md(back) == once
+    }
+    assert blocks.to_md(blocks.from_md(cases[0])) == cases[0]
+    assert blocks.to_md(blocks.from_md(cases[1])) == cases[1]
+    assert blocks.to_md(blocks.from_md(cases[4])) == cases[4]
+    assert blocks.to_md(blocks.from_md(cases[5])) == cases[5]
+    assert blocks.to_md(blocks.from_md(cases[6])) == cases[6]
+}
+
+test "Markdown the way other programs write it" {
+    let b = blocks.from_md("* a\n  * b\n   + c\n* d\n\n1) one\n__b__ and _i_\n2 * 3 * 4\n```rust\nfn x\n```")
+    assert b[0].kind == .Bullet && b[1].depth == 1 && b[3].depth == 0
+    assert b[4].kind == .Number
+    assert b[5].text == "b and i"
+    assert b[6].text == "2 * 3 * 4"
+    assert b[7].kind == .Code && b[7].text == "fn x"
+}
+
+test "random edits keep the page sound and undo restores it" {
+    let r: u64 = 12345
+    for round in 0..60 {
+        let e = page(["# Head", "some *styled* text é 👩‍👩‍👧 done", "- a\n    - b\n- [x] c", "---", "```\nx\n  y\n```", "> q"])
+        let first = e.blocks.clone()
+        let steps: u64 = 0
+        for _ in 0..40 {
+            r = (r * 1103515245 + 12345 + round) % 2147483648
+            let pick = (r / 65536) % 24
+            r = (r * 1103515245 + 12345) % 2147483648
+            let block = (r / 65536) % e.blocks.len()
+            let spot = blocks.Pos { block, at: (r / 7) % 30 }
+            if pick < 5 { e.go(spot, false) } else if pick < 9 { e.go(spot, true) }
+            else if pick == 9 { e.type_text("wé") } else if pick == 10 { e.enter() } else if pick == 11 { e.backspace(false) }
+            else if pick == 12 { e.delete(false) } else if pick == 13 { e.backspace(true) } else if pick == 14 { e.toggle_mark(blocks.BOLD) }
+            else if pick == 15 { e.indent(true) } else if pick == 16 { e.shift(true) } else if pick == 17 { e.shift(false) }
+            else if pick == 18 { e.set_kind(.Number) } else if pick == 19 { e.insert(blocks.from_md("p **q**\n\n- r\n\n---")) }
+            else if pick == 20 { e.add_divider() } else if pick == 21 { e.set_kind(.Code) } else if pick == 22 { e.soft_break() }
+            else { let held = e.selected(); e.insert(held) }
+            assert sound(e)
+            let back = blocks.load_page(blocks.save_page(e.blocks, blocks.Sent {}))
+            assert back == .Some(e.blocks.clone())
+            steps += 1
+        }
+        while !e.undo.is_empty() { e.do_undo() }
+        assert e.blocks == first
+    }
+}
+
+test "three backticks start code, and an answer replaces the empty line it was asked on" {
+    let e = blocks.Editor.empty()
+    at(mut e, 1, 0)
+    typed(mut e, "```let x")
+    assert e.blocks[1].kind is .Code
+    assert e.blocks[1].text == "let x"
+    let f = page(["one", "&nbsp;"])
+    at(mut f, 2, 0)
+    let base = f.snap()
+    let (from, to) = f.show_answer(base, blocks.from_md("# A\n\n- b\n- cd"), true)
+    assert md(f) == "one\n\n# A\n\n- b\n- cd"
+    assert from == blocks.Pos { block: 2, at: 0 }
+    assert to == blocks.Pos { block: 4, at: 2 }
+    f.keep_from(move base)
+    f.do_undo()
+    assert f.blocks.len() == 3
+    assert sound(f)
+}
+
+test "duplicate and delete whole blocks" {
+    let e = page(["one", "two", "three"])
+    at(mut e, 2, 1)
+    e.duplicate()
+    assert md(e) == "one\n\ntwo\n\ntwo\n\nthree"
+    at(mut e, 1, 0)
+    to(mut e, 3, 1)
+    e.remove_blocks()
+    assert md(e) == "three"
+    e.remove_blocks()
+    assert e.blocks.len() == 2
+    assert sound(e)
+}

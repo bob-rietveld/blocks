@@ -1,0 +1,77 @@
+/// Signing in to Substance and sending pages there, without the internet.
+namespace blocks.substance_tests
+
+test "the challenge is the one in RFC 7636" {
+    assert blocks.challenge_of("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+}
+
+test "only our own answer from the browser counts" {
+    let server = "https://api.substance.page"
+    if blocks.back_of("GET /?code=a%2Fb+c&state=s1&iss=https%3A%2F%2Fapi.substance.page HTTP/1.1", "s1", server) is .Code { code } { assert code == "a/b c" } else { assert false }
+    assert blocks.back_of("GET /?error=access_denied&state=s1 HTTP/1.1", "s1", server) is .Refused
+    for line in ["GET /?code=a&state=s2 HTTP/1.1", "GET /?code=a HTTP/1.1", "GET /?error=x&state=no HTTP/1.1", "GET /favicon.ico HTTP/1.1", "POST /?code=a&state=s1 HTTP/1.1", "GET /?state=s1 HTTP/1.1"
+        "GET /?code=a&state=s1&iss=https%3A%2F%2Fevil.example HTTP/1.1", "GET /?code=%zz&state=s1 HTTP/1.1", "GET /?code HTTP/1.1", "", "GET", "é"] {
+        assert blocks.back_of(line, "s1", server) is .Other
+    }
+}
+
+test "answers of curl" {
+    let a = blocks.answer_of("{\"id\":\"é\"}\nstatus: 200")
+    assert a.status == 200 && blocks.text_in(a.body, "id") == "é"
+    assert blocks.answer_of("\nstatus: 000").status == 0
+    for all in ["", "status", "ééééééééé", "no status here at all"] { assert blocks.answer_of(all).status == 0 }
+    assert blocks.text_in("not json", "id") == ""
+    assert blocks.text_under("{\"article\":null}", "article", "url") == ""
+    assert blocks.text_under("{\"article\":{\"url\":\"u\"}}", "article", "url") == "u"
+}
+
+test "a page can't add settings to a request, and keys only go out encrypted" {
+    let c = blocks.fetch_config("https://api.substance.page/r/documents", "t", .Text { kind: "application/json", text: "a\"\nurl = \"https://evil.example\nb\r\nproto = \"=http\"" })
+    let urls: u64 = 0
+    for line in c.lines() { if line.starts_with("url") || line.starts_with("proto") { urls += 1 } }
+    assert urls == 2
+    assert c.contains("proto = \"=https\"")
+    assert blocks.form([("a", "x&b=c d+é")]) == "a=x%26b%3Dc%20d%2B%C3%A9"
+}
+
+test "what is sent" {
+    let paper = blocks.paper_of([blocks.Block.new(.Title, "A/B: \"c\"."), blocks.Block { kind: .Image, src: "aa.png", px_w: 9, px_h: 9 }])
+    let p = blocks.Parcel { file: "1.json", paper: move paper, dir: "", doc: "", publish: false, overwrite: false }
+    let body = blocks.document_body(p, ["f1"])
+    assert blocks.text_in(body, "fileName") == "A B c.qmd"
+    assert blocks.text_in(body, "source") == p.paper.source
+    assert body.contains("\"images\":[[\"images/aa.png\",0]],\"files\":[\"f1\"]")
+    assert body.contains("\"documentId\":null,\"publish\":false,\"overwrite\":false")
+    p.doc = "d1"
+    assert blocks.target_body(p) == "{\"documentId\":\"d1\",\"publish\":false}"
+    assert blocks.file_name("...") == "untitled.qmd"
+}
+
+test "a page remembers where it went, and pages from before still open" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("blocks")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.join("pages")?
+        let s = blocks.State.start(dir, 0)
+        let first = s.pages[0].file.clone()
+        let plain = std.sys.Fs.read_text("$dir/$first")?
+        assert !plain.contains("sent")
+        assert blocks.load_all(plain) is .Some(_)
+        let a = blocks.Sent { doc: "d1", article: "https://x/a", print: "p1", article_print: "p1" }
+        s.record(first, a)
+        assert s.sent.doc == "d1"
+        // The page is changed and saved, and stays with its document.
+        s.ed.type_text("more")
+        s.save()
+        s.add_page()
+        assert s.sent.doc.is_empty()
+        // Only the document is updated while another page is open: readers still see the first text.
+        s.record(first, blocks.Sent { doc: "d1", article: "https://x/a", print: "p2" })
+        assert s.sent.doc.is_empty()
+        assert s.show(1)
+        assert s.sent.print == "p2" && s.sent.article_print == "p1"
+        // A new document has readers of its own.
+        s.record(first, blocks.Sent { doc: "d2", print: "p3" })
+        assert s.sent.article_print.is_empty() && s.sent.article.is_empty()
+    }
+}

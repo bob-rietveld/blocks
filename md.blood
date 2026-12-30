@@ -1,0 +1,641 @@
+/// Markdown in and out: what is copied, pasted, sent to Claude and written by it.
+namespace blocks
+
+/// How deep styled text inside styled text is read.
+const DEEPEST_INLINE: u64 = 8
+
+/// Lines of `text` as blocks. Blank lines only separate.
+pub fn from_md(text: str) -> Vec<Block> { read_md(text, false) }
+
+/// Reads Markdown. With `join`, lines that follow each other are one paragraph, as in a Markdown
+/// file; without it each line is a block, as in a chat or an answer.
+///
+/// A picture's `src` is what the text says; it is not looked for.
+pub fn read_md(text: str, join: bool) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let indents: Vec<u64> = []
+    let clean = text.replace("\r\n", "\n").replace("\r", "\n")
+    let lines = clean.split("\n")
+    let notes = Notes {}
+    for l in lines { notes.add(l) }
+    let i: u64 = 0
+    // Whether the line before was text that this one can go on with.
+    let open = false
+    while i < lines.len() {
+        let line = lines[i]
+        i += 1
+        let (indent, start) = indent_of(line)
+        let rest = line[start..line.len()].trim()
+        if rest.is_empty() { open = false; continue }
+        if notes.is_note(rest) { continue }
+        let ticks = std.num.max(count_of(rest, '`'), count_of(rest, '~'))
+        if ticks >= 3 && !rest[ticks..rest.len()].contains("`") {
+            let sign = rest.byte(0)
+            let code = ""
+            let first = true
+            while i < lines.len() {
+                let body = lines[i]
+                i += 1
+                let t = body.trim()
+                if count_of(t, sign) >= ticks && count_of(t, sign) == t.len() { break }
+                if !first { code.push("\n") }
+                code.push(strip_indent(body, indent))
+                first = false
+            }
+            out.push(Block.new(.Code, code))
+            indents.clear()
+            open = false
+            continue
+        }
+        if rest.contains("|") && i < lines.len() && is_table_rule(lines[i]) && split_row(rest).len() == split_row(lines[i]).len() {
+            let rows: Vec<Vec<Block>> = [read_row(rest, notes)]
+            i += 1
+            while i < lines.len() && !lines[i].trim().is_empty() && lines[i].contains("|") { rows.push(read_row(lines[i], notes)); i += 1 }
+            out.push(table_of(rows))
+            indents.clear()
+            open = false
+            continue
+        }
+        if join && open && !out.is_empty() {
+            let last = out.len() - 1
+            if out[last].kind is .Text && (count_of(rest, '=') == rest.len() || count_of(rest, '-') == rest.len()) {
+                out[last].kind = if rest.starts_with("=") { .H1 } else { .H2 }
+                open = false
+                continue
+            }
+        }
+        let (words, pics) = pull_pictures(rest)
+        if !words.is_empty() {
+            let b = read_line(words, notes)
+            let quoted = b.kind is .Quote && !out.is_empty() && out[out.len() - 1].kind is .Quote
+            if join && open && !out.is_empty() && (b.kind is .Text || quoted) {
+                let last = out.len() - 1
+                out[last].add(if out[last].text.ends_with("\n") { "" } else { " " }, 0, "")
+                out[last].append(b)
+            } else {
+                if b.kind.is_list() {
+                    while !indents.is_empty() && indents[indents.len() - 1] > indent { let _ = try indents.pop() }
+                    if indents.is_empty() || indents[indents.len() - 1] < indent { indents.push(indent) }
+                    b.depth = indents.len() - 1
+                } else if indent == 0 || !(b.kind is .Text) { indents.clear() }
+                open = b.kind is .Text || b.kind.is_list() || b.kind is .Quote
+                out.push(move b)
+            }
+            // Two spaces or a backslash at the end of a line break it.
+            if open && join {
+                let last = out.len() - 1
+                if line.ends_with("  ") { out[last].add("\n", 0, "") }
+                else if out[last].text.ends_with("\\") { let n = out[last].text.len(); out[last].cut(n - 1, n); out[last].add("\n", 0, "") }
+            }
+        }
+        for (alt, src) in pics { out.push(picture_of(alt, src)); open = false }
+    }
+    if join {
+        for b in mut out {
+            while b.text.ends_with("\n") && !(b.kind is .Code) { let n = b.text.len(); b.cut(n - 1, n) }
+        }
+    }
+    out
+}
+
+/// A picture, or a link to it when it is on the web: pages never load anything from there.
+pub fn picture_of(alt: str, src: str) -> Block {
+    if lower(src).starts_with("http") {
+        let b = Block {}
+        b.add(if alt.is_empty() { src } else { alt }, 0, web_address(src))
+        return b
+    }
+    let b = Block { kind: .Image, src: src.clone() }
+    b.add(clean(alt).replace("\n", " "), 0, "")
+    b
+}
+
+/// The addresses that `[name]: address` lines give.
+priv struct Notes { names: Vec<str> = [], urls: Vec<str> = [] }
+
+priv fn note_of(line: str) -> Option<(str, str)> {
+    let t = line.trim()
+    if !t.starts_with("[") || t.starts_with("[^") { return .None }
+    let end = t.find("]:") catch { _ => return .None }
+    if end < 2 { return .None }
+    let url = t[(end + 2)..t.len()].trim().split(" ")[0].replace("<", "").replace(">", "")
+    if url.is_empty() { .None } else { .Some((lower(t[1..end]), move url)) }
+}
+
+priv fn Notes.add(mut n: Notes, line: str) {
+    if note_of(line) is .Some(found) { let (name, url) = found; n.names.push(name.clone()); n.urls.push(url.clone()) }
+}
+
+priv fn Notes.is_note(n: Notes, line: str) -> bool { !n.names.is_empty() && note_of(line).is_some() }
+
+priv fn Notes.find(n: Notes, name: str) -> str {
+    let low = lower(name)
+    for i in 0..n.names.len() { if n.names[i] == low { return n.urls[i].clone() } }
+    ""
+}
+
+/// The `---|:--:` line under a table's first row.
+priv fn is_table_rule(line: str) -> bool {
+    let t = line.trim()
+    if !t.contains("-") { return false }
+    for i in 0..t.len() { let c = t.byte(i); if c != '-' && c != '|' && c != ':' && c != ' ' && c != '\t' { return false } }
+    for c in split_row(t) { if !c.contains("-") { return false } }
+    true
+}
+
+priv fn split_row(line: str) -> Vec<str> {
+    let whole = line.trim()
+    let t = if whole.starts_with("|") { whole[1..whole.len()].clone() } else { whole.clone() }
+    let out: Vec<str> = []
+    let one = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        if t.byte(i) == '\\' && i + 1 < t.len() {
+            if t.byte(i + 1) == '|' { one.push(t[from..i]); from = i + 1 }
+            i += 2
+            continue
+        }
+        if t.byte(i) == '|' {
+            one.push(t[from..i])
+            out.push(one.trim().clone())
+            one = ""
+            from = i + 1
+        }
+        i += 1
+    }
+    one.push(t[from..t.len()])
+    if !one.trim().is_empty() || !t.ends_with("|") { out.push(one.trim().clone()) }
+    out
+}
+
+priv fn read_row(line: str, notes: Notes) -> Vec<Block> {
+    let out: Vec<Block> = []
+    for c in split_row(line) { out.push(styled(.Text, c, notes)) }
+    out
+}
+
+/// The pictures in a line, and the line without them.
+priv fn pull_pictures(line: str) -> (str, Vec<(str, str)>) {
+    let pics: Vec<(str, str)> = []
+    if !line.contains("![") { return (line.clone(), pics) }
+    let out = ""
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < line.len() {
+        if line.byte(i) == '`' {
+            let n = count_of(line[i..line.len()], '`')
+            i = if find_ticks(line, i + n, n) is .Some(end) { end + n } else { i + n }
+            continue
+        }
+        if line.byte(i) == '\\' { i += 2; continue }
+        if line[i..line.len()].starts_with("![") {
+            if link_parts(line, i + 1) is .Some(found) {
+                let (words, url, end) = found
+                out.push(line[from..i])
+                pics.push((unescape(words), url.clone()))
+                i = end
+                from = end
+                continue
+            }
+        }
+        i = std.text.next_grapheme(line, i)
+    }
+    out.push(line[std.num.min(from, line.len())..line.len()])
+    let rest = out.trim()
+    // What is left of a picture that was a link.
+    if rest.starts_with("[](") && rest.ends_with(")") { rest = "" }
+    (rest.clone(), pics)
+}
+
+priv fn unescape(s: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '\\' && i + 1 < s.len() && is_mark(s.byte(i + 1)) { out.push(s[from..i]); from = i + 1; i += 2 } else { i += 1 }
+    }
+    out.push(s[from..s.len()])
+    out
+}
+
+/// Reads `[words](address "title")` that starts at `open`: the words, the address, and its end.
+priv fn link_parts(s: str, open: u64) -> Option<(str, str, u64)> {
+    let end = close_bracket(s, open)
+    if end == 0 || end + 1 >= s.len() || s.byte(end + 1) != '(' { return .None }
+    let i = end + 2
+    let from = i
+    let deep: u64 = 0
+    if i < s.len() && s.byte(i) == '<' {
+        while i < s.len() && s.byte(i) != '>' { i += 1 }
+        if i >= s.len() { return .None }
+        let url = s[(from + 1)..i].clone()
+        while i < s.len() && s.byte(i) != ')' { i += 1 }
+        return if i < s.len() { .Some((s[(open + 1)..end].clone(), move url, i + 1)) } else { .None }
+    }
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\\' { i += 2; continue }
+        if c == '(' { deep += 1 }
+        if c == ')' { if deep == 0 { break }; deep -= 1 }
+        i += 1
+    }
+    if i >= s.len() { return .None }
+    .Some((s[(open + 1)..end].clone(), unescape(s[from..i].trim().split(" ")[0]), i + 1))
+}
+
+/// The `]` that closes the `[` at `open`, or 0.
+priv fn close_bracket(s: str, open: u64) -> u64 {
+    let deep: u64 = 0
+    let i = open
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\\' { i += 2; continue }
+        if c == '`' {
+            let n = count_of(s[i..s.len()], '`')
+            i = if find_ticks(s, i + n, n) is .Some(end) { end + n } else { i + n }
+            continue
+        }
+        if c == '[' { deep += 1 }
+        if c == ']' { deep -= 1; if deep == 0 { return i } }
+        i += 1
+    }
+    0
+}
+
+/// Columns of space before the text, and where the text starts.
+priv fn indent_of(line: str) -> (u64, u64) {
+    let cols: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) == ' ' { cols += 1 } else if line.byte(i) == '\t' { cols += 4 } else { break }
+        i += 1
+    }
+    (cols, i)
+}
+
+priv fn strip_indent(line: str, most: u64) -> str {
+    let i: u64 = 0
+    while i < line.len() && i < most && line.byte(i) == ' ' { i += 1 }
+    line[i..line.len()].clone()
+}
+
+/// How many times `c` repeats at the start.
+priv fn count_of(s: str, c: u8) -> u64 {
+    let n: u64 = 0
+    while n < s.len() && s.byte(n) == c { n += 1 }
+    n
+}
+
+priv fn styled(kind: Kind, text: str, notes: Notes) -> Block {
+    let b = Block { kind }
+    read_inline(text.trim(), 0, "", 0, notes, mut b)
+    b
+}
+
+priv fn is_rule(s: str) -> bool {
+    let signs: Vec<u8> = ['-', '*', '_']
+    for c in signs {
+        let n: u64 = 0
+        let other = false
+        for i in 0..s.len() { if s.byte(i) == c { n += 1 } else if s.byte(i) != ' ' { other = true } }
+        if n >= 3 && !other { return true }
+    }
+    false
+}
+
+priv fn read_line(s: str, notes: Notes) -> Block {
+    if is_rule(s) { return Block { kind: .Divider } }
+    let hashes = count_of(s, '#')
+    if hashes > 0 && hashes <= 6 && hashes < s.len() && s.byte(hashes) == ' ' {
+        return styled(if hashes == 1 { .H1 } else if hashes == 2 { .H2 } else { .H3 }, heading_text(s[hashes..s.len()]), notes)
+    }
+    if s.starts_with(">") { return styled(.Quote, s[1..s.len()], notes) }
+    if s.len() >= 2 && (s.byte(0) == '-' || s.byte(0) == '*' || s.byte(0) == '+') && s.byte(1) == ' ' { return read_item(s[2..s.len()].trim(), notes) }
+    if s == "-" { return Block { kind: .Bullet } }
+    let digits: u64 = 0
+    while digits < s.len() && digits < 9 && s.byte(digits) >= '0' && s.byte(digits) <= '9' { digits += 1 }
+    if digits > 0 && digits < s.len() && (s.byte(digits) == '.' || s.byte(digits) == ')') && (digits + 1 == s.len() || s.byte(digits + 1) == ' ') {
+        return styled(.Number, s[(digits + 1)..s.len()], notes)
+    }
+    if s == "&nbsp;" { return Block {} }
+    styled(.Text, s, notes)
+}
+
+priv fn read_item(s: str, notes: Notes) -> Block {
+    for box in ["[ ]", "[x]", "[X]"] {
+        if s == box || s.starts_with("$box ") {
+            let b = styled(.Todo, s[3..s.len()], notes)
+            b.done = box != "[ ]"
+            return b
+        }
+    }
+    styled(.Bullet, s, notes)
+}
+
+/// A heading without the `#` marks that may close it.
+priv fn heading_text(s: str) -> str {
+    let t = s.trim()
+    let end = t.len()
+    while end > 0 && t.byte(end - 1) == '#' { end -= 1 }
+    if end < t.len() && (end == 0 || t.byte(end - 1) == ' ') { t[0..end].trim().clone() } else { t.clone() }
+}
+
+/// Adds text, with characters written as `&amp;` and so on made whole.
+priv fn put(mut b: Block, text: str, mark: u32, url: str) {
+    if (mark & CODE) == 0 && text.contains("&") && text.contains(";") { b.add(clean(html.decode_entities(text)), mark, url) } else { b.add(clean(text), mark, url) }
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' }
+
+pub fn is_alnum(c: u8) -> bool { c >= 128 || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// Marks that can be escaped with a backslash.
+priv fn is_mark(c: u8) -> bool { !is_alnum(c) && c > ' ' && c < 127 }
+
+priv fn read_inline(s: str, mark: u32, url: str, level: u64, notes: Notes, mut b: Block) {
+    let i: u64 = 0
+    let plain: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\\' && i + 1 < s.len() && is_mark(s.byte(i + 1)) {
+            put(mut b, s[plain..i], mark, url)
+            put(mut b, s[(i + 1)..(i + 2)], mark, url)
+            i += 2
+            plain = i
+            continue
+        }
+        if c == '<' && s[i..s.len()].starts_with("<br>") {
+            put(mut b, s[plain..i], mark, url)
+            put(mut b, "\n", mark, url)
+            i += 4
+            plain = i
+            continue
+        }
+        if c == '`' {
+            let n = count_of(s[i..s.len()], '`')
+            if find_ticks(s, i + n, n) is .Some(end) {
+                put(mut b, s[plain..i], mark, url)
+                let inner = s[(i + n)..end]
+                if inner.len() > 2 && inner.starts_with(" ") && inner.ends_with(" ") && (n > 1) { inner = inner[1..(inner.len() - 1)] }
+                put(mut b, inner, mark | CODE, url)
+                i = end + n
+                plain = i
+            } else { i += n }
+            continue
+        }
+        if c == '[' && url.is_empty() && level < DEEPEST_INLINE {
+            // `[words](address)` or `[words][name]`.
+            let (words, to, end) = if link_parts(s, i) is .Some(found) { found.clone() } else { noted(s, i, notes) }
+            if end > 0 {
+                put(mut b, s[plain..i], mark, url)
+                read_inline(words, mark, web_address(to), level + 1, notes, mut b)
+                i = end
+                plain = i
+                continue
+            }
+        }
+        if (c == '<' || c == 'h') && url.is_empty() && (i == 0 || !is_alnum(s.byte(i - 1))) {
+            let skip: u64 = if c == '<' { 1 } else { 0 }
+            let n = bare_address(s[(i + skip)..s.len()])
+            let closed = skip == 0 || (i + 1 + n < s.len() && s.byte(i + 1 + n) == '>')
+            if n > 0 && closed {
+                put(mut b, s[plain..i], mark, url)
+                let to = s[(i + skip)..(i + skip + n)]
+                b.add(to, mark, web_address(to))
+                i += n + skip * 2
+                plain = i
+                continue
+            }
+        }
+        let hit = false
+        if level < DEEPEST_INLINE && (c == '*' || c == '_' || c == '~') {
+            for (sign, bits) in [("***", BOLD | ITALIC), ("**", BOLD), ("__", BOLD), ("~~", STRIKE), ("*", ITALIC), ("_", ITALIC)] {
+                if !s[i..s.len()].starts_with(sign) { continue }
+                if find_close(s, i, sign) is .Some(end) {
+                    put(mut b, s[plain..i], mark, url)
+                    read_inline(s[(i + sign.len())..end], mark | bits, url, level + 1, notes, mut b)
+                    i = end + sign.len()
+                    plain = i
+                    hit = true
+                    break
+                }
+            }
+        }
+        if !hit { i += if c == '*' || c == '_' || c == '~' { count_of(s[i..s.len()], c) } else { 1 } }
+    }
+    put(mut b, s[plain..s.len()], mark, url)
+}
+
+/// A link whose address is on a line of its own; its end is 0 when there is none.
+priv fn noted(s: str, open: u64, notes: Notes) -> (str, str, u64) {
+    if notes.names.is_empty() { return ("", "", 0) }
+    let end = close_bracket(s, open)
+    if end == 0 { return ("", "", 0) }
+    let words = s[(open + 1)..end].clone()
+    if end + 1 < s.len() && s.byte(end + 1) == '[' {
+        let stop = close_bracket(s, end + 1)
+        if stop == 0 { return ("", "", 0) }
+        let url = notes.find(if stop == end + 2 { words } else { s[(end + 2)..stop] })
+        return if url.is_empty() { ("", "", 0) } else { (move words, move url, stop + 1) }
+    }
+    let url = notes.find(words)
+    if url.is_empty() { ("", "", 0) } else { (move words, move url, end + 1) }
+}
+
+priv fn find_ticks(s: str, from: u64, n: u64) -> Option<u64> {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) != '`' { i += 1; continue }
+        let run = count_of(s[i..s.len()], '`')
+        if run == n && i > from { return .Some(i) }
+        i += run
+    }
+    .None
+}
+
+/// Where the `sign` that opens at `open` is closed, when it does open styled text there.
+priv fn find_close(s: str, open: u64, sign: str) -> Option<u64> {
+    let n = sign.len()
+    let c = sign.byte(0)
+    let i = open + n
+    if i >= s.len() || is_space(s.byte(i)) { return .None }
+    if c == '_' && open > 0 && is_alnum(s.byte(open - 1)) { return .None }
+    while i < s.len() {
+        let here = s.byte(i)
+        if here == '\\' { i += 2; continue }
+        if here == '`' {
+            let ticks = count_of(s[i..s.len()], '`')
+            i = if find_ticks(s, i + ticks, ticks) is .Some(end) { end + ticks } else { i + ticks }
+            continue
+        }
+        if here != c { i += 1; continue }
+        let run = count_of(s[i..s.len()], c)
+        let after = i + run
+        let closes = !is_space(s.byte(i - 1)) && (c != '_' || after >= s.len() || !is_alnum(s.byte(after)))
+        // A longer run also ends the text inside; the last marks of it are the ones that close here.
+        if closes && i > open + n && (run == n || (run > n && run >= 3)) { return .Some(after - n) }
+        i = after
+    }
+    .None
+}
+
+/// `blocks` as Markdown. The title becomes a first-level heading.
+pub fn to_md(blocks: [Block]) -> str {
+    let out = ""
+    let nums = numbers(blocks)
+    for i in 0..blocks.len {
+        let b = blocks[i]
+        if b.kind is .Title && b.text.is_empty() { continue }
+        if !out.is_empty() {
+            out.push("\n")
+            if !(b.kind.is_list() && i > 0 && blocks[i - 1].kind.is_list()) { out.push("\n") }
+        }
+        for _ in 0..b.depth { out.push("    ") }
+        match b.kind {
+            .Title => out.push("# ")
+            .H1 => out.push("# ")
+            .H2 => out.push("## ")
+            .H3 => out.push("### ")
+            .Bullet => out.push("- ")
+            .Number => out.push("${nums[i]}. ")
+            .Todo => out.push(if b.done { "- [x] " } else { "- [ ] " })
+            .Quote => out.push("> ")
+            .Divider => { out.push("---"); continue }
+            .Code => {
+                let fence = "```"
+                while b.text.contains(fence) { fence.push("`") }
+                out.push("$fence\n${b.text}\n$fence")
+                continue
+            }
+            .Table => { write_table(b, mut out); continue }
+            .Image => {
+                let alt = b.text.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]").replace("\n", " ")
+                let src = if b.src.contains("/") { b.src.clone() } else { "images/${b.src}" }
+                out.push(if src.contains(" ") || src.contains(")") { "![$alt](<$src>)" } else { "![$alt]($src)" })
+                continue
+            }
+            .Text => { if b.text.is_empty() { out.push("&nbsp;"); continue } }
+        }
+        write_inline(b, mut out)
+    }
+    out
+}
+
+priv fn sign_of(bit: u32) -> str { if bit == BOLD { "**" } else if bit == ITALIC { "*" } else { "~~" } }
+
+priv fn write_table(b: Block, mut out: str) {
+    let rows = b.grid()
+    for r in 0..rows.len() {
+        if r > 0 { out.push("\n") }
+        out.push("|")
+        for c in rows[r] {
+            let one = ""
+            write_inline(c, mut one)
+            out.push(" ${one.replace("|", "\\|")} |")
+        }
+        if r == 0 { out.push("\n|"); for _ in rows[r] { out.push(" --- |") } }
+    }
+}
+
+/// Writes styled text, one link at a time.
+pub fn write_inline(b: Block, mut out: str) { write_inline_as(b, false, mut out) }
+
+/// The same, for Quarto when `quarto` is on; see `qmd.blood`.
+pub fn write_inline_as(b: Block, quarto: bool, mut out: str) {
+    let i: u64 = 0
+    while i < b.text.len() {
+        let link = b.marks[i] / LINK
+        let end = i
+        while end < b.text.len() && b.marks[end] / LINK == link { end += 1 }
+        let url = b.url_of(b.marks[i])
+        let part = b.part(i, end)
+        for j in 0..part.marks.len() { part.marks[j] = part.marks[j] & STYLE }
+        if url.is_empty() { write_styled(part, i == 0, quarto, false, mut out) }
+        else if part.text == url && bare_address(url) == url.len() && (!quarto || quarto_address(url) == url) { out.push("<$url>") }
+        else {
+            out.push("[")
+            write_styled(part, false, quarto, true, mut out)
+            if quarto { out.push("](${quarto_address(url)})"); i = end; continue }
+            out.push(if url.contains("(") || url.contains(")") || url.contains(" ") { "](<$url>)" } else { "]($url)" })
+        }
+        i = end
+    }
+}
+
+priv fn write_styled(b: Block, line_start: bool, quarto: bool, linked: bool, mut out: str) {
+    let text = b.text
+    let marks = b.marks.clone()
+    // Styled text can't start or end with a space in Markdown.
+    for bit in [BOLD, ITALIC, STRIKE] {
+        for i in 0..marks.len() { if is_space(text.byte(i)) && (i == 0 || (marks[i - 1] & bit) == 0) { marks[i] = marks[i] & ~bit } }
+        for back in 0..marks.len() {
+            let i = marks.len() - 1 - back
+            if is_space(text.byte(i)) && (i + 1 == marks.len() || (marks[i + 1] & bit) == 0) { marks[i] = marks[i] & ~bit }
+        }
+    }
+    let open: Vec<u32> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let m = marks[i]
+        let end = i
+        while end < text.len() && marks[end] == m { end += 1 }
+        // Closes what ends here, and what was opened after it.
+        let keep: u64 = 0
+        while keep < open.len() && (m & open[keep]) != 0 { keep += 1 }
+        while open.len() > keep { let bit = open.pop() catch { _ => break }; out.push(sign_of(bit)) }
+        for bit in [BOLD, STRIKE, ITALIC] { if (m & bit) != 0 && !open.contains(bit) { out.push(sign_of(bit)); open.push(bit) } }
+        if (m & CODE) != 0 {
+            let run = text[i..end]
+            let tick = "`"
+            while run.contains(tick) || (quarto && tick.len() == 1 && looks_like_r(run)) { tick.push("`") }
+            if tick.len() > 1 { out.push("$tick $run $tick") } else { out.push("$tick$run$tick") }
+        } else if quarto { escape_quarto(text, i, end, line_start, linked, mut out) }
+        else { escape(text, i, end, line_start, mut out) }
+        i = end
+    }
+    while !open.is_empty() { let bit = open.pop() catch { _ => break }; out.push(sign_of(bit)) }
+}
+
+/// Writes text so that reading it as Markdown gives the same text.
+priv fn escape(text: str, from: u64, to: u64, fresh: bool, mut out: str) {
+    let plain = from
+    for i in from..to {
+        let c = text.byte(i)
+        let line_start = i == 0 && fresh
+        let special = c == '\\' || c == '*' || c == '`' || c == '<'
+            || (c == ']' && i + 1 < text.len() && (text.byte(i + 1) == '(' || text.byte(i + 1) == '['))
+            || (c == '&' && i + 1 < text.len() && (is_alnum(text.byte(i + 1)) || text.byte(i + 1) == '#') && text[i..text.len()].contains(";"))
+            || (c == '_' && !(i > 0 && i + 1 < text.len() && is_alnum(text.byte(i - 1)) && is_alnum(text.byte(i + 1))))
+            || (c == '~' && ((i > 0 && text.byte(i - 1) == '~') || (i + 1 < text.len() && text.byte(i + 1) == '~')))
+            || (line_start && (c == '#' || c == '>' || ((c == '-' || c == '+') && (i + 1 == text.len() || is_space(text.byte(i + 1)) || text.byte(i + 1) == c)) || c == '[' || c == '&' || c == '='))
+            || (fresh && (c == '.' || c == ')') && i > 0 && digits_only(text[0..i]) && (i + 1 == text.len() || is_space(text.byte(i + 1))))
+        if c == '\n' {
+            out.push(text[plain..i])
+            out.push("<br>")
+            plain = i + 1
+        } else if special {
+            out.push(text[plain..i])
+            out.push("\\")
+            plain = i
+        }
+    }
+    out.push(text[plain..to])
+}
+
+pub fn digits_only(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    !s.is_empty()
+}
+
+/// The text of `blocks` without any marks, for pasting elsewhere as plain text.
+pub fn to_plain(blocks: [Block]) -> str {
+    let out = ""
+    for i in 0..blocks.len {
+        if i > 0 { out.push("\n") }
+        let b = blocks[i].clone()
+        b.flatten()
+        out.push(b.text)
+    }
+    out
+}

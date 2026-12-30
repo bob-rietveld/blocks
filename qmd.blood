@@ -1,0 +1,243 @@
+/// A page as Quarto Markdown, which is what Substance takes. It is Markdown with more signs that
+/// mean something, such as `@` for a citation and `$` for an equation, so more of them are escaped.
+namespace blocks
+
+/// The width Substance gives a picture that fills the page.
+const FULL_WIDTH: u64 = 720
+
+/// What goes to Substance for a page.
+pub struct Paper {
+    pub title: str
+    pub source: str
+    /// The files in the `images` folder that the page shows, each once.
+    pub pictures: Vec<str>
+}
+
+/// Writes a page. Blocks without words are left out.
+pub fn paper_of(blocks: [Block]) -> Paper {
+    let title = title_of(blocks).replace("\n", " ")
+    let out = "---\ntitle: ${std.json.encode(title)}\n---\n"
+    let pictures: Vec<str> = []
+    // How deep the lists go here; Markdown has no level without the one above it.
+    let inside: u64 = 0
+    let before: Option<Kind> = .None
+    let nums = numbers(blocks)
+    for i in 0..blocks.len {
+        let b = blocks[i].clone()
+        if b.kind is .Title || (b.text.trim().is_empty() && !b.kind.is_solid()) { continue }
+        if b.kind is .Image && !is_picture_name(b.src) { continue }
+        let nests = b.kind.is_list() || b.kind is .Text
+        let level = if nests { std.num.min(b.depth, inside) } else { 0 }
+        // A list that starts at another number than 1 needs an empty line above it.
+        let same = b.kind.is_list() && before is .Some(k) && k == b.kind && !(b.kind is .Number && level >= inside && nums[i] != 1)
+        out.push(if same { "\n" } else { "\n\n" })
+        let edge = ""
+        for _ in 0..level { edge.push("    ") }
+        out.push(edge)
+        inside = if b.kind.is_list() { level + 1 } else if nests { level } else { 0 }
+        before = .Some(b.kind)
+        match b.kind {
+            .H1 => { out.push("# "); write_words(b, " ", mut out) }
+            .H2 => { out.push("## "); write_words(b, " ", mut out) }
+            .H3 => { out.push("### "); write_words(b, " ", mut out) }
+            .Bullet => { out.push("- "); write_words(b, "\\\n$edge    ", mut out) }
+            .Number => { out.push("${nums[i]}. "); write_words(b, "\\\n$edge    ", mut out) }
+            .Todo => { out.push(if b.done { "- [x] " } else { "- [ ] " }); write_words(b, "\\\n$edge    ", mut out) }
+            .Quote => { out.push("> "); write_words(b, "\\\n> ", mut out) }
+            .Divider => out.push("---")
+            .Code => {
+                let fence = "```"
+                while b.text.contains(fence) { fence.push("`") }
+                out.push("$fence\n${b.text}\n$fence")
+            }
+            .Table => write_rows(b, mut out)
+            .Image => {
+                if !pictures.contains(b.src) { pictures.push(b.src.clone()) }
+                out.push("![${caption_of(b.text)}](images/${b.src})")
+                if b.wide < 100 { out.push("{width=\"${std.num.min(FULL_WIDTH * b.wide / 100, std.num.max(b.px_w, 1))}\"}") }
+            }
+            _ => write_words(b, "\\\n$edge", mut out)
+        }
+    }
+    out.push("\n")
+    Paper { title: move title, source: move out, pictures: move pictures }
+}
+
+/// A caption is plain text there, so nothing in it is escaped. Brackets have to come in pairs.
+priv fn caption_of(text: str) -> str {
+    let open: i64 = 0
+    let fits = true
+    for i in 0..text.len() {
+        if text.byte(i) == '[' { open += 1 }
+        if text.byte(i) == ']' { open -= 1 }
+        if open < 0 || open > 1 { fits = false }
+    }
+    let one = text.replace("\n", " ")
+    if fits && open == 0 { one } else { one.replace("[", "(").replace("]", ")") }
+}
+
+priv fn write_rows(b: Block, mut out: str) {
+    let rows = b.grid()
+    for r in 0..rows.len() {
+        if r > 0 { out.push("\n") }
+        out.push("|")
+        for c in rows[r] {
+            let cell = ""
+            write_words(c, "<br>", mut cell)
+            // Bars in code aren't escaped yet.
+            out.push(" ${cell.replace("\\|", "|").replace("|", "\\|")} |")
+        }
+        if r == 0 { out.push("\n|"); for _ in rows[r] { out.push(" --- |") } }
+    }
+}
+
+/// Writes the words of a block, with `turn` for each line break in them.
+priv fn write_words(b: Block, turn: str, mut out: str) {
+    // Spaces around a line mean something in Markdown, and a line can't be empty.
+    let from: u64 = 0
+    let first = true
+    while from <= b.text.len() {
+        let end = b.text.find_from("\n", from) catch { _ => b.text.len() }
+        let (a, z) = (from, end)
+        while a < z && is_space(b.text.byte(a)) { a += 1 }
+        while z > a && is_space(b.text.byte(z - 1)) { z -= 1 }
+        if a < z {
+            if !first { out.push(turn) }
+            let line = ""
+            write_inline_as(b.part(a, z), true, mut line)
+            out.push(line)
+            first = false
+        }
+        from = end + 1
+    }
+}
+
+/// Whether the code would be run as R in the middle of a sentence.
+pub fn looks_like_r(code: str) -> bool {
+    let t = code.trim()
+    t.starts_with("r ") || t.starts_with("{r}")
+}
+
+/// An address that can stand between the brackets of a link.
+pub fn quarto_address(url: str) -> str {
+    let out = ""
+    let plain: u64 = 0
+    for i in 0..url.len() {
+        let name = match url.byte(i) {
+            ' ' => "%20"
+            '(' => "%28"
+            ')' => "%29"
+            '<' => "%3C"
+            '>' => "%3E"
+            '"' => "%22"
+            '\'' => "%27"
+            '\\' => "%5C"
+            '$' => "%24"
+            '{' => "%7B"
+            '}' => "%7D"
+            '|' => "%7C"
+            '`' => "%60"
+            '\n' => "%0A"
+            '[' => "%5B"
+            ']' => "%5D"
+            '@' => "%40"
+            '^' => "%5E"
+            '&' => if url.contains(";") { "&amp;" } else { continue }
+            _ => continue
+        }
+        out.push(url[plain..i])
+        out.push(name)
+        plain = i + 1
+    }
+    out.push(url[plain..url.len()])
+    out
+}
+
+priv fn near_word(text: str, i: u64) -> bool { i < text.len() && is_alnum(text.byte(i)) }
+
+/// Writes text so that Quarto reads the same text. `fresh` says that it starts a line, and `linked`
+/// that it is the words of a link.
+pub fn escape_quarto(text: str, from: u64, to: u64, fresh: bool, linked: bool, mut out: str) {
+    let plain = from
+    let i = from
+    while i < to {
+        let c = text.byte(i)
+        // An address that isn't a link here would become one with escapes in it.
+        if c == 'h' && !linked && !(i > 0 && near_word(text, i - 1)) {
+            let n = bare_address(text[i..to])
+            if n > 0 {
+                let url = text[i..(i + n)].clone()
+                out.push(text[plain..i])
+                let safe = quarto_address(url)
+                if safe == url { out.push("<$url>") } else { out.push("["); escape_signs(url, mut out); out.push("]($safe)") }
+                i += n
+                plain = i
+                continue
+            }
+        }
+        let line_start = i == 0 && fresh
+        let twin = i > 0 && text.byte(i - 1) == c
+        let sign = c == '\\' || c == '*' || c == '_' || c == '[' || c == ']' || c == '<' || c == '>'
+            || c == '#' || c == '~' || c == '|' || c == '"'
+            || (c == '\'' && !(i > 0 && near_word(text, i - 1) && near_word(text, i + 1)))
+            || ((c == '-' || c == '.') && twin)
+            || (line_start && (c == '-' || c == '+' || c == ':' || c == '='))
+            || (fresh && c == ':' && text[0..i] == "Table")
+            || (fresh && (c == '.' || c == ')') && i > 0 && i < 10 && counts(text[0..i]) && (i + 1 == text.len() || is_space(text.byte(i + 1))))
+        // Substance looks for these before it looks at escapes, so they are written by number.
+        let code = match c {
+            '`' => "&#96;"
+            '@' => "&#64;"
+            '$' => "&#36;"
+            '^' => "&#94;"
+            '{' => "&#123;"
+            '}' => "&#125;"
+            '!' => if i + 1 == to || !is_space(text.byte(i + 1)) { "&#33;" } else { "" }
+            '&' => if near_word(text, i + 1) || (i + 1 < text.len() && text.byte(i + 1) == '#') { "&amp;" } else { "" }
+            _ => ""
+        }
+        if !code.is_empty() {
+            out.push(text[plain..i])
+            out.push(code)
+            plain = i + 1
+        } else if sign {
+            out.push(text[plain..i])
+            out.push("\\")
+            plain = i
+        }
+        i += 1
+    }
+    out.push(text[plain..to])
+}
+
+priv fn escape_signs(text: str, mut out: str) {
+    let plain: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= 128 || is_alnum(c) || is_space(c) { continue }
+        out.push(text[plain..i])
+        out.push("&#$c;")
+        plain = i + 1
+    }
+    out.push(text[plain..text.len()])
+}
+
+/// Whether `s` is a number, a letter or a Roman number, as in front of an item of a list.
+priv fn counts(s: str) -> bool {
+    let t = if s.starts_with("(") { s[1..s.len()] } else { s }
+    if t.is_empty() || digits_only(t) { return !t.is_empty() }
+    if t.len() == 1 { return is_alnum(t.byte(0)) }
+    for i in 0..t.len() {
+        let c = t.byte(i) | 32
+        if !(c == 'i' || c == 'v' || c == 'x' || c == 'l' || c == 'c' || c == 'd' || c == 'm') { return false }
+    }
+    true
+}
+
+/// `--to-quarto PAGE`: writes the saved page in that file as it goes to Substance.
+pub fn show_quarto(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let text = std.sys.Fs.read_text(path) catch { _ => return 1 }
+    let .Some(blocks) = load_page(text) else { std.sys.Stdio.eprintln("That isn't a page"); return 1 }
+    std.sys.Stdio.write_out(paper_of(blocks).source) catch { _ => return 1 }
+    0
+}

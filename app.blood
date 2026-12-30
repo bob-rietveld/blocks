@@ -1,0 +1,998 @@
+/// The window's state and what each key, click and message does to it.
+namespace blocks
+
+pub const SIDE: f32 = 230.0
+/// Rows a menu shows at once.
+pub const MENU_ROWS: u64 = 8
+pub const ROW: f32 = 32.0
+
+/// What a menu row does.
+@derive(Copy, Eq)
+pub enum Act { Be { kind: Kind }, Ask, Do { task: Task }, Copy, Remove, Table, Picture, Wide { part: u64 } }
+
+pub struct Item { pub label: str, pub symbol: str, pub hint: str, pub act: Act }
+
+pub enum Msg {
+    /// Mouse and keyboard on the page.
+    Ev { ev: ui.InputEvent }
+    Blink { turn: u64 }
+    /// Looks for news from Claude.
+    Listen
+    Save { rev: u64 }
+    Pick { at: u64 }
+    Mark { bit: u32 }
+    Turn { kind: Kind }
+    OpenAi
+    Prompt { text: str }
+    /// Return in the prompt.
+    Send
+    Choose { step: i64 }
+    Offered { task: Task }
+    Stop
+    Accept
+    Retry
+    Close
+    KeyEv { ev: ui.InputEvent }
+    KeySave
+    KeyOpen
+    KeyPage
+    Open { at: u64 }
+    NewPage
+    CopyAll
+    DropPage
+    /// Rows and columns of the table the caret is in.
+    Shape { how: Grow }
+    LinkOpen
+    LinkText { text: str }
+    LinkSave
+    LinkDrop
+    LinkGo
+    LinkClose
+    /// Asks for documents and makes pages of them.
+    Import
+    Refocus
+    /// A button of the panel for Substance.
+    Desk { press: Press }
+}
+
+pub enum Drag {
+    None
+    Text
+    /// Blocks `first..=last` are being moved to before `dest`.
+    Move { first: u64, last: u64, dest: u64, moved: bool }
+}
+
+@derive(Copy, Eq)
+pub enum Phase { Off, Asking, Writing, Ready, Failed }
+
+pub struct Ai {
+    pub phase: Phase = .Off
+    pub prompt: str = ""
+    /// The highlighted row in the list of offers.
+    pub pick: u64 = 0
+    /// The page before Claude wrote in it.
+    pub base: Option<Snap> = .None
+    pub below: bool = false
+    /// Claude's answer so far, in Markdown.
+    pub answer: str = ""
+    pub asked: str = ""
+    pub run: u64 = 0
+    pub from: Pos = Pos {}
+    pub to: Pos = Pos {}
+    pub note: str = ""
+}
+
+pub enum Menu {
+    None
+    /// The `/` menu; what is typed after `from` narrows it.
+    Slash { from: Pos }
+    /// The menu of a block's handle.
+    Handle { block: u64 }
+}
+
+pub struct State {
+    pub ed: Editor
+    pub lay: Layout = Layout {}
+    pub laid: u64 = 0
+    pub page_w: f32 = 900.0
+    pub page_h: f32 = 700.0
+    pub window: u64 = 0
+    pub scroll: f32 = 0.0
+    /// The column that up and down keep to.
+    pub goal: Option<f32> = .None
+    pub drag: Drag = .None
+    pub hover: Option<u64> = .None
+    pub menu: Menu = .None
+    pub pick: u64 = 0
+    pub ai: Ai = Ai {}
+    /// Whether the panel for the API key is open, what is typed in it, and what it says.
+    pub key_open: bool = false
+    pub key_text: str = ""
+    pub key_note: str = ""
+    /// Whether the panel for a link is open, and the address in it.
+    pub link_open: bool = false
+    pub link_text: str = ""
+    /// The pictures the graphics card has, by file name. 0 is one that can't be shown.
+    pub shown: Map<str, u32> = Map.new()
+    pub dir: str = ""
+    pub pages: Vec<Page> = []
+    pub open: u64 = 0
+    pub saved: u64 = 0
+    /// Where the open page went in Substance.
+    pub sent: Sent = Sent {}
+    pub note: str = ""
+    pub focused: bool = true
+    pub lit: bool = true
+    pub blink: u64 = 0
+    pub composing: str = ""
+    /// The last text copied here with its blocks, so a paste keeps every style.
+    pub copied: str = ""
+    pub copied_blocks: Vec<Block> = []
+    /// Work for the thread that talks to Claude, and requests it should drop.
+    pub jobs: Vec<Job> = []
+    pub stops: Vec<u64> = []
+    pub desk: Desk = Desk {}
+    pub desk_stops: Vec<u64> = []
+    /// How far the baseline is below the top of a line, per point of size, by face.
+    pub ascents: Vec<f32> = []
+}
+
+/// The keyboard focus of the page.
+pub fn page_id() -> ui.Id { ui.key("root").child("main").child("page") }
+
+pub fn all_items() -> Vec<Item> {
+    [
+        Item { label: "Ask Claude", symbol: "sparkles", hint: "⌘J", act: .Ask }
+        Item { label: "Continue writing", symbol: "pencil.line", hint: "", act: .Do { task: .Continue } }
+        Item { label: "Text", symbol: "text.alignleft", hint: "", act: .Be { kind: .Text } }
+        Item { label: "Heading 1", symbol: "H1", hint: "#", act: .Be { kind: .H1 } }
+        Item { label: "Heading 2", symbol: "H2", hint: "##", act: .Be { kind: .H2 } }
+        Item { label: "Heading 3", symbol: "H3", hint: "###", act: .Be { kind: .H3 } }
+        Item { label: "Bulleted list", symbol: "list.bullet", hint: "-", act: .Be { kind: .Bullet } }
+        Item { label: "Numbered list", symbol: "list.number", hint: "1.", act: .Be { kind: .Number } }
+        Item { label: "To-do list", symbol: "checklist", hint: "[]", act: .Be { kind: .Todo } }
+        Item { label: "Quote", symbol: "text.quote", hint: ">", act: .Be { kind: .Quote } }
+        Item { label: "Code", symbol: "curlybraces", hint: "```", act: .Be { kind: .Code } }
+        Item { label: "Table", symbol: "tablecells", hint: "", act: .Table }
+        Item { label: "Picture", symbol: "photo", hint: "", act: .Picture }
+        Item { label: "Divider", symbol: "minus", hint: "---", act: .Be { kind: .Divider } }
+        Item { label: "Summarize this page", symbol: "text.append", hint: "", act: .Do { task: .Sum } }
+    ]
+}
+
+pub fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() { out.push_byte(std.text.ascii_lower(s.byte(i))) }
+    out.to_str() catch { _ => "" }
+}
+
+priv fn matches(label: str, words: str) -> bool { lower(label).contains(lower(words.trim())) }
+
+/// The rows of the open menu.
+pub fn State.items(s: State) -> Vec<Item> {
+    match s.menu {
+        .None => []
+        .Slash(from) => {
+            let text = s.ed.blocks[from.block].text
+            let words = if s.ed.caret.block == from.block && s.ed.caret.at > from.at { text[(from.at + 1)..s.ed.caret.at] } else { "" }
+            [x.clone() for x in all_items() if matches(x.label, words)]
+        }
+        .Handle(block) => {
+            let out: Vec<Item> = [
+                Item { label: "Ask Claude", symbol: "sparkles", hint: "⌘J", act: .Ask }
+                Item { label: "Duplicate", symbol: "plus.square.on.square", hint: "⌘D", act: .Copy }
+                Item { label: "Delete", symbol: "trash", hint: "", act: .Remove }
+            ]
+            let here = s.ed.blocks[std.num.min(block, s.ed.blocks.len() - 1)].kind
+            if here is .Image {
+                let sizes: [(str, u64); 3] = [("Full width", 100), ("Medium", 60), ("Small", 30)]
+                for (label, part) in sizes { out.push(Item { label: label.clone(), symbol: "photo", hint: "", act: .Wide { part } }) }
+            }
+            if here.is_solid() { return move out }
+            for x in all_items() { if x.act is .Be(kind) && !(kind is .Divider) { out.push(x.clone()) } }
+            out
+        }
+    }
+}
+
+/// What the AI panel offers for what is selected and typed.
+pub fn State.offered(s: State) -> Vec<Offer> {
+    if !(s.ai.phase is .Asking) { return [] }
+    let picked = s.ed.selecting()
+    [o.clone() for o in offers() if o.on_selection == picked && matches(o.label, s.ai.prompt)]
+}
+
+pub fn State.layout(mut s: State) needs { Ruler } {
+    if s.laid == s.ed.rev + 1 && s.lay.page_w == s.page_w { return }
+    s.lay = Layout.of(s.ed.blocks, s.page_w)
+    s.laid = s.ed.rev + 1
+}
+
+priv fn State.scroll_to(mut s: State, y: f32) {
+    let most = std.num.max(s.lay.h + s.page_h * 0.45 - s.page_h, 0.0)
+    s.scroll = std.num.max(std.num.min(y, most), 0.0)
+}
+
+/// Scrolls so the caret is in sight, with `room` points below it.
+priv fn State.reveal(mut s: State, room: f32) needs { Ruler } {
+    s.layout()
+    let line = s.lay.lines[s.lay.line_of(s.ed.caret)]
+    if line.y < s.scroll + BAR + 12.0 { s.scroll_to(line.y - BAR - 24.0) }
+    else if line.y + line.h + room > s.scroll + s.page_h { s.scroll_to(line.y + line.h + room - s.page_h) }
+}
+
+priv fn State.wake(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    s.lit = true
+    s.blink += 1
+    cmds.after(std.time.millis(560), .Blink { turn: s.blink })
+}
+
+/// After an edit: closes a menu that no longer fits, saves soon, shows the caret.
+priv fn State.edited(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Ruler } {
+    s.goal = .None
+    if s.menu is .Slash(from) {
+        let c = s.ed.caret
+        let still = c.block == from.block && c.at > from.at && from.at < s.ed.blocks[from.block].text.len() && s.ed.blocks[from.block].text.byte(from.at) == '/'
+        if !still || s.items().is_empty() { s.menu = .None }
+        s.pick = 0
+    }
+    s.save_soon(mut cmds)
+    s.reveal(40.0)
+}
+
+priv fn State.save_soon(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.ed.rev != s.saved { cmds.after(std.time.millis(500), .Save { rev: s.ed.rev }) }
+}
+
+/// Writes the open page. While Claude's answer waits for a yes, the page without it is written.
+pub fn State.save(mut s: State) needs { std.sys.Fs } {
+    if s.ed.rev == s.saved || s.pages.is_empty() { return }
+    let rev = s.ed.rev
+    let blocks = if s.ai.base is .Some(base) { base.blocks.clone() } else { s.ed.blocks.clone() }
+    s.pages[s.open].title = title_of(blocks)
+    if write_page(s.dir, s.pages[s.open].file, blocks, s.sent) { s.saved = rev; s.note = "Saved" } else { s.note = "Couldn't save" }
+}
+
+/// Opens a page. Answers false, and stays where it was, when the file can't be read: showing an
+/// empty page instead would save over it.
+pub fn State.show(mut s: State, at: u64) -> bool needs { std.sys.Fs } {
+    if at >= s.pages.len() { return false }
+    let .Some((blocks, sent)) = read_page(s.dir, s.pages[at].file) else { s.note = "Couldn't open that page"; return false }
+    s.ed = Editor.new(move blocks)
+    s.sent = move sent
+    s.saved = s.ed.rev
+    s.laid = 0
+    s.open = at
+    s.scroll = 0.0
+    s.menu = .None
+    s.link_open = false
+    s.note = ""
+    let first = if s.ed.blocks[0].text.is_empty() { Pos {} } else { s.ed.last() }
+    s.ed.go(first, false)
+    true
+}
+
+/// Saves before going to another page. Answers false when that failed, so nothing typed is lost.
+pub fn State.can_leave(mut s: State) -> bool needs { std.sys.Fs } { s.save(); s.saved == s.ed.rev }
+
+pub fn State.start(dir: str, window: u64) -> State needs { std.sys.Fs, std.sys.Clock } {
+    let s = State { ed: Editor.empty(), dir: dir.clone(), window }
+    s.pages = list_pages(dir)
+    if s.pages.is_empty() {
+        s.add_page()
+        s.ed = Editor.new(welcome())
+        s.ed.rev = s.saved + 1
+        s.laid = 0
+        s.save()
+        s.ed.go(Pos { block: s.ed.blocks.len() - 1, at: 0 }, false)
+    } else if !s.show(0) { s.add_page() }
+    s
+}
+
+priv fn welcome() -> Vec<Block> {
+    let out: Vec<Block> = [Block.new(.Title, "Welcome to Blocks")]
+    for b in from_md("Everything on a page is a block. Type **/** on an empty line to choose one, or use Markdown: `#` and a space makes a heading, `-` a list, `[]` a to-do.\n\n## Try it\n\n- [ ] Tick this box\n- [ ] Select some text and make it **bold**, *italic* or `code`\n- [ ] Drag a block by the handle on its left\n- [ ] Press ⌘J and ask Claude to write something\n\n> Pages save by themselves as you type.\n\n&nbsp;") { out.push(b.clone()) }
+    out
+}
+
+/// Adds an empty page at the top of the list and opens it.
+pub fn State.add_page(mut s: State) needs { std.sys.Fs, std.sys.Clock } { s.add_page_of([Block.new(.Title, ""), Block {}]) }
+
+/// Adds a page that holds `blocks` and opens it.
+pub fn State.add_page_of(mut s: State, move blocks: Vec<Block>) needs { std.sys.Fs, std.sys.Clock } {
+    let stamp = std.time.wall_ns() / 1_000_000
+    // Two pages made in the same moment still get files of their own.
+    while s.pages.len() > 0 && s.pages[0].file >= "$stamp.json" && s.pages[0].file.len() == "$stamp.json".len() { stamp += 1 }
+    s.pages.insert(0, Page { file: "$stamp.json", title: "Untitled" }) catch { _ => return }
+    s.open = 0
+    s.ed = Editor.new(move blocks)
+    s.sent = Sent {}
+    s.link_open = false
+    s.ed.rev = 1
+    s.saved = 0
+    s.laid = 0
+    s.scroll = 0.0
+    s.menu = .None
+    s.save()
+}
+
+/// Moves the page to the Trash and opens the one next to it.
+priv fn State.drop_page(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    s.save()
+    let cmd = std.sys.command("/usr/bin/trash")
+    cmd.args = ["${s.dir}/${s.pages[s.open].file}"]
+    let _done = std.sys.Process.run(cmd) catch { _ => { s.note = "Couldn't delete"; return } }
+    let _ = try s.pages.remove(s.open)
+    let next = std.num.min(s.open, std.num.max(s.pages.len(), 1) - 1)
+    if !s.show(next) { s.add_page() }
+}
+
+/// Carries out a menu row.
+priv fn State.act(mut s: State, act: Act, mut cmds: ui.Cmds<Msg>) needs { Ruler } {
+    let menu = std.mem.replace(mut s.menu, .None)
+    if menu is .Slash(from) {
+        let end = s.ed.caret
+        s.ed.go(from, false)
+        s.ed.go(end, true)
+        s.ed.backspace(false)
+    }
+    if menu is .Handle(block) {
+        if !s.ed.selecting() || s.ed.range().0.block > block || s.ed.range().1.block < block { s.ed.go(Pos { block, at: 0 }, false) }
+    }
+    match act {
+        .Be(kind) => {
+            if kind is .Divider { s.ed.add_divider() }
+            else if s.ed.blocks[s.ed.caret.block].kind.is_solid() && !s.ed.selecting() { let _ = s.ed.new_below(); s.ed.set_kind(kind) }
+            else if !(s.ed.blocks[s.ed.caret.block].kind == kind) || s.ed.selecting() { s.ed.set_kind(kind) }
+        }
+        .Ask => s.open_ai()
+        .Do(task) => { s.open_ai(); for o in offers() { if o.task == task { s.ask(o.words, o.below, mut cmds) } } }
+        .Copy => s.ed.duplicate()
+        .Remove => s.ed.remove_blocks()
+        .Table => s.ed.add_table()
+        .Picture => s.jobs.push(.PickPicture)
+        .Wide(part) => s.ed.set_wide(part)
+    }
+    s.edited(mut cmds)
+    if s.ai.phase is .Off { cmds.focus(page_id()) } else { s.ai_shown(mut cmds) }
+}
+
+
+/// Opens the panel where a person tells Claude what to do.
+pub fn State.open_ai(mut s: State) {
+    if !(s.ai.phase is .Off) { return }
+    s.menu = .None
+    s.link_open = false
+    s.ai = Ai { phase: .Asking, base: .Some(s.ed.snap()), run: s.ai.run }
+}
+
+pub fn prompt_id() -> ui.Id { ui.key("root").child("main").child("ai").child("top").child("prompt") }
+pub fn secret_id() -> ui.Id { ui.key("root").child("keys").child("panel").child("secret") }
+
+priv fn State.ai_shown(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Ruler } {
+    s.reveal(300.0)
+    cmds.focus(prompt_id())
+}
+
+/// Sends a request to Claude about the page as it was when the panel opened.
+priv fn State.ask(mut s: State, words: str, below: bool, mut cmds: ui.Cmds<Msg>) {
+    let .Some(base) = s.ai.base else { return }
+    if s.ai.phase is .Ready { s.ai.asked = follow_up(words, s.ai.asked, s.ai.answer) }
+    else {
+        let from = if base.caret.before(base.anchor) { base.caret } else { base.anchor }
+        let to = if base.caret.before(base.anchor) { base.anchor } else { base.caret }
+        let before: Vec<Block> = [base.blocks[i].clone() for i in 0..from.block]
+        if from.at > 0 { before.push(base.blocks[from.block].part(0, from.at)) }
+        let after: Vec<Block> = []
+        if to.at < base.blocks[to.block].text.len() { after.push(base.blocks[to.block].part(to.at, base.blocks[to.block].text.len())) }
+        for i in (to.block + 1)..base.blocks.len() { after.push(base.blocks[i].clone()) }
+        s.ai.asked = question(words, to_md(filled(before)), if from == to { "" } else { to_md(s.ed.selected()) }, to_md(filled(after)))
+        s.ai.below = below
+    }
+    s.ai.prompt = ""
+    s.send_ask(mut cmds)
+}
+
+/// The blocks that hold something.
+priv fn filled(blocks: [Block]) -> Vec<Block> { [b.clone() for b in blocks if !b.text.is_empty() || b.kind.is_solid()] }
+
+priv fn State.send_ask(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    s.ai.run += 1
+    s.ai.answer = ""
+    s.ai.note = ""
+    s.ai.phase = .Writing
+    s.jobs.push(.Ask { run: s.ai.run, text: s.ai.asked.clone() })
+    cmds.send(.Listen)
+}
+
+/// Takes in one piece of news from the worker.
+pub fn State.hear(mut s: State, move n: News, mut cmds: ui.Cmds<Msg>) {
+    match move n {
+        .Part { run, text } => { if run == s.ai.run && s.ai.phase is .Writing { s.ai.answer.push(text) } }
+        .Done { run, cut_off } => {
+            if run != s.ai.run || !(s.ai.phase is .Writing) { return }
+            if s.ai.answer.trim().is_empty() { s.fail("Claude had nothing to add."); return }
+            s.ai.phase = .Ready
+            s.ai.note = if cut_off { "The answer was too long and stops early." } else { "" }
+        }
+        .Failed { run, why } => { if run == s.ai.run && s.ai.phase is .Writing { s.fail(why) } }
+        .NeedKey { run, why } => {
+            if run != s.ai.run || !(s.ai.phase is .Writing) { return }
+            s.key_open = true
+            s.key_note = why.clone()
+            cmds.focus(secret_id())
+        }
+        .KeySaved { ok } => {
+            if !ok { s.key_note = "The keychain didn't take the key."; return }
+            s.key_open = false
+            s.key_note = ""
+            if s.ai.phase is .Writing { s.send_ask(mut cmds) } else { cmds.focus(page_id()) }
+        }
+    }
+}
+
+priv fn State.fail(mut s: State, why: str) {
+    if s.ai.base is .Some(base) { s.ed.put_back(base.clone()) }
+    s.ai.answer = ""
+    s.ai.phase = .Failed
+    s.ai.note = why.clone()
+}
+
+/// Shows the answer so far in the page.
+pub fn State.show_answer(mut s: State) needs { Ruler, std.sys.Fs } {
+    let .Some(base) = s.ai.base else { return }
+    if s.ai.answer.is_empty() { return }
+    let new = from_md(s.ai.answer)
+    settle(mut new, s.dir)
+    let (from, to) = s.ed.show_answer(base, new, s.ai.below)
+    s.ai.from = from
+    s.ai.to = to
+    s.reveal(150.0)
+}
+
+priv fn State.close_ai(mut s: State, keep: bool, mut cmds: ui.Cmds<Msg>) needs { Ruler } {
+    let base = std.mem.replace(mut s.ai.base, .None)
+    if s.ai.phase is .Writing { s.stops.push(s.ai.run); s.ai.run += 1 }
+    if move base is .Some(b) {
+        if keep { s.ed.keep_from(move b); s.ed.go(s.ai.to, false) } else if !(s.ai.phase is .Asking) { s.ed.put_back(move b) }
+    }
+    s.ai = Ai { run: s.ai.run }
+    cmds.focus(page_id())
+    s.edited(mut cmds)
+}
+
+/// Stops Claude and keeps what is there to look at.
+priv fn State.stop_ai(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Ruler } {
+    s.stops.push(s.ai.run)
+    s.ai.run += 1
+    if s.ai.answer.trim().is_empty() { s.fail("Stopped.") } else { s.ai.phase = .Ready }
+    s.ai_shown(mut cmds)
+}
+
+/// The blocks the text on the clipboard stands for.
+priv fn State.paste(mut s: State) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs } {
+    let files = ui.desktop.clipboard_read_files() catch { _ => [] }
+    let added = false
+    for f in files { if s.add_picture_file(f) { added = true } }
+    if added { return }
+    if (ui.engine.host_clipboard_read(s.window) ?? "").is_empty() {
+        let png = ui.desktop.clipboard_read_png() catch { _ => .None }
+        if png is .Some(bytes) {
+            if keep_picture(s.dir, bytes, "") is .Some(b) { s.ed.add_solid(b.clone()) } else { s.note = "Couldn't read that picture" }
+        }
+        return
+    }
+    let text = ui.engine.host_clipboard_read(s.window) ?? ""
+    if text.is_empty() { return }
+    s.take_in(text)
+}
+
+/// Puts text from the clipboard at the caret, as the blocks it stands for.
+pub fn State.take_in(mut s: State, text: str) needs { std.sys.Fs } {
+    if text == s.copied { s.ed.insert(s.copied_blocks); return }
+    if s.ed.blocks[s.ed.range().0.block].kind is .Code { s.ed.insert([Block.new(.Text, text.replace("\r\n", "\n"))]); return }
+    // An address pasted over words makes a link of them.
+    let url = if bare_address(text.trim()) == text.trim().len() { web_address(text) } else { "" }
+    let (from, to) = s.ed.range()
+    if !url.is_empty() && from.block == to.block && from != to && s.ed.blocks[from.block].kind.is_rich() { s.ed.set_link(url); return }
+    let rows = tabbed(text)
+    let new: Vec<Block> = if rows.is_empty() { from_md(text) } else { [table_of(rows)] }
+    settle(mut new, s.dir)
+    s.ed.insert(new)
+}
+
+/// Rows and columns copied from a spreadsheet, which come as text with tabs; none when it isn't that.
+priv fn tabbed(text: str) -> Vec<Vec<Block>> {
+    let out: Vec<Vec<Block>> = []
+    let lines = text.replace("\r\n", "\n").split("\n")
+    if lines.len() > 0 && lines[lines.len() - 1].is_empty() { let _ = try lines.pop() }
+    let cols: u64 = 0
+    for l in lines {
+        let cells = l.split("\t")
+        if cells.len() < 2 || (cols != 0 && cells.len() != cols) || l.starts_with("\t") && lines.len() == 1 { return [] }
+        cols = cells.len()
+        out.push([Block.new(.Text, clean(c)) for c in cells])
+    }
+    out
+}
+
+/// Adds a picture from a file at the caret. Answers false when the file isn't one that can be shown.
+pub fn State.add_picture_file(mut s: State, path: str) -> bool needs { std.sys.Fs } {
+    let .Some(bytes) = read_file(path) else { return false }
+    let .Some(b) = keep_picture(s.dir, bytes, "") else { return false }
+    s.ed.add_solid(b.clone())
+    true
+}
+
+pub fn link_id() -> ui.Id { ui.key("root").child("main").child("link").child("card").child("url") }
+
+/// Opens the panel for a link: the one around the caret, or a new one on the selection.
+priv fn State.open_link(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Ruler } {
+    let c = s.ed.caret
+    s.menu = .None
+    s.link_text = ""
+    let (from, to) = s.ed.range()
+    if s.ed.link_at(if from == to { c } else { Pos { block: from.block, at: from.at + 1 } }) is .Some(found) {
+        let (a, z, url) = found
+        s.link_text = url.clone()
+        if from == to { s.ed.go(Pos { block: c.block, at: a }, false); s.ed.go(Pos { block: c.block, at: z }, true) }
+    }
+    if !s.ed.blocks[from.block].kind.is_rich() { return }
+    s.link_open = true
+    s.reveal(70.0)
+    cmds.focus(link_id())
+}
+
+pub fn State.open_address(mut s: State, url: str) needs { std.sys.Process } {
+    let safe = web_address(url)
+    if safe.is_empty() { return }
+    let cmd = std.sys.command("/usr/bin/open")
+    cmd.args = [move safe]
+    let _done = std.sys.Process.run(cmd) catch { _ => { s.note = "Couldn't open the link"; return } }
+}
+
+priv fn State.copy_out(mut s: State) needs { ui.WindowHost } {
+    if !s.ed.selecting() { return }
+    let picked = s.ed.selected()
+    let text = clip_text(picked)
+    if ui.engine.host_clipboard_write(s.window, text) { s.copied = move text; s.copied_blocks = move picked }
+}
+
+/// Copied blocks as text for other apps: plain when nothing in it is styled, else Markdown.
+pub fn clip_text(picked: [Block]) -> str {
+    let bare = picked.len == 1 && (picked[0].kind is .Text || picked[0].kind is .Title || picked[0].kind is .Code)
+    if bare { for m in picked[0].marks { if m != 0 { bare = false } } }
+    if bare { picked[0].text.clone() } else { to_md(picked) }
+}
+
+/// The handle under a point on the page: its block, and whether it is the plus.
+priv fn State.handle_at(s: State, x: f32, y: f32) -> Option<(u64, bool)> {
+    let left = s.lay.x - 50.0
+    if x < left || x >= left + 48.0 { return .None }
+    let block = s.lay.block_at(y)
+    if block == 0 { return .None }
+    let (top, tall) = s.lay.grip(block)
+    if y < top - 2.0 || y > top + tall + 2.0 { return .None }
+    .Some((block, x < left + 24.0))
+}
+
+/// The strip along a table's right or bottom edge that adds a column or row.
+pub fn State.grow_at(s: State, x: f32, y: f32) -> Option<(u64, Grow)> {
+    for g in s.lay.grids {
+        let (left, right, top, low) = (g.xs[0], g.xs[g.xs.len() - 1], g.ys[0], g.ys[g.ys.len() - 1])
+        if x >= left && x < right && y > low + 1.0 && y <= low + 15.0 { return .Some((g.block, .RowBelow)) }
+        if y >= top && y < low && x > right + 1.0 && x <= right + 17.0 { return .Some((g.block, .ColumnRight)) }
+    }
+    .None
+}
+
+priv fn State.box_at(s: State, x: f32, y: f32) -> Option<u64> {
+    let block = s.lay.block_at(y)
+    let spot = s.lay.spots[block]
+    let line = s.lay.lines[spot.first]
+    if s.ed.blocks[block].kind is .Todo && x >= spot.x - 27.0 && x < spot.x - 3.0 && y >= line.y && y <= line.y + line.h { .Some(block) } else { .None }
+}
+
+priv fn State.on_down(mut s: State, x: f32, y: f32, clicks: u32, mods: ui.Mods, mut cmds: ui.Cmds<Msg>) needs { Ruler, std.sys.Process } {
+    s.menu = .None
+    s.link_open = false
+    if s.ai.phase is .Asking || s.ai.phase is .Failed { s.close_ai(false, mut cmds) }
+    if !(s.ai.phase is .Off) { return }
+    if s.handle_at(x, y) is .Some(found) {
+        let (block, plus) = found
+        if plus {
+            let empty = s.ed.blocks[block].text.is_empty() && !s.ed.blocks[block].kind.is_solid()
+            s.ed.go(Pos { block, at: s.ed.blocks[block].text.len() }, false)
+            if !empty { let _ = s.ed.new_below() }
+            s.ed.type_text("/")
+            s.menu = .Slash { from: Pos { block: s.ed.caret.block, at: s.ed.caret.at - 1 } }
+            s.edited(mut cmds)
+            return
+        }
+        let (from, to) = s.ed.range()
+        let inside = s.ed.selecting() && from.block <= block && to.block >= block && from.block > 0
+        s.drag = if inside { .Move { first: from.block, last: to.block, dest: block, moved: false } } else { .Move { first: block, last: block, dest: block, moved: false } }
+        return
+    }
+    if s.box_at(x, y) is .Some(block) { s.ed.toggle_done(block); s.edited(mut cmds); return }
+    if s.grow_at(x, y) is .Some(found) {
+        let (block, how) = found
+        let cells = s.ed.blocks[block].cells()
+        s.ed.reshape(block, cells[cells.len() - 1], how)
+        s.edited(mut cmds)
+        return
+    }
+    let p = s.lay.hit(s.ed.blocks, x, y)
+    if mods.cmd && clicks == 1 {
+        let b = s.ed.blocks[p.block]
+        for at in [p.at, p.at - std.num.min(p.at, 1)] {
+            if at < b.marks.len() && b.marks[at] >= LINK { s.open_address(b.url_of(b.marks[at])); return }
+        }
+    }
+    // A click under the last block starts a new line there.
+    if y > s.lay.h + 6.0 && clicks == 1 && !(s.ed.blocks[p.block].kind is .Text && s.ed.blocks[p.block].text.is_empty()) {
+        s.ed.go(s.ed.last(), false)
+        let _ = s.ed.new_below()
+        s.edited(mut cmds)
+        return
+    }
+    if clicks == 2 { s.ed.select_word(p) }
+    else if clicks >= 3 { let (a, z) = s.ed.blocks[p.block].cell_span(p.at); s.ed.go(Pos { block: p.block, at: a }, false); s.ed.go(Pos { block: p.block, at: z }, true) }
+    else { s.ed.go(p, mods.shift); s.drag = .Text }
+    s.goal = .None
+}
+
+priv fn State.on_move(mut s: State, x: f32, y: f32, edge: f32, mut cmds: ui.Cmds<Msg>) needs { Ruler } {
+    let block = s.lay.block_at(y)
+    s.hover = if y >= s.scroll + BAR && x > s.lay.x - 60.0 && y < s.lay.h + 10.0 { .Some(block) } else { .None }
+    match s.drag {
+        .None => {}
+        .Text => {
+            s.ed.go(s.lay.hit(s.ed.blocks, x, y), true)
+            if edge < BAR + 10.0 { s.scroll_to(s.scroll - 14.0) } else if edge > s.page_h - 16.0 { s.scroll_to(s.scroll + 14.0) }
+        }
+        .Move { first, last, dest: old, moved } => {
+            let dest = s.ed.blocks.len()
+            for back in 1..s.ed.blocks.len() {
+                let i = s.ed.blocks.len() - back
+                if y < s.lay.spots[i].y + s.lay.spots[i].h / 2.0 { dest = i }
+            }
+            let _ = old
+            let line = s.lay.spots[first]
+            s.drag = .Move { first, last, dest, moved: moved || y < line.y - 4.0 || y > line.y + line.h + 4.0 }
+            if edge < BAR + 10.0 { s.scroll_to(s.scroll - 14.0) } else if edge > s.page_h - 16.0 { s.scroll_to(s.scroll + 14.0) }
+        }
+    }
+    let _ = cmds
+}
+
+priv fn State.on_up(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Ruler } {
+    if s.drag is .Move { first, last, dest, moved } {
+        if moved { s.ed.move_blocks(first, last, dest); s.edited(mut cmds) }
+        else {
+            s.ed.go(Pos { block: first, at: 0 }, false)
+            s.ed.go(Pos { block: last, at: s.ed.blocks[last].text.len() }, true)
+            s.menu = .Handle { block: first }
+            s.pick = 0
+        }
+    }
+    s.drag = .None
+}
+
+/// Moves the caret for an arrow key.
+priv fn State.arrow(mut s: State, key: ui.KeyIn, mods: ui.Mods) needs { Ruler } {
+    let c = s.ed.caret
+    let (from, to) = s.ed.range()
+    let line = s.lay.line_of(c)
+    let x = s.goal ?? s.lay.x_of(s.ed.blocks, c)
+    let (p, keeps): (Pos, bool) = match key {
+        .Left => (if mods.cmd { Pos { block: c.block, at: s.lay.lines[line].start } } else if mods.opt { s.ed.word_left(c) }
+            else if from != to && !mods.shift { from } else { s.ed.left_of(c) }, false)
+        .Right => (if mods.cmd { s.lay.place_on(s.ed.blocks, line, 1000000.0) } else if mods.opt { s.ed.word_right(c) }
+            else if from != to && !mods.shift { to } else { s.ed.right_of(c) }, false)
+        .Up => (if mods.cmd { Pos {} } else { s.lay.vertical(s.ed.blocks, c, x, false) }, true)
+        .Down => (if mods.cmd { s.ed.last() } else { s.lay.vertical(s.ed.blocks, c, x, true) }, true)
+        .Home => (Pos { block: c.block, at: s.lay.lines[line].start }, false)
+        .End => (s.lay.place_on(s.ed.blocks, line, 1000000.0), false)
+        _ => (s.lay.hit(s.ed.blocks, x, s.lay.lines[line].y + (if key is .PageUp { -1.0 } else { 1.0 }) * (s.page_h - BAR - 60.0)), true)
+    }
+    s.ed.go(p, mods.shift)
+    s.goal = if keeps { .Some(x) } else { .None }
+    s.reveal(40.0)
+}
+
+priv fn State.chord(mut s: State, ch: u32, mods: ui.Mods, mut cmds: ui.Cmds<Msg>) needs { Ruler, ui.WindowHost, ui.desktop.Host, std.sys.Fs } {
+    if mods.ctrl && !mods.cmd {
+        match ch {
+            'a' => s.arrow(.Home, ui.Mods {})
+            'e' => s.arrow(.End, ui.Mods {})
+            _ => {}
+        }
+        return
+    }
+    if !mods.cmd { return }
+    if mods.opt {
+        match ch {
+            '0' => s.ed.set_kind(.Text)
+            '1' => s.ed.set_kind(.H1)
+            '2' => s.ed.set_kind(.H2)
+            '3' => s.ed.set_kind(.H3)
+            '4' => s.ed.set_kind(.Todo)
+            '5' => s.ed.set_kind(.Bullet)
+            '6' => s.ed.set_kind(.Number)
+            _ => return
+        }
+        s.edited(mut cmds)
+        return
+    }
+    match ch {
+        'a' => { s.ed.select_all(); return }
+        'c' => { s.copy_out(); return }
+        'x' => { if mods.shift { s.ed.toggle_mark(STRIKE) } else if s.ed.selecting() { s.copy_out(); s.ed.backspace(false) } }
+        'v' => s.paste()
+        'k' => { s.open_link(mut cmds); return }
+        'o' => { cmds.send(.Import); return }
+        'z' => { if mods.shift { s.ed.do_redo() } else { s.ed.do_undo() } }
+        'b' => s.ed.toggle_mark(BOLD)
+        'i' => s.ed.toggle_mark(ITALIC)
+        'e' => s.ed.toggle_mark(CODE)
+        's' => { if mods.shift { s.ed.toggle_mark(STRIKE) } }
+        'd' => s.ed.duplicate()
+        'n' => { cmds.send(.NewPage); return }
+        'j' => { s.open_ai(); s.ai_shown(mut cmds); return }
+        _ => return
+    }
+    s.edited(mut cmds)
+}
+
+priv fn State.on_key(mut s: State, key: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cmds<Msg>) needs { Ruler, ui.WindowHost, ui.desktop.Host, std.sys.Fs } {
+    if s.menu_key(key, mut cmds) { return }
+    match key {
+        .Char(ch) => s.chord(ch, mods, mut cmds)
+        .Enter => {
+            if mods.cmd { s.ed.toggle_done(s.ed.caret.block) } else if mods.shift { s.ed.soft_break() } else { s.ed.enter() }
+            s.edited(mut cmds)
+        }
+        .Backspace => {
+            if mods.cmd && !s.ed.selecting() { s.ed.erase_to(Pos { block: s.ed.caret.block, at: s.lay.lines[s.lay.line_of(s.ed.caret)].start }) }
+            else { s.ed.backspace(mods.opt) }
+            s.edited(mut cmds)
+        }
+        .Delete => { s.ed.delete(mods.opt); s.edited(mut cmds) }
+        .Space => { s.ed.space(); s.edited(mut cmds) }
+        .Tab => { s.ed.indent(!mods.shift); s.edited(mut cmds) }
+        .Escape => { if s.ed.selecting() { let c = s.ed.caret; s.ed.go(c, false) } }
+        .Up => { if mods.cmd && mods.shift { s.ed.shift(false); s.edited(mut cmds) } else { s.arrow(key, mods) } }
+        .Down => { if mods.cmd && mods.shift { s.ed.shift(true); s.edited(mut cmds) } else { s.arrow(key, mods) } }
+        .Left => s.arrow(key, mods)
+        .Right => s.arrow(key, mods)
+        .Home => s.arrow(key, mods)
+        .End => s.arrow(key, mods)
+        .PageUp => s.arrow(key, mods)
+        .PageDown => s.arrow(key, mods)
+        _ => {}
+    }
+}
+
+/// Keys an open menu takes. Answers whether it took this one.
+priv fn State.menu_key(mut s: State, key: ui.KeyIn, mut cmds: ui.Cmds<Msg>) -> bool needs { Ruler } {
+    if s.menu is .None { return false }
+    let items = s.items()
+    let n = items.len()
+    if key is .Escape { s.menu = .None; return true }
+    if n == 0 { return false }
+    match key {
+        .Down => { s.pick = (s.pick + 1) % n; true }
+        .Up => { s.pick = (s.pick + n - 1) % n; true }
+        .Enter => { s.act(items[std.num.min(s.pick, n - 1)].act, mut cmds); true }
+        .Tab => { s.act(items[std.num.min(s.pick, n - 1)].act, mut cmds); true }
+        _ => { if s.menu is .Handle(_) { s.menu = .None }; false }
+    }
+}
+
+priv fn State.on_text(mut s: State, text: str, mut cmds: ui.Cmds<Msg>) needs { Ruler } {
+    if text == " " { s.ed.space(); s.edited(mut cmds); return }
+    s.ed.type_text(text)
+    let c = s.ed.caret
+    let b = s.ed.blocks[c.block]
+    if text == "/" && !(b.kind is .Code || b.kind is .Title) && (c.at == 1 || b.text.byte(c.at - 2) == ' ') {
+        s.menu = .Slash { from: Pos { block: c.block, at: c.at - 1 } }
+    }
+    s.edited(mut cmds)
+}
+
+priv fn State.on_event(mut s: State, ev: ui.InputEvent, mut cmds: ui.Cmds<Msg>) needs { Ruler, ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Process } {
+    s.page_w = ev.rect.w
+    s.page_h = ev.rect.h
+    s.layout()
+    let y = ev.y + s.scroll
+    match ev.kind {
+        .Down { button, clicks } => {
+            s.wake(mut cmds)
+            if ev.y >= BAR && button is .Left { s.on_down(ev.x, y, clicks, ev.mods, mut cmds) }
+        }
+        .Move => s.on_move(ev.x, y, ev.y, mut cmds)
+        .Up => s.on_up(mut cmds)
+        .Cancel => { s.drag = .None }
+        .Leave => { s.hover = .None }
+        .Wheel { dy } => { s.scroll_to(s.scroll + dy); s.hover = .None }
+        .Focus => { s.focused = true; s.wake(mut cmds) }
+        .Blur => { s.focused = false; s.composing = "" }
+        .Key { key } => { if s.ai.phase is .Off { s.wake(mut cmds); s.composing = ""; s.on_key(key, ev.mods, mut cmds) } }
+        .Text { text } => { if s.ai.phase is .Off { s.wake(mut cmds); s.composing = ""; s.on_text(text, mut cmds) } }
+        .Composing { text } => { s.composing = text.clone() }
+        _ => {}
+    }
+    s.layout()
+    if ev.kind is .Move || ev.kind is .Leave { s.pointer(ev.x, y, ev.kind is .Leave || ev.y < BAR) } else { s.place_ime() }
+}
+
+/// The mouse pointer that fits what is under it.
+priv fn State.pointer(s: State, x: f32, y: f32, away: bool) needs { ui.WindowHost } {
+    let shape: ui.PointerCursor = if away || s.drag is .Move { .. } { .Default }
+        else if s.handle_at(x, y) is .Some(_) || s.box_at(x, y) is .Some(_) || s.grow_at(x, y) is .Some(_) { .Pointer }
+        else if x > s.lay.x - 6.0 && x < s.lay.x + s.lay.w { .Text } else { .Default }
+    let _ = ui.WindowHost.set_cursor(s.window, shape.raw())
+}
+
+/// Tells macOS where the caret is, so accents and other input methods work.
+priv fn State.place_ime(s: State) needs { Ruler, ui.WindowHost } {
+    if !s.focused || !(s.ai.phase is .Off) || s.key_open || s.desk.open { return }
+    let line = s.lay.lines[s.lay.line_of(s.ed.caret)]
+    let x = s.lay.x_of(s.ed.blocks, s.ed.caret)
+    let one: [ui.ImeCursor; 1] = [ui.ImeCursor.at(ui.Rect { x: SIDE + x, y: line.y - s.scroll, w: 2.0, h: line.h }, 0, 0)]
+    let _ = ui.WindowHost.set_ime_cursor(s.window, one)
+}
+
+/// Keys and pasting in the box for the API key. What is typed is never drawn.
+priv fn State.on_secret(mut s: State, ev: ui.InputEvent, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost } {
+    match ev.kind {
+        .Text { text } => s.key_text.push(text)
+        .Key { key } => match key {
+            .Backspace => { s.key_text = if ev.mods.cmd || ev.mods.opt || s.key_text.is_empty() { "" } else { s.key_text[0..std.text.prev_grapheme(s.key_text, s.key_text.len())].clone() } }
+            .Enter => cmds.send(.KeySave)
+            .Escape => cmds.send(.Close)
+            .Char(ch) => { if ch == 'v' && ev.mods.cmd { s.key_text = (ui.engine.host_clipboard_read(s.window) ?? "").trim().clone() } }
+            _ => {}
+        }
+        _ => {}
+    }
+}
+
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler, ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    match move msg {
+        .Ev(ev) => s.on_event(ev, mut cmds)
+        .Blink(turn) => {
+            if turn != s.blink || !s.focused { return }
+            s.lit = !s.lit
+            cmds.after(std.time.millis(560), .Blink { turn })
+        }
+        .Listen => {
+            if s.ai.phase is .Writing || s.key_open || s.desk.busy() || !s.jobs.is_empty() { cmds.after(std.time.millis(40), .Listen) }
+        }
+        .Save(rev) => { if rev == s.ed.rev { s.save() } }
+        .Pick(at) => {
+            let items = s.items()
+            if at < items.len() { s.act(items[at].act, mut cmds) }
+        }
+        .Mark(bit) => { s.ed.toggle_mark(bit); s.edited(mut cmds); cmds.focus(page_id()) }
+        .Turn(kind) => { s.ed.set_kind(kind); s.edited(mut cmds); cmds.focus(page_id()) }
+        .OpenAi => { s.open_ai(); s.ai_shown(mut cmds) }
+        .Prompt(text) => { s.ai.prompt = move text; s.ai.pick = 0 }
+        .Choose(step) => {
+            let n = s.offered().len()
+            if n > 0 { s.ai.pick = (s.ai.pick + n + (if step < 0 { n - 1 } else { 1 })) % n }
+        }
+        .Send => {
+            let offers = s.offered()
+            let words = s.ai.prompt.trim().clone()
+            if s.ai.phase is .Ready && words.is_empty() { s.close_ai(true, mut cmds); return }
+            if s.ai.phase is .Failed && words.is_empty() { s.send_ask(mut cmds); return }
+            if s.ai.phase is .Writing { return }
+            if !offers.is_empty() { let o = offers[std.num.min(s.ai.pick, offers.len() - 1)]; s.ask(o.words, o.below, mut cmds) }
+            else if !words.is_empty() { s.ask(words, !s.ed.selecting(), mut cmds) }
+        }
+        .Offered(task) => { for o in offers() { if o.task == task { s.ask(o.words, o.below, mut cmds) } } }
+        .Stop => s.stop_ai(mut cmds)
+        .Accept => s.close_ai(true, mut cmds)
+        .Retry => s.send_ask(mut cmds)
+        .Close => {
+            if s.key_open { s.key_open = false; s.key_text = ""; s.key_note = "" }
+            if s.ai.phase is .Off { cmds.focus(page_id()) } else { s.close_ai(false, mut cmds) }
+        }
+        .KeyEv(ev) => s.on_secret(ev, mut cmds)
+        .KeyOpen => { s.key_open = true; s.key_note = ""; cmds.focus(secret_id()) }
+        .KeySave => {
+            let key = std.mem.replace(mut s.key_text, "")
+            if key.trim().is_empty() { return }
+            s.key_note = "Saving…"
+            s.jobs.push(.SaveKey { key: key.trim().clone() })
+            cmds.send(.Listen)
+        }
+        .KeyPage => {
+            let cmd = std.sys.command("/usr/bin/open")
+            cmd.args = ["https://platform.claude.com/settings/keys"]
+            let _done: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        }
+        .Open(at) => { if s.ai.phase is .Off && s.can_leave() { let _ = s.show(at); cmds.focus(page_id()) } }
+        .NewPage => { if s.ai.phase is .Off && s.can_leave() { s.add_page(); cmds.focus(page_id()) } }
+        .DropPage => { if s.ai.phase is .Off { s.drop_page(); cmds.focus(page_id()) } }
+        .CopyAll => {
+            s.note = if ui.engine.host_clipboard_write(s.window, to_md(s.ed.blocks)) { "Copied as Markdown" } else { "Couldn't copy" }
+            cmds.focus(page_id())
+        }
+        .Refocus => cmds.focus(page_id())
+        .Desk(press) => s.on_press(press, mut cmds)
+        .Shape(how) => {
+            let c = s.ed.caret
+            s.ed.reshape(c.block, s.ed.blocks[c.block].cell_at(c.at), how)
+            s.edited(mut cmds)
+            cmds.focus(page_id())
+        }
+        .LinkOpen => s.open_link(mut cmds)
+        .LinkText(text) => { s.link_text = move text }
+        .LinkSave => {
+            let url = web_address(s.link_text)
+            if url.is_empty() && !s.link_text.trim().is_empty() { s.note = "That isn't a web address"; return }
+            s.ed.set_link(url)
+            s.end_link(mut cmds)
+        }
+        .LinkDrop => { s.ed.set_link(""); s.end_link(mut cmds) }
+        .LinkGo => {
+            let url = if s.link_open { s.link_text.clone() } else if s.ed.link_at(s.ed.caret) is .Some(found) { found.2.clone() } else { "" }
+            s.open_address(url)
+            cmds.focus(page_id())
+        }
+        .LinkClose => s.end_link(mut cmds)
+        .Import => { if s.ai.phase is .Off && !s.key_open { s.jobs.push(.PickDocs) } }
+    }
+    s.layout()
+}
+
+/// Closes the panel for a link, with the caret after the words.
+priv fn State.end_link(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Ruler } {
+    s.link_open = false
+    let end = s.ed.range().1
+    s.ed.go(end, false)
+    s.edited(mut cmds)
+    cmds.focus(page_id())
+}
+
+/// Asks for files. A test gives them in `BLOCKS_TEST_PICK`, parted by colons.
+priv fn ask_files(title: str, kinds: [str], many: bool) -> Vec<str> needs { ui.desktop.Host, std.sys.Env } {
+    let given = std.os.env("BLOCKS_TEST_PICK") catch { _ => "" }
+    if !given.is_empty() { return given.split(":") }
+    let opts = ui.desktop.OpenFileOptions { title: .Some(title.clone()), allows_multiple: many, allowed_extensions: [k.clone() for k in kinds] }
+    let got = ui.desktop.open_files(opts) catch { _ => return [] }
+    got ?? []
+}
+
+/// Asks for a picture and puts it at the caret.
+pub fn State.pick_picture(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Ruler, ui.desktop.Host, std.sys.Env, std.sys.Fs } {
+    for f in ask_files("Choose a picture", ["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff"], true) {
+        if !s.add_picture_file(f) { s.note = "Couldn't read that picture" }
+    }
+    s.edited(mut cmds)
+    cmds.focus(page_id())
+}
+
+/// Hands the pictures that are in sight to the graphics card, and takes back those of other pages.
+pub fn State.load_pictures(mut s: State) needs { ui.WindowHost, std.sys.Fs } {
+    let gone: Vec<str> = []
+    for name in s.shown.keys_view() {
+        let used = false
+        for b in s.ed.blocks { if b.kind is .Image && b.src == name { used = true; break } }
+        if !used { gone.push(name.clone()) }
+    }
+    for name in gone { if s.shown.remove(name) is .Some(id) { if id != 0 { let _ = ui.WindowHost.release_image(s.window, id.to_u64()) } } }
+    for shot in s.lay.shots {
+        if shot.block >= s.ed.blocks.len() || shot.y > s.scroll + s.page_h * 2.0 || shot.y + shot.h < s.scroll - s.page_h { continue }
+        let name = s.ed.blocks[shot.block].src.clone()
+        if name.is_empty() || s.shown.contains(name) { continue }
+        let id: u32 = 0
+        if read_file("${s.dir}/images/$name") is .Some(bytes) {
+            if pixels_of(bytes) is .Some(pic) { id = ui.WindowHost.image(s.window, 0, pic.pixels, pic.w.to_u64(), pic.h.to_u64()).to_u32() }
+        }
+        s.shown.insert(name, id)
+    }
+}

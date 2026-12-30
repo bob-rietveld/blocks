@@ -1,0 +1,231 @@
+/// Rich text: RTF.
+namespace blocks.importer
+
+@derive(Copy)
+priv struct Run { mark: u32 = 0, hidden: bool = false, skip: bool = false, uc: u64 = 1, url: u32 = 0, dest: Dest = .Body }
+
+@derive(Copy, Eq)
+priv enum Dest { Body, Styles, Order, Picture, Mark, Note, Title }
+
+priv struct Rich {
+    doc: Doc = Doc {}
+    now: blocks.Block = blocks.Block {}
+    urls: Vec<str> = []
+    /// The numbers of the styles that are for headings, with their level.
+    heads: Vec<(u64, u64)> = []
+    style: u64 = 0
+    style_name: str = ""
+    order: str = ""
+    level: u64 = 0
+    listed: bool = false
+    bullet: str = ""
+    depth: u64 = 0
+    in_table: bool = false
+    cell: Vec<blocks.Block> = []
+    row: Vec<blocks.Block> = []
+    rows: Vec<Vec<blocks.Block>> = []
+    left: Vec<blocks.Block> = []
+    hex: std.bytes.Bytes = std.bytes.Bytes.new()
+    high: u32 = 0
+    /// The page as it was when a footnote began.
+    aside: Vec<blocks.Block> = []
+    saved: blocks.Block = blocks.Block {}
+    notes: u64 = 0
+}
+
+pub fn read_rtf(raw: [u8]) -> Doc {
+    let r = Rich {}
+    let run = Run {}
+    let stack: Vec<Run> = []
+    let i: u64 = 0
+    let skip: u64 = 0
+    while i < raw.len {
+        let c = raw[i]
+        if c == '{' { stack.push(run); i += 1; continue }
+        if c == '}' {
+            r.leave(run, if stack.is_empty() { run } else { stack[stack.len() - 1] })
+            if !stack.is_empty() { run = stack[stack.len() - 1]; let _ = try stack.pop() }
+            i += 1
+            continue
+        }
+        if c == '\r' || c == '\n' { i += 1; continue }
+        if c != '\\' {
+            let from = i
+            if skip > 0 { skip -= 1; i += 1; continue }
+            while i < raw.len && raw[i] != '\\' && raw[i] != '{' && raw[i] != '}' && raw[i] != '\r' && raw[i] != '\n' { i += 1 }
+            r.put(std.text.from_windows_1252(raw[from..i]), run)
+            continue
+        }
+        i += 1
+        if i >= raw.len { break }
+        let d = raw[i]
+        if d == '\'' {
+            if i + 2 < raw.len {
+                let v = (std.enc.hex_nibble(raw[i + 1]) ?? 0) * 16 + (std.enc.hex_nibble(raw[i + 2]) ?? 0)
+                if skip > 0 { skip -= 1 } else { let one: Vec<u8> = [v]; r.put(std.text.from_windows_1252(one), run) }
+            }
+            i += 3
+            continue
+        }
+        if !blocks.is_alnum(d) || (d >= '0' && d <= '9') {
+            if d == '~' { r.put(" ", run) } else if d == '_' { r.put("-", run) } else if d == '\\' || d == '{' || d == '}' { let one: Vec<u8> = [d]; r.put(std.text.from_windows_1252(one), run) } else if d == '*' { run.skip = true } else if d == '\n' || d == '\r' { r.par(run) }
+            i += 1
+            continue
+        }
+        let from = i
+        while i < raw.len && ((raw[i] >= 'a' && raw[i] <= 'z') || (raw[i] >= 'A' && raw[i] <= 'Z')) { i += 1 }
+        let word = std.text.from_windows_1252(raw[from..i])
+        let minus = i < raw.len && raw[i] == '-'
+        if minus { i += 1 }
+        let has_n = i < raw.len && raw[i] >= '0' && raw[i] <= '9'
+        let n: u64 = 0
+        while i < raw.len && raw[i] >= '0' && raw[i] <= '9' { if n < 1_000_000_000 { n = n * 10 + (raw[i] - '0').to_u64() }; i += 1 }
+        if i < raw.len && raw[i] == ' ' { i += 1 }
+        let on = !has_n || n != 0
+        match word {
+            "bin" => i = std.num.min(i + n, raw.len)
+            "u" => {
+                r.scalar(if minus { 65536 - std.num.min(n, 65536) } else { n }, run)
+                skip = run.uc
+            }
+            "uc" => run.uc = n
+            "b" => run.mark = if on { run.mark | blocks.BOLD } else { run.mark & ~blocks.BOLD }
+            "i" => run.mark = if on { run.mark | blocks.ITALIC } else { run.mark & ~blocks.ITALIC }
+            "strike" => run.mark = if on { run.mark | blocks.STRIKE } else { run.mark & ~blocks.STRIKE }
+            "plain" => run.mark = 0
+            "v" => run.hidden = on
+            "par" => { if !run.skip { r.par(run) } }
+            "line" => r.put("\n", run)
+            "tab" => r.put(" ", run)
+            "emdash" => r.put("—", run)
+            "endash" => r.put("–", run)
+            "bullet" => r.put("•", run)
+            "lquote" => r.put("‘", run)
+            "rquote" => r.put("’", run)
+            "ldblquote" => r.put("“", run)
+            "rdblquote" => r.put("”", run)
+            "pard" => { if run.dest is .Body || run.dest is .Note { r.level = 0; r.listed = false; r.depth = 0; r.in_table = false } }
+            "intbl" => r.in_table = true
+            "outlinelevel" => { if !(run.dest is .Styles) { r.level = std.num.min(n, 8) + 1 } }
+            "ls" => { if !(run.dest is .Styles) { r.listed = n > 0 } }
+            "ilvl" => r.depth = std.num.min(n, 8)
+            "s" => {
+                if run.dest is .Styles { r.style = n } else { for h in r.heads { if h.0 == n { r.level = h.1 } } }
+            }
+            "cell" => r.end_cell(run)
+            "row" => { let row = std.mem.replace(mut r.row, []); if !row.is_empty() { r.rows.push(move row) } }
+            "stylesheet" => { run.dest = .Styles; r.style = 0 }
+            "listtext" => { run.dest = .Mark; r.bullet = ""; r.listed = true }
+            "pntext" => { run.dest = .Mark; r.bullet = ""; r.listed = true }
+            "fldinst" => { run.dest = .Order; run.skip = false; r.order = "" }
+            "fldrslt" => {
+                let url = link_in(r.order)
+                r.order = ""
+                if !url.is_empty() { r.urls.push(url); run.url = r.urls.len().to_u32() }
+            }
+            "pict" => { run.dest = .Picture; r.hex.clear() }
+            "shppict" => run.skip = false
+            "nonshppict" => run.skip = true
+            "footnote" => {
+                run.dest = .Note
+                r.notes += 1
+                r.now.add("[${r.notes}]", 0, "")
+                r.saved = std.mem.replace(mut r.now, blocks.Block {})
+                r.aside = std.mem.replace(mut r.doc.blocks, [])
+            }
+            "title" => { if run.dest is .Body && run.skip { run.dest = .Title } }
+            _ => {
+                for x in ["fonttbl", "colortbl", "info", "listtable", "listoverridetable", "header", "footer", "headerl", "headerr", "headerf", "footerl", "footerr", "footerf", "generator", "themedata", "datastore", "xmlnstbl", "rsidtbl", "revtbl", "latentstyles", "colorschememapping", "ftnsep", "ftnsepc", "aftnsep", "aftnsepc", "pgdsctbl", "expandedcolortbl", "object", "bkmkstart", "bkmkend", "annotation", "atnid", "atnauthor"] { if x == word { run.skip = true } }
+            }
+        }
+    }
+    r.par(run)
+    r.end_table()
+    move r.doc
+}
+
+priv fn Rich.scalar(mut r: Rich, n: u64, run: Run) {
+    let c = std.num.min(n, 0x10FFFF).to_u32()
+    if c >= 0xD800 && c < 0xDC00 { r.high = c; return }
+    let v = if c >= 0xDC00 && c < 0xE000 { if r.high == 0 { return }; 0x10000 + (r.high - 0xD800) * 1024 + (c - 0xDC00) } else { c }
+    r.high = 0
+    let s = ""
+    std.text.push_scalar(mut s, v)
+    r.put(s, run)
+}
+
+priv fn Rich.put(mut r: Rich, text: str, run: Run) {
+    if run.dest is .Order { r.order.push(text); return }
+    if run.skip || run.hidden { return }
+    match run.dest {
+        .Styles => r.style_name.push(text)
+        .Picture => r.hex.push_str(text)
+        .Mark => r.bullet.push(text)
+        .Title => {}
+        _ => r.now.add(blocks.clean(text), run.mark, if run.url == 0 { "" } else { r.urls[(run.url - 1).to_u64()].clone() })
+    }
+}
+
+/// At the end of a group.
+priv fn Rich.leave(mut r: Rich, run: Run, outer: Run) {
+    if run.dest is .Styles && !r.style_name.is_empty() {
+        let name = blocks.lower(r.style_name.replace(";", "").trim())
+        if name.starts_with("heading ") { let level = whole(name[8..name.len()]); if level > 0 { r.heads.push((r.style, level)) } }
+        if name == "title" { r.heads.push((r.style, 1)) }
+        r.style_name = ""
+        r.style = 0
+    }
+    if run.dest is .Picture && !(outer.dest is .Picture) && !run.skip {
+        let bytes: Vec<u8> = []
+        let half: u8 = 0
+        let odd = false
+        for i in 0..r.hex.len() {
+            if std.enc.hex_nibble(r.hex.view_of()[i]) is .Some(v) { if odd { bytes.push(half * 16 + v) } else { half = v }; odd = !odd }
+        }
+        r.hex.clear()
+        if blocks.size_of(bytes) is .Some(_) {
+            let had = std.mem.replace(mut r.now, blocks.Block { kind: r.now.kind, depth: r.now.depth })
+            if !had.text.trim().is_empty() { r.emit(move had) }
+            let b = r.doc.picture(move bytes, "")
+            r.emit(move b)
+        }
+    }
+    if run.dest is .Note && !(outer.dest is .Note) {
+        r.par(run)
+        let left: Vec<blocks.Block> = []
+        let note = blocks.Block.new(.Text, "[${r.notes}] ")
+        note.append(cell_of(r.doc.blocks, mut left))
+        r.doc.notes.push(move note)
+        r.doc.blocks = std.mem.replace(mut r.aside, [])
+        r.now = std.mem.replace(mut r.saved, blocks.Block {})
+    }
+}
+
+priv fn Rich.emit(mut r: Rich, move b: blocks.Block) { if r.in_table { r.cell.push(move b) } else { r.doc.blocks.push(move b) } }
+
+priv fn Rich.par(mut r: Rich, run: Run) {
+    if !(run.dest is .Body) && !(run.dest is .Note) { return }
+    if !r.in_table { r.end_table() }
+    let b = std.mem.replace(mut r.now, blocks.Block {})
+    if r.level > 0 { b.kind = if r.level == 1 { .H1 } else if r.level == 2 { .H2 } else { .H3 } } else if r.listed {
+        let mark = r.bullet.trim()
+        b.kind = if !mark.is_empty() && mark.byte(0) >= '0' && mark.byte(0) <= '9' { .Number } else { .Bullet }
+        b.depth = r.depth
+    }
+    if !b.text.trim().is_empty() { r.emit(move b) }
+}
+
+priv fn Rich.end_cell(mut r: Rich, run: Run) {
+    r.in_table = true
+    r.par(run)
+    let parts = std.mem.replace(mut r.cell, [])
+    r.row.push(cell_of(parts, mut r.left))
+}
+
+priv fn Rich.end_table(mut r: Rich) {
+    let rows = std.mem.replace(mut r.rows, [])
+    if rows.is_empty() { return }
+    r.doc.table(move rows)
+    let left = std.mem.replace(mut r.left, [])
+    for b in left { r.doc.blocks.push(b.clone()) }
+}

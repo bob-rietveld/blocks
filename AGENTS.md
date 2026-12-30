@@ -1,0 +1,52 @@
+This is a Blood package (`package.blood` + `.blood` files).
+Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
+Run `blood check` and `blood test` after edits (both auto-sync disk).
+
+## Testing without a window
+
+The built program plays a script when it is started like this, and saves a picture of the end:
+
+    BLOCKS_FOLDER=/tmp/pages Blocks.app/Contents/MacOS/blocks --headless-render out.png --frames 9 'text /head' 'key enter' 'text Hello'
+
+`play.blood` lists the lines a script can have. Always set `BLOCKS_FOLDER`, or the script edits the real pages in
+`~/Library/Application Support/Blocks`. `BLOCKS_TEST_URL` and `BLOCKS_TEST_KEY` together replace the Claude service and the
+key with a local stand-in. Scripts with Cmd+C, X or V touch the real clipboard.
+
+`BLOCKS_TEST_PICK=file:file` answers the panels that ask for a picture or documents.
+
+## Importing
+
+`import/` (`blocks.importer`) reads documents, modelled on Firecrawl's anydoc (https://github.com/firecrawl/anydoc): one
+reader for each format, all filling the same `Doc` of blocks and pictures. It opens no files and never goes on the web;
+`intake.blood` does the files. `importer.format_of` looks at what is in a file, and at its name only to tell kinds of text
+apart. Try a document without the window:
+
+    blocks --to-markdown FILE [FOLDER FOR PICTURES]
+
+Not read: .doc, .xls and .ppt from before 2007, .xlsb, scanned PDFs, PDFs with a password. The `pdf` package only finds
+the objects in a PDF; `pdftext.blood` reads the text with its places, and `pdf.blood` makes lines, columns, paragraphs and
+tables of it.
+
+A table is one block: its text has `table.CELL` between cells and `table.ROW_END` between rows. Pictures are files in
+`images` beside the pages, named after what is in them.
+
+## Substance
+
+Blocks sends pages to Substance (https://substance.page), whose code is in the GitHub repository bob-rietveld/substance.
+It uses the addresses made for the R package substancer: `/r/target`, `/r/upload` and `/r/documents` on
+https://api.substance.page (`convex/fromR.ts` there), after an OAuth sign-in in the browser with a code that comes back to a
+port on this Mac. Nothing in Substance had to change.
+
+- `qmd.blood` writes a page as Quarto Markdown. Substance looks for `@`, `$`, backticks and braces before it looks at
+  escapes, so those are written by number, such as `&#64;`. `blocks --to-quarto PAGE.json` shows what is sent. Check changes
+  against `src/lib/quarto/parse.ts` in Substance.
+- `substance.blood` is the worker: sign-in, renewing it, pictures and documents. Everything goes through /usr/bin/curl with
+  its settings on standard input, so that no key is on a command line or goes over Blood's own TLS, which nobody audited.
+- `desk.blood` is the panel's side of it, and `draw_desk` in `view.blood` draws it. The sign-in is one keychain item.
+- A page's file remembers its document in `sent`, with prints of what the document and the readers have.
+- Publishing always asks first. The panel never publishes on a first press or on a double click.
+
+`BLOCKS_SUBSTANCE_URL=http://127.0.0.1:PORT` replaces Substance with a local stand-in. Then the keychain is left alone and
+curl plays the browser. Never test against a real account without asking its owner.
+
+Not there yet: running R, and bringing documents from Substance back into Blocks.

@@ -1,0 +1,149 @@
+/// Documents of each kind, made small enough to read here.
+namespace blocks.importer_tests
+
+priv fn md(d: blocks.importer.Doc) -> str { "${d.title}: ${blocks.to_md(d.blocks)}" }
+
+priv fn read(text: str, name: str) -> str {
+    let d = blocks.importer.read(std.bytes.of_str(text), name) catch { e => return "failed: ${e.words()}" }
+    md(d)
+}
+
+priv fn packed(files: [(str, str)]) -> str {
+    let a = zip.Archive.new()
+    for f in files { a.put(f.0, std.bytes.of_str(f.1), .Deflated) catch { _ => return "can't pack ${f.0}" } }
+    let d = blocks.importer.read(a.to_bytes(), "file") catch { e => return "failed: ${e.words()}" }
+    md(d)
+}
+
+test "web page" {
+    let got = read("<!DOCTYPE html><title>T</title><body><h1>Hello &amp; bye</h1><p>A  <b>bold</b>\n word, <a href='https://a.nl/x'>link</a><script>if (a < b) {}</script><ul><li>One<ol><li>Deep</ol><li>Two</ul><table><tr><th>A<th>B<tr><td rowspan=2>1<td>2<tr><td>3</table><pre>x\n y</pre>", "page")
+    assert got == "T: # Hello & bye\n\nA **bold** word, [link](https://a.nl/x)\n\n- One\n    1. Deep\n- Two\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n|  | 3 |\n\n```\nx\n y\n```" || got == "Hello & bye: A **bold** word, [link](https://a.nl/x)\n\n- One\n    1. Deep\n- Two\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n|  | 3 |\n\n```\nx\n y\n```"
+}
+
+test "an address that runs something is not a link" {
+    assert !read("<html><body><p><a href='javascript:alert(1)'>x</a> <a href='file:///etc/passwd'>y</a></body>", "a.html").contains("](")
+}
+
+test "values parted by signs" {
+    assert read("a;b\n\"x; y\";\"say \"\"hi\"\"\"\n", "list.csv") == "list: | a | b |\n| --- | --- |\n| x; y | say \"hi\" |"
+    assert read("a\tb\n1\t2\n", "list.tsv") == "list: | a | b |\n| --- | --- |\n| 1 | 2 |"
+}
+
+test "Markdown with settings at the top" {
+    assert read("---\ntitle: My notes\ntags: [a]\n---\n\nOne\ntwo\n\n- x\n", "n.md") == "My notes: One two\n\n- x"
+}
+
+test "rich text" {
+    let got = read("{\\rtf1\\ansi{\\fonttbl\\f0 Arial;}{\\stylesheet{\\s1 heading 1;}}\\pard\\s1 Top\\par\\pard A {\\b bold} caf\\'e9 \\u8364? \\u-10179?\\u-8704?\\par{\\field{\\*\\fldinst HYPERLINK \"https://a.nl\"}{\\fldrslt site}}\\par\\trowd\\intbl 1\\cell 2\\cell\\row\\intbl 3\\cell 4\\cell\\row\\pard End\\par}", "a.rtf")
+    assert got == "Top: A **bold** café € 😀\n\n[site](https://a.nl)\n\n| 1 | 2 |\n| --- | --- |\n| 3 | 4 |\n\nEnd"
+}
+
+test "Word" {
+    let got = packed([
+        ("word/document.xml", "<w:document><w:body><w:p><w:pPr><w:pStyle w:val='H'/></w:pPr><w:r><w:t>Top</w:t></w:r></w:p><w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Bold</w:t></w:r><w:r><w:t xml:space='preserve'> &amp; plain</w:t></w:r><w:del><w:r><w:t>gone</w:t></w:r></w:del><w:r><w:footnoteReference w:id='4'/></w:r></w:p><w:p><w:pPr><w:numPr><w:ilvl w:val='0'/><w:numId w:val='1'/></w:numPr></w:pPr><w:r><w:t>Item</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>a</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>b</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>")
+        ("word/_rels/document.xml.rels", "<Relationships><Relationship Id='1' Type='x/styles' Target='styles.xml'/><Relationship Id='2' Type='x/numbering' Target='numbering.xml'/><Relationship Id='3' Type='x/footnotes' Target='footnotes.xml'/></Relationships>")
+        ("word/styles.xml", "<w:styles><w:style w:styleId='H'><w:name w:val='heading 1'/></w:style></w:styles>")
+        ("word/numbering.xml", "<w:numbering><w:abstractNum w:abstractNumId='0'><w:lvl w:ilvl='0'><w:numFmt w:val='decimal'/></w:lvl></w:abstractNum><w:num w:numId='1'><w:abstractNumId w:val='0'/></w:num></w:numbering>")
+        // A note that asks for itself must not go round for ever.
+        ("word/footnotes.xml", "<w:footnotes><w:footnote w:id='4'><w:p><w:r><w:t>Why</w:t></w:r><w:r><w:footnoteReference w:id='4'/></w:r></w:p></w:footnote></w:footnotes>")
+    ])
+    assert got.starts_with("Top: **Bold** & plain[1]\n\n1. Item\n\n| a | b |\n| --- | --- |")
+    assert got.ends_with("[1] Why")
+}
+
+test "Excel" {
+    let got = packed([
+        ("xl/workbook.xml", "<workbook><sheets><sheet name='S' r:id='r1'/></sheets></workbook>")
+        ("xl/_rels/workbook.xml.rels", "<Relationships><Relationship Id='r1' Type='x/worksheet' Target='worksheets/s.xml'/><Relationship Id='r2' Type='x/styles' Target='styles.xml'/><Relationship Id='r3' Type='x/sharedStrings' Target='sst.xml'/></Relationships>")
+        ("xl/sst.xml", "<sst><si><t>Name</t></si></sst>")
+        ("xl/styles.xml", "<styleSheet><cellXfs><xf numFmtId='0'/><xf numFmtId='14'/><xf numFmtId='10'/><xf numFmtId='4'/></cellXfs></styleSheet>")
+        ("xl/worksheets/s.xml", "<worksheet><sheetData><row r='3'><c r='C3' t='s'><v>0</v></c><c r='D3' s='1'><v>61</v></c></row><row r='4'><c r='C4' s='2'><v>0.125</v></c><c r='D4' s='3'><v>-1234567.891</v></c><c r='E4'><v>0.30000000000000004</v></c></row></sheetData></worksheet>")
+    ])
+    assert got == "file: | Name | 1900-03-01 |  |\n| --- | --- | --- |\n| 12.50% | -1,234,567.89 | 0.3 |"
+}
+
+test "PowerPoint" {
+    let got = packed([
+        ("ppt/presentation.xml", "<p:presentation><p:sldIdLst><p:sldId id='256' r:id='b'/><p:sldId id='257' r:id='a'/></p:sldIdLst></p:presentation>")
+        ("ppt/_rels/presentation.xml.rels", "<Relationships><Relationship Id='a' Type='x/slide' Target='slides/1.xml'/><Relationship Id='b' Type='x/slide' Target='slides/2.xml'/></Relationships>")
+        ("ppt/slides/1.xml", "<p:sld><p:spTree><p:sp><p:ph idx='1'/><p:txBody><a:p><a:pPr lvl='1'/><a:r><a:t>Point</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:ph type='title'/><p:txBody><a:p><a:r><a:t>Second</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:sld>")
+        ("ppt/slides/2.xml", "<p:sld><p:spTree><p:sp><p:ph type='ctrTitle'/><p:txBody><a:p><a:r><a:t>First</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:sld>")
+    ])
+    assert got.starts_with("First: ## Second\n\n")
+    assert got.ends_with("- Point")
+}
+
+test "OpenDocument" {
+    let got = packed([
+        ("mimetype", "application/vnd.oasis.opendocument.text")
+        ("content.xml", "<office:document-content><office:automatic-styles><style:style style:name='T1'><style:text-properties fo:font-weight='bold'/></style:style><text:list-style style:name='L1'><text:list-level-style-number style:num-format='1'/></text:list-style></office:automatic-styles><office:body><office:text><text:h text:outline-level='1'>Top</text:h><text:p>a<text:s text:c='2'/><text:span text:style-name='T1'>b</text:span></text:p><text:list text:style-name='L1'><text:list-item><text:p>x</text:p></text:list-item></text:list><table:table><table:table-row><table:table-cell table:number-columns-repeated='2'><text:p>1</text:p></table:table-cell><table:table-cell table:number-columns-repeated='16000'/></table:table-row><table:table-row table:number-rows-repeated='1000000'><table:table-cell/></table:table-row></table:table></office:text></office:body></office:document-content>")
+    ])
+    assert got == "Top: a  **b**\n\n1. x\n\n| 1 | 1 |\n| --- | --- |"
+}
+
+test "e-book" {
+    let got = packed([
+        ("META-INF/container.xml", "<container><rootfile full-path='o/b.opf'/></container>")
+        ("o/b.opf", "<package><metadata><dc:title>Book</dc:title></metadata><manifest><item id='a' href='one.html'/></manifest><spine><itemref idref='a'/></spine></package>")
+        ("o/one.html", "<html><body><h2>Chapter</h2><p>Text</p></body></html>")
+    ])
+    assert got == "Book: ## Chapter\n\nText"
+}
+
+priv const PAGE: str = "BT /F 20 Tf 50 700 Td (Title) Tj /F 10 Tf 0 -40 Td (This line of the text goes on and is bro-) Tj 0 -12 Td [(ken off) -300 (here.)] TJ 0 -40 Td (\\225 One) Tj 0 -14 Td (\\225 Two) Tj ET BT /F 10 Tf 50 500 Td (Name) Tj 150 0 Td (Score) Tj -150 -14 Td (Ana) Tj 150 0 Td (12) Tj -150 -14 Td (Tom) Tj 150 0 Td (9) Tj ET"
+
+priv fn sheet(body: str, extra: str) -> str {
+    let out = "%PDF-1.4\n"
+    let places: Vec<u64> = []
+    for o in [
+        "<</Type/Catalog/Pages 2 0 R$extra>>", "<</Type/Pages/Kids[3 0 R]/Count 1>>"
+        "<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 800]/Contents 4 0 R/Resources<</Font<</F 5 0 R>>>>>>"
+        "<</Length ${body.len()}>>stream\n$body\nendstream"
+        "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>"
+    ] {
+        places.push(out.len())
+        out.push("${places.len()} 0 obj\n$o\nendobj\n")
+    }
+    let at = out.len()
+    out.push("xref\n0 6\n0000000000 65535 f \n")
+    for p in places { let n = "$p"; for _ in n.len()..10 { out.push("0") }; out.push("$n 00000 n \n") }
+    out.push("trailer\n<</Size 6/Root 1 0 R>>\nstartxref\n$at\n%%EOF\n")
+    out
+}
+
+test "PDF" {
+    assert read(sheet(PAGE, ""), "a.pdf") == "Title: This line of the text goes on and is broken off here.\n\n- One\n- Two\n\n| Name | Score |\n| --- | --- |\n| Ana | 12 |\n| Tom | 9 |"
+}
+
+test "what can't be read is said" {
+    assert read(sheet("0 0 10 10 re f", ""), "a.pdf").contains("only has pictures of text")
+    assert read("%PDF-1.4 nothing much in here at all", "a.pdf").contains("damaged")
+    assert read("PK\u{3}\u{4}broken", "a.docx").contains("damaged")
+    assert read("a\u{0}b\u{1}", "a.bin").contains("isn't a kind of document")
+    let old: Vec<u8> = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0, 0]
+    let said = blocks.importer.read(old, "a.doc") catch { e => { assert e.words().contains("before 2007"); return } }
+    assert said.title == "never"
+}
+
+test "numbers as cells show them" {
+    assert blocks.importer.fixed(1234.5, 2, true) == "1,234.50"
+    assert blocks.importer.fixed(-0.004, 2, false) == "0.00"
+    assert blocks.importer.fixed(999.999, 1, false) == "1000.0"
+}
+
+test "importing makes a page and keeps the pictures beside it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/docs/img") catch { _ => {} }
+        let pic = image.png_encode(image.Image { w: 1, h: 1, pixels: [255, 0, 0, 255] }) catch { _ => [] }
+        std.sys.Fs.write("/docs/img/a.png", pic) catch { _ => {} }
+        std.sys.write_text("/docs/n.md", "# Trip\n\nHi\n\n![Red](img/a.png)\n\n![No](../../x.png)\n") catch { _ => {} }
+        let s = blocks.State { ed: blocks.Editor.empty(), dir: "/pages" }
+        std.sys.Fs.make_dir_all("/pages") catch { _ => {} }
+        assert s.import_file("/docs/n.md") == "Imported n.md, but one picture can't be shown"
+        assert s.ed.blocks[0].text == "Trip"
+        assert s.ed.blocks[2].kind is .Image
+        assert s.ed.blocks[2].px_w == 1
+        assert s.ed.blocks[3].text == "No"
+        assert s.import_file("/docs/none.md") == "Couldn't open none.md"
+    }
+}

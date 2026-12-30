@@ -1,0 +1,305 @@
+/// HTML pages, and the books that are made of them.
+namespace blocks.importer
+
+/// Where the walk through a page is.
+priv struct Web {
+    doc: Doc
+    now: blocks.Block = blocks.Block {}
+    /// The kind of block that text goes into.
+    kind: blocks.Kind = .Text
+    depth: u64 = 0
+    /// Files in the book that pictures are looked for in, and the page's own path.
+    base: str = ""
+}
+
+/// How text is styled at a point.
+@derive(Copy)
+priv struct Style { mark: u32 = 0, pre: bool = false }
+
+pub fn read_html(text: str) -> Doc {
+    let t = tree_of(text, true)
+    let w = Web { doc: Doc {} }
+    let none: Option<zip.Archive> = .None
+    w.page(t, none)
+    move w.doc
+}
+
+priv fn Web.page(mut w: Web, t: Tree, book: Option<zip.Archive>) {
+    let head = t.find(0, "title")
+    if head != 0 && w.doc.title.is_empty() { w.doc.title = squeeze(t.words(head)).trim().clone() }
+    let body = t.find(0, "body")
+    // Articles say where the text proper is; the rest is menus and the like.
+    let main = t.find(body, "main")
+    let start = if main != 0 && t.words(main).len() > 200 { main } else { body }
+    w.inside(t, start, Style {}, "", book)
+    w.end()
+}
+
+/// Text with every run of spaces and line ends made one space.
+priv fn squeeze(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let was = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let space = c == ' ' || c == '\n' || c == '\t' || c == '\r'
+        if !space { out.push_byte(c) } else if !was { out.push_byte(' ') }
+        was = space
+    }
+    out.to_str() catch { _ => s.clone() }
+}
+
+priv fn Web.end(mut w: Web) {
+    let b = std.mem.replace(mut w.now, blocks.Block { kind: w.kind, depth: w.depth })
+    if !b.text.trim().is_empty() { w.doc.blocks.push(move b) }
+}
+
+/// Sets the kind of the blocks that follow.
+priv fn Web.turn(mut w: Web, kind: blocks.Kind, depth: u64) {
+    w.end()
+    w.kind = kind
+    w.depth = depth
+    w.now.kind = kind
+    w.now.depth = depth
+}
+
+priv fn is_block(name: str) -> bool {
+    for n in ["p", "div", "section", "article", "main", "header", "footer", "aside", "nav", "figure", "figcaption", "address", "form", "fieldset", "dl", "dt", "dd", "details", "summary", "center", "body", "html"] { if n == name { return true } }
+    false
+}
+
+priv fn Web.inside(mut w: Web, t: Tree, n: u64, look: Style, url: str, book: Option<zip.Archive>) { for k in t.nodes[n].kids { w.walk(t, k, look, url, book) } }
+
+priv fn Web.walk(mut w: Web, t: Tree, n: u64, look: Style, url: str, book: Option<zip.Archive>) {
+    let name = t.nodes[n].name
+    if name.is_empty() {
+        let text = if look.pre { t.nodes[n].text.replace("\r\n", "\n") } else { squeeze(t.nodes[n].text) }
+        if !look.pre && text.starts_with(" ") && (w.now.text.is_empty() || w.now.text.ends_with(" ") || w.now.text.ends_with("\n")) { text = text[1..text.len()].clone() }
+        w.now.add(blocks.clean(text.replace("\u{ad}", "").replace("\u{200b}", "")), look.mark, url)
+        return
+    }
+    let css = t.attr(n, "style").replace(" ", "")
+    if css.contains("display:none") || t.has_attr(n, "hidden") { return }
+    let mark = look.mark
+    if css.contains("font-weight:bold") || css.contains("font-weight:700") || css.contains("font-weight:600") { mark |= blocks.BOLD }
+    if css.contains("font-style:italic") { mark |= blocks.ITALIC }
+    if css.contains("line-through") { mark |= blocks.STRIKE }
+    let was = (w.kind, w.depth)
+    match name {
+        "script" => return
+        "style" => return
+        "head" => return
+        "noscript" => return
+        "template" => return
+        "svg" => return
+        "select" => return
+        "iframe" => return
+        "br" => { w.now.add("\n", 0, ""); return }
+        "hr" => { w.end(); w.doc.blocks.push(blocks.Block { kind: .Divider }); return }
+        "img" => { w.picture(t, n, book); return }
+        "image" => { w.picture(t, n, book); return }
+        "input" => {
+            if t.attr(n, "type") == "checkbox" { w.now.kind = .Todo; w.now.done = t.has_attr(n, "checked") }
+            return
+        }
+        "table" => { w.table(t, n, book); return }
+        "math" => { w.now.add(formula(t, n), look.mark, url); return }
+        "h1" => { w.turn(.H1, 0) }
+        "h2" => { w.turn(.H2, 0) }
+        "h3" => { w.turn(.H3, 0) }
+        "h4" => { w.turn(.H3, 0) }
+        "h5" => { w.turn(.H3, 0) }
+        "h6" => { w.turn(.H3, 0) }
+        "blockquote" => { if w.kind is .Text { w.turn(.Quote, 0) } else { w.end() } }
+        "pre" => {
+            w.end()
+            let text = t.words(n).replace("\r\n", "\n")
+            let from: u64 = if text.starts_with("\n") { 1 } else { 0 }
+            let end = text.len()
+            while end > from && text.byte(end - 1) <= 32 { end -= 1 }
+            if end > from { w.doc.blocks.push(blocks.Block.new(.Code, blocks.clean(text[from..end]))) }
+            return
+        }
+        "ul" => { w.list(t, n, .Bullet, Style { mark, pre: false }, url, book); return }
+        "menu" => { w.list(t, n, .Bullet, Style { mark, pre: false }, url, book); return }
+        "ol" => { w.list(t, n, .Number, Style { mark, pre: false }, url, book); return }
+        "a" => {
+            let to = blocks.web_address(if t.attr(n, "href").contains(":") { t.attr(n, "href") } else { "" })
+            w.inside(t, n, Style { mark, pre: look.pre }, if to.is_empty() { url } else { to }, book)
+            return
+        }
+        "b" => { mark |= blocks.BOLD }
+        "strong" => { mark |= blocks.BOLD }
+        "dt" => { w.end(); mark |= blocks.BOLD }
+        "i" => { mark |= blocks.ITALIC }
+        "em" => { mark |= blocks.ITALIC }
+        "cite" => { mark |= blocks.ITALIC }
+        "s" => { mark |= blocks.STRIKE }
+        "del" => { mark |= blocks.STRIKE }
+        "strike" => { mark |= blocks.STRIKE }
+        "code" => { mark |= blocks.CODE }
+        "kbd" => { mark |= blocks.CODE }
+        "samp" => { mark |= blocks.CODE }
+        "tt" => { mark |= blocks.CODE }
+        _ => { if is_block(name) { w.end() } }
+    }
+    w.inside(t, n, Style { mark, pre: look.pre }, url, book)
+    let (kind, depth) = was
+    if w.kind != kind { w.turn(kind, depth) } else if is_block(name) { w.end() }
+}
+
+priv fn Web.list(mut w: Web, t: Tree, n: u64, kind: blocks.Kind, look: Style, url: str, book: Option<zip.Archive>) {
+    let (old, depth) = (w.kind, w.depth)
+    let deep = if old is .Bullet || old is .Number { depth + 1 } else { 0 }
+    w.end()
+    for k in t.nodes[n].kids {
+        if t.nodes[k].name.is_empty() { continue }
+        w.turn(kind, deep)
+        let from = w.doc.blocks.len()
+        if t.nodes[k].name == "li" { w.inside(t, k, look, url, book) } else { w.walk(t, k, look, url, book) }
+        w.end()
+        // Only the first paragraph of an item has the mark in front of it.
+        let first = true
+        for i in from..w.doc.blocks.len() {
+            let b = w.doc.blocks[i].kind
+            if b == kind && w.doc.blocks[i].depth == deep { if !first { w.doc.blocks[i].kind = .Text; w.doc.blocks[i].depth = 0 }; first = false }
+        }
+    }
+    w.turn(old, depth)
+}
+
+priv fn Web.picture(mut w: Web, t: Tree, n: u64, book: Option<zip.Archive>) {
+    let src = t.attr(n, "src")
+    if src.is_empty() { src = t.attr(n, "href") }
+    let alt = squeeze(t.attr(n, "alt")).trim().clone()
+    if src.is_empty() || t.attr(n, "width") == "1" || t.attr(n, "height") == "1" { return }
+    let b = blocks.Block {}
+    if src.starts_with("data:") {
+        let comma = src.find(",") catch { _ => return }
+        if !src[0..comma].contains("base64") { return }
+        let code = src[(comma + 1)..src.len()].clone()
+        let bytes = std.enc.base64_decode_vec_with(std.bytes.of_str(code.replace("\n", "").replace(" ", "")), .Standard, .Lenient) catch { _ => return }
+        b = w.doc.picture(move bytes, alt)
+    } else if book is .Some(a) {
+        let bytes = part(a, unescape(beside(w.base, src)))
+        if bytes.is_empty() { return }
+        b = w.doc.picture(move bytes, alt)
+    } else { b = blocks.picture_of(alt, if src.starts_with("//") { "https:$src" } else { unescape(src) }) }
+    // The picture goes under the text before it, and the text goes on after it.
+    let (kind, depth) = (w.kind, w.depth)
+    let had = !w.now.text.trim().is_empty()
+    w.end()
+    w.doc.blocks.push(move b)
+    w.now = blocks.Block { kind: if had && (kind is .Bullet || kind is .Number) { .Text } else { kind }, depth: if had { 0 } else { depth } }
+}
+
+priv fn Web.table(mut w: Web, t: Tree, n: u64, book: Option<zip.Archive>) {
+    w.end()
+    let rows = t.all(n, "tr")
+    let most: u64 = 0
+    for r in rows { most = std.num.max(most, t.all(r, "td").len() + t.all(r, "th").len()) }
+    // A table around other tables, or with one column, only places things on the page.
+    if t.find(t.find(n, "tr"), "table") != 0 || most < 2 { w.inside(t, n, Style {}, "", book); w.end(); return }
+    let cap = t.kid(n, "caption")
+    if cap != 0 { w.inside(t, cap, Style {}, "", book); w.end() }
+    let out: Vec<Vec<blocks.Block>> = []
+    let left: Vec<blocks.Block> = []
+    // For each column, how many more rows a cell from above covers.
+    let covered: Vec<u64> = []
+    for r in rows {
+        let row: Vec<blocks.Block> = []
+        for c in t.nodes[r].kids {
+            let head = t.nodes[c].name == "th"
+            if t.nodes[c].name != "td" && !head { continue }
+            while row.len() < covered.len() && covered[row.len()] > 0 { let at = row.len(); covered[at] -= 1; row.push(blocks.Block {}) }
+            let inner = Web { doc: Doc { title: "-", pictures: std.mem.replace(mut w.doc.pictures, []) }, base: w.base.clone() }
+            inner.inside(t, c, Style {}, "", book)
+            inner.end()
+            w.doc.pictures = std.mem.replace(mut inner.doc.pictures, [])
+            let one = cell_of(inner.doc.blocks, mut left)
+            if head && !out.is_empty() { for i in 0..one.marks.len() { one.marks[i] = one.marks[i] | blocks.BOLD } }
+            let wide = std.num.clamp(whole(t.attr(c, "colspan")), 1, blocks.MOST_COLUMNS)
+            let tall = std.num.clamp(whole(t.attr(c, "rowspan")), 1, MOST_ROWS)
+            for k in 0..wide {
+                if row.len() >= blocks.MOST_COLUMNS * 2 { break }
+                while covered.len() <= row.len() { covered.push(0) }
+                covered[row.len()] = tall - 1
+                row.push(if k == 0 { one.clone() } else { blocks.Block {} })
+            }
+        }
+        while row.len() < covered.len() { let at = row.len(); if covered[at] > 0 { covered[at] -= 1 }; row.push(blocks.Block {}) }
+        out.push(move row)
+    }
+    w.doc.table(move out)
+    for b in left { w.doc.blocks.push(b.clone()) }
+}
+
+/// A whole number, or 0. Ones that no document needs are cut off, so that adding to them is safe.
+pub fn whole(s: str) -> u64 { std.num.min(std.num.parse_u64(s.trim()) catch { _ => 0 }, 1_000_000_000) }
+
+pub fn read_epub(a: zip.Archive) -> Doc fails { Error } {
+    if part(a, "META-INF/encryption.xml").len() > 0 && text_of(part(a, "META-INF/encryption.xml")).contains("aes") { fail .Encrypted }
+    let box = xml_of(part(a, "META-INF/container.xml"))
+    let root = unescape(box.attr(box.find(0, "rootfile"), "full-path"))
+    let list = xml_of(part(a, root))
+    let spine = list.find(0, "spine")
+    if spine == 0 { fail .Malformed { what: "the book has no list of chapters" } }
+    let title = list.find(0, "title")
+    let w = Web { doc: Doc { title: if title == 0 { "" } else { squeeze(list.words(title)).trim().clone() } } }
+    let title_text = w.doc.title.clone()
+    if !title_text.is_empty() { w.doc.blocks.push(blocks.Block.new(.H1, title_text)) }
+    let items = list.all(list.find(0, "manifest"), "item")
+    let book: Option<zip.Archive> = .Some(a.clone())
+    for r in list.all(spine, "itemref") {
+        let id = list.attr(r, "idref")
+        for i in items {
+            if list.attr(i, "id") != id { continue }
+            if list.attr(i, "properties").contains("nav") { continue }
+            w.base = beside(root, unescape(list.attr(i, "href")))
+            let page = part(a, w.base)
+            if page.is_empty() { continue }
+            w.page(tree_of(text_of(page), true), book)
+        }
+    }
+    move w.doc
+}
+
+/// A formula on one line: `(a)/(b)`, `x^2`, `√(x)`.
+pub fn formula(t: Tree, n: u64) -> str {
+    let out = ""
+    t.write_formula(n, mut out)
+    squeeze(out).trim().clone()
+}
+
+priv fn Tree.write_formula(t: Tree, n: u64, mut out: str) {
+    let name = t.nodes[n].name
+    if name.is_empty() { out.push(t.nodes[n].text); return }
+    // MathML has its parts as nameless rows; Word names them.
+    let parts: Vec<str> = []
+    for k in t.nodes[n].kids {
+        let kid = t.nodes[k].name
+        if kid.is_empty() || kid.ends_with("Pr") || kid == "annotation" { continue }
+        let one = ""
+        t.write_formula(k, mut one)
+        parts.push(one.trim().clone())
+    }
+    let sign = match name {
+        "f" => "/"
+        "mfrac" => "/"
+        "sSup" => "^"
+        "msup" => "^"
+        "sSub" => "_"
+        "msub" => "_"
+        _ => ""
+    }
+    if !sign.is_empty() && parts.len() == 2 { out.push("${wrapped(parts[0])}$sign${wrapped(parts[1])}"); return }
+    if (name == "rad" || name == "msqrt" || name == "mroot") && !parts.is_empty() { out.push("√(${parts[parts.len() - 1]})"); return }
+    if (name == "sSubSup" || name == "msubsup") && parts.len() == 3 { out.push("${wrapped(parts[0])}_${wrapped(parts[1])}^${wrapped(parts[2])}"); return }
+    if name == "d" { out.push("(${std.text.join(parts, ", ")})"); return }
+    for k in t.nodes[n].kids {
+        if t.nodes[k].name.ends_with("Pr") || t.nodes[k].name == "annotation" { continue }
+        if t.nodes[k].name.is_empty() && name != "t" && !name.starts_with("m") { continue }
+        t.write_formula(k, mut out)
+    }
+}
+
+priv fn wrapped(s: str) -> str { if std.text.grapheme_count(s) <= 1 || blocks.digits_only(s) { s.clone() } else { "($s)" } }

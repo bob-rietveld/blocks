@@ -1,0 +1,327 @@
+/// Tables and links inside a block's text.
+///
+/// A table keeps all its cells in one text, with a character between cells and another between
+/// rows. So the caret, the selection, styles, links and undo work in a cell as they do anywhere.
+namespace blocks
+
+pub const CELL: str = "\x1f"
+pub const ROW_END: str = "\x1e"
+const CELL_BYTE: u8 = 31
+const ROW_BYTE: u8 = 30
+/// The most a table can have.
+pub const MOST_COLUMNS: u64 = 60
+
+/// Where one cell's text is.
+@derive(Copy, Eq, Show)
+pub struct Cell { pub row: u64, pub col: u64, pub from: u64, pub to: u64 }
+
+/// Text without the characters that part cells, and without others that can't be drawn.
+pub fn clean(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if (c < 32 && c != '\n') || c == 127 {
+            out.push(text[from..i])
+            if c == '\t' { out.push("    ") }
+            from = i + 1
+        }
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+/// The cells of a table, row by row. Any other text is one cell.
+pub fn Block.cells(b: Block) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    let (row, col, from): (u64, u64, u64) = (0, 0, 0)
+    for i in 0..b.text.len() {
+        let c = b.text.byte(i)
+        if c != CELL_BYTE && c != ROW_BYTE { continue }
+        out.push(Cell { row, col, from, to: i })
+        from = i + 1
+        if c == ROW_BYTE { row += 1; col = 0 } else { col += 1 }
+    }
+    out.push(Cell { row, col, from, to: b.text.len() })
+    out
+}
+
+pub fn Block.cell_at(b: Block, at: u64) -> Cell {
+    for c in b.cells() { if at <= c.to { return c } }
+    Cell { row: 0, col: 0, from: 0, to: b.text.len() }
+}
+
+/// Where the cell around `at` starts and ends; the whole text when the block is no table.
+pub fn Block.cell_span(b: Block, at: u64) -> (u64, u64) {
+    if !(b.kind is .Table) { return (0, b.text.len()) }
+    let c = b.cell_at(at)
+    (c.from, c.to)
+}
+
+/// The cells as blocks of text.
+pub fn Block.grid(b: Block) -> Vec<Vec<Block>> {
+    let out: Vec<Vec<Block>> = []
+    for c in b.cells() {
+        if c.row >= out.len() { out.push([]) }
+        let one = b.part(c.from, c.to)
+        one.kind = .Text
+        out[c.row].push(move one)
+    }
+    out
+}
+
+/// A table of `rows`. Short rows get empty cells, so that all are as long.
+pub fn table_of(rows: [Vec<Block>]) -> Block {
+    let out = Block { kind: .Table }
+    let cols: u64 = 1
+    for r in rows { cols = std.num.max(cols, r.len()) }
+    cols = std.num.min(cols, MOST_COLUMNS)
+    for i in 0..rows.len {
+        if i > 0 { out.add(ROW_END, 0, "") }
+        for c in 0..cols {
+            if c > 0 { out.add(CELL, 0, "") }
+            if c < rows[i].len() { let one = rows[i][c].clone(); one.flatten(); out.append(one) }
+        }
+    }
+    out
+}
+
+/// Turns a table's text into plain text: a line for each row.
+pub fn Block.flatten(mut b: Block) {
+    if !b.text.contains(CELL) && !b.text.contains(ROW_END) { return }
+    let out = Block { kind: b.kind }
+    for c in b.cells() {
+        if c.col > 0 { out.add("  ", 0, "") } else if c.row > 0 { out.add("\n", 0, "") }
+        out.append(b.part(c.from, c.to))
+    }
+    b.text = out.text.clone()
+    b.marks = out.marks.clone()
+    b.urls = out.urls.clone()
+}
+
+/// The text without what parts cells.
+pub fn Block.bare(b: Block) -> str { b.text.replace(CELL, "").replace(ROW_END, "") }
+
+/// Takes out text but leaves the cells there.
+pub fn Block.wipe(mut b: Block, from: u64, to: u64) {
+    if !(b.kind is .Table) { b.cut(from, to); return }
+    let out = b.part(0, from)
+    for i in from..to { if b.text.byte(i) == CELL_BYTE { out.add(CELL, 0, "") } else if b.text.byte(i) == ROW_BYTE { out.add(ROW_END, 0, "") } }
+    out.append(b.part(to, b.text.len()))
+    b = move out
+}
+
+/// What is copied of a table: the text of one cell, or the rows and columns the selection touches.
+pub fn Block.table_part(b: Block, from: u64, to: u64) -> Block {
+    let (a, z) = (b.cell_at(from), b.cell_at(to))
+    if a == z { let one = b.part(from, to); one.kind = .Text; return one }
+    let rows = b.grid()
+    let out: Vec<Vec<Block>> = []
+    for r in a.row..=z.row {
+        let row: Vec<Block> = []
+        for c in 0..rows[r].len() { if a.row != z.row || (c >= a.col && c <= z.col) { row.push(rows[r][c].clone()) } }
+        out.push(move row)
+    }
+    table_of(out)
+}
+
+/// Changes a table's rows and columns.
+@derive(Copy, Eq)
+pub enum Grow { RowBelow, ColumnRight, DropRow, DropColumn }
+
+priv fn Editor.set_table(mut e: Editor, block: u64, rows: [Vec<Block>], row: u64, col: u64) {
+    e.blocks[block] = table_of(rows)
+    for c in e.blocks[block].cells() { if c.row == row && c.col == col { e.go(Pos { block, at: c.to }, false); return } }
+    e.go(Pos { block, at: 0 }, false)
+}
+
+/// Adds or takes out a row or column at cell `at`. A table that loses its last one goes.
+pub fn Editor.reshape(mut e: Editor, block: u64, at: Cell, how: Grow) {
+    if block >= e.blocks.len() || !(e.blocks[block].kind is .Table) { return }
+    let rows = e.blocks[block].grid()
+    let cols = rows[0].len()
+    if (how is .ColumnRight && cols >= MOST_COLUMNS) || at.row >= rows.len() || at.col >= cols { return }
+    e.run = .None
+    e.keep(.None)
+    if (how is .DropRow && rows.len() == 1) || (how is .DropColumn && cols == 1) {
+        e.blocks[block] = Block {}
+        e.go(Pos { block, at: 0 }, false)
+        return
+    }
+    let out: Vec<Vec<Block>> = []
+    for r in 0..rows.len() {
+        if how is .DropRow && r == at.row { continue }
+        let row: Vec<Block> = []
+        for c in 0..cols {
+            if how is .DropColumn && c == at.col { continue }
+            row.push(rows[r][c].clone())
+            if how is .ColumnRight && c == at.col { row.push(Block {}) }
+        }
+        out.push(move row)
+        if how is .RowBelow && r == at.row { out.push([Block {} for _ in 0..cols]) }
+    }
+    let row = if how is .RowBelow { at.row + 1 } else { std.num.min(at.row, out.len() - 1) }
+    let col = if how is .ColumnRight { at.col + 1 } else { std.num.min(at.col, out[0].len() - 1) }
+    e.set_table(block, out, row, col)
+}
+
+/// Puts an empty table of three by three at the caret.
+pub fn Editor.add_table(mut e: Editor) {
+    let row: Vec<Block> = [Block {}, Block {}, Block {}]
+    e.add_solid(table_of([row.clone(), row.clone(), row.clone()]))
+}
+
+/// Puts a table or picture in place of the empty line at the caret, or below its block, with a line
+/// to go on under it. The caret goes into it.
+pub fn Editor.add_solid(mut e: Editor, move b: Block) {
+    e.run = .None
+    e.keep(.None)
+    let at = e.caret.block
+    if at > 0 && e.blocks[at].kind is .Text && e.blocks[at].text.is_empty() { e.blocks[at] = move b }
+    else { at += 1; e.add(at, move b) }
+    if at + 1 >= e.blocks.len() { e.add(at + 1, Block {}) }
+    e.tidy()
+    e.go(Pos { block: at, at: 0 }, false)
+}
+
+/// Return in a table: the cell below, or the line under the table.
+pub fn Editor.cell_below(mut e: Editor) {
+    let p = e.caret
+    let here = e.blocks[p.block].cell_at(p.at)
+    for c in e.blocks[p.block].cells() { if c.row == here.row + 1 && c.col == here.col { e.go(Pos { block: p.block, at: c.to }, false); return } }
+    if p.block + 1 >= e.blocks.len() { e.add(p.block + 1, Block {}) }
+    e.go(Pos { block: p.block + 1, at: 0 }, false)
+}
+
+/// Tab in a table. Past the last cell it adds a row.
+pub fn Editor.next_cell(mut e: Editor, on: bool) {
+    let p = e.caret
+    let all = e.blocks[p.block].cells()
+    let here = e.blocks[p.block].cell_at(p.at)
+    for i in 0..all.len() {
+        if all[i] != here { continue }
+        if on && i + 1 == all.len() { e.reshape(p.block, Cell { row: here.row, col: 0, from: 0, to: 0 }, .RowBelow); e.first_cell(p.block, here.row + 1); return }
+        if !on && i == 0 { return }
+        let c = all[if on { i + 1 } else { i - 1 }]
+        e.go(Pos { block: p.block, at: c.from }, false)
+        e.go(Pos { block: p.block, at: c.to }, true)
+        return
+    }
+}
+
+priv fn Editor.first_cell(mut e: Editor, block: u64, row: u64) {
+    for c in e.blocks[block].cells() { if c.row == row { e.go(Pos { block, at: c.from }, false); return } }
+}
+
+/// An address that is safe to open, made whole: `example.com` gets its `https://`. Empty when it is
+/// not one.
+pub fn web_address(text: str) -> str {
+    let t = text.trim()
+    if t.is_empty() || t.contains(" ") || t.contains("\n") { return "" }
+    let low = lower(t)
+    for start in ["https://", "http://", "mailto:"] { if low.starts_with(start) && t.len() > start.len() { return clean(t) } }
+    let name = low.split("/")[0].split(":")[0]
+    if low.contains("://") || name.starts_with(".") || name.ends_with(".") || !name.contains(".") { return "" }
+    if low.contains("@") { if low.contains(":") || low.contains("/") { return "" }; return "mailto:$t" }
+    for i in 0..name.len() { if !(is_alnum(name.byte(i)) || name.byte(i) == '-' || name.byte(i) == '.') { return "" } }
+    if low[name.len()..low.len()].starts_with(":") && !low.contains("/") && !digits_only(low[(name.len() + 1)..low.len()]) { return "" }
+    "https://$t"
+}
+
+/// The link around a place: where its text starts and ends, and where it goes.
+pub fn Editor.link_at(e: Editor, p: Pos) -> Option<(u64, u64, str)> {
+    let b = e.blocks[p.block]
+    let n = b.marks.len()
+    let at = if p.at < n && b.marks[p.at] >= LINK { p.at } else if p.at > 0 && b.marks[p.at - 1] >= LINK { p.at - 1 } else { return .None }
+    let link = b.marks[at] / LINK
+    let (from, to) = (at, at)
+    while from > 0 && b.marks[from - 1] / LINK == link { from -= 1 }
+    while to < n && b.marks[to] / LINK == link { to += 1 }
+    .Some((from, to, b.url_of(b.marks[at])))
+}
+
+/// Makes the selected text a link, or an empty `url` takes links off it. With nothing selected the
+/// address itself is put in as the text.
+pub fn Editor.set_link(mut e: Editor, url: str) {
+    if !e.selecting() {
+        if url.is_empty() { return }
+        let b = Block {}
+        b.add(if url.starts_with("mailto:") { url[7..url.len()] } else { url }, 0, url)
+        e.insert([move b])
+        return
+    }
+    let (from, to) = e.range()
+    e.run = .None
+    e.keep(.None)
+    for i in from.block..=to.block {
+        if !e.blocks[i].kind.is_rich() { continue }
+        let a = if i == from.block { from.at } else { 0 }
+        let z = if i == to.block { to.at } else { e.blocks[i].text.len() }
+        let link = e.blocks[i].link_to(url)
+        for j in a..z { if e.blocks[i].text.byte(j) >= 32 { e.blocks[i].marks[j] = (e.blocks[i].marks[j] & STYLE) | link } }
+    }
+}
+
+/// Makes a link of a web address that was just typed.
+pub fn Editor.autolink(mut e: Editor) {
+    let p = e.caret
+    let b = e.blocks[p.block]
+    if e.selecting() || !b.kind.is_rich() || p.at == 0 { return }
+    let from = p.at
+    while from > 0 && b.text.byte(from - 1) > 32 { from -= 1 }
+    let to = from + bare_address(b.text[from..p.at])
+    if to == from { return }
+    for i in from..to { if b.marks[i] >= LINK || (b.marks[i] & CODE) != 0 { return } }
+    let link = e.blocks[p.block].link_to(web_address(b.text[from..to]))
+    e.run = .None
+    e.keep(.None)
+    for i in from..to { e.blocks[p.block].marks[i] = (e.blocks[p.block].marks[i] & STYLE) | link }
+}
+
+/// How much of the start of `s` is a written-out web address; 0 when it doesn't start with one.
+pub fn bare_address(s: str) -> u64 {
+    let start: u64 = if s.starts_with("https://") { 8 } else if s.starts_with("http://") { 7 } else { return 0 }
+    let n = start
+    let open: i64 = 0
+    while n < s.len() {
+        let c = s.byte(n)
+        if c <= 32 || c == '<' || c == '>' || c == '"' || c == '`' { break }
+        if c == '(' { open += 1 }
+        if c == ')' { if open == 0 { break }; open -= 1 }
+        n += 1
+    }
+    while n > start && (s.byte(n - 1) == '.' || s.byte(n - 1) == ',' || s.byte(n - 1) == ';' || s.byte(n - 1) == ':' || s.byte(n - 1) == '!' || s.byte(n - 1) == '?' || s.byte(n - 1) == '\'' || s.byte(n - 1) == '*' || s.byte(n - 1) == '_') { n -= 1 }
+    if n == start { 0 } else { n }
+}
+
+/// Turns a typed `[words](address)` into a link.
+pub fn Editor.link_shortcut(mut e: Editor, first: u64) -> bool {
+    let p = e.caret
+    let b = e.blocks[p.block]
+    let text = b.text[first..p.at]
+    let mid = text.len()
+    while mid > 0 && !text[mid..text.len()].starts_with("](") { mid = std.text.prev_grapheme(text, mid) }
+    if mid == 0 { return false }
+    let url = web_address(text[(mid + 2)..(text.len() - 1)])
+    if url.is_empty() { return false }
+    let open = mid
+    while open > 0 && text.byte(open) != '[' { open -= 1 }
+    if text.byte(open) != '[' || open + 1 >= mid { return false }
+    e.run = .None
+    e.keep(.None)
+    let (from, to) = (first + open, first + mid)
+    e.blocks[p.block].cut(to, p.at)
+    e.blocks[p.block].cut(from, from + 1)
+    let link = e.blocks[p.block].link_to(url)
+    for i in from..(to - 1) { e.blocks[p.block].marks[i] = (e.blocks[p.block].marks[i] & STYLE) | link }
+    e.go(Pos { block: p.block, at: to - 1 }, false)
+    true
+}
+
+/// How much of the page's width the selected pictures may take, in percent.
+pub fn Editor.set_wide(mut e: Editor, part: u64) {
+    let (from, to) = e.range()
+    e.run = .None
+    e.keep(.None)
+    for i in from.block..=to.block { if e.blocks[i].kind is .Image { e.blocks[i].wide = part } }
+}

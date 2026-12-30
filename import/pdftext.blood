@@ -1,0 +1,733 @@
+/// What is on the pages of a PDF: pieces of text and pictures, each at its place.
+namespace blocks.importer
+
+@derive(Copy)
+pub struct Matrix { a: f64 = 1.0, b: f64 = 0.0, c: f64 = 0.0, d: f64 = 1.0, e: f64 = 0.0, f: f64 = 0.0 }
+
+/// First `m`, then `n`.
+priv fn times(m: Matrix, n: Matrix) -> Matrix {
+    Matrix { a: m.a * n.a + m.b * n.c, b: m.a * n.b + m.b * n.d, c: m.c * n.a + m.d * n.c, d: m.c * n.b + m.d * n.d, e: m.e * n.a + m.f * n.c + n.e, f: m.e * n.b + m.f * n.d + n.f }
+}
+
+/// A piece of text, with `y` up from the bottom of the page.
+pub struct Piece { pub x: f64, pub y: f64, pub end: f64, pub size: f64, pub mark: u32, pub text: str, pub url: str = "" }
+pub struct Shot { pub x: f64, pub y: f64, pub w: f64, pub h: f64, pub at: u64 }
+pub struct Sheet { pub w: f64 = 612.0, pub h: f64 = 792.0, pub pieces: Vec<Piece> = [], pub shots: Vec<Shot> = [] }
+
+priv struct Face {
+    two: bool = false
+    map: Map<u32, str> = Map.new()
+    widths: Map<u32, f64> = Map.new()
+    usual: f64 = 500.0
+    names: Vec<str> = []
+    mark: u32 = 0
+}
+
+pub struct Pdf {
+    data: Vec<u8>
+    doc: pdf.Doc
+    faces: Vec<Face> = []
+    known: Map<pdf.ObjId, u64> = Map.new()
+    pics: Map<pdf.ObjId, u64> = Map.new()
+    pub pictures: Vec<Vec<u8>> = []
+    pub sheets: Vec<Sheet> = []
+    /// Letters that were read, and those of which only the shape is known.
+    pub good: u64 = 0
+    pub bad: u64 = 0
+}
+
+priv enum Tok { Num { v: f64 }, Name { s: str }, Str { b: Vec<u8> }, Open, Close, Word { s: str }, Skip, End }
+
+priv struct Lexer { at: u64 = 0 }
+
+priv fn gap_byte(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == 0 || c == 12 }
+priv fn special(c: u8) -> bool { c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' || c == '/' || c == '%' || c == '{' || c == '}' }
+
+priv fn Lexer.next(mut l: Lexer, b: [u8]) -> Tok {
+    loop {
+        if l.at >= b.len { return .End }
+        let c = b[l.at]
+        if gap_byte(c) { l.at += 1; continue }
+        if c == '%' { while l.at < b.len && b[l.at] != '\n' && b[l.at] != '\r' { l.at += 1 }; continue }
+        break
+    }
+    let c = b[l.at]
+    if (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' {
+        let minus = false
+        let v: f64 = 0.0
+        let part: f64 = 0.0
+        while l.at < b.len {
+            let d = b[l.at]
+            if d == '-' { minus = true } else if d == '.' { part = 1.0 } else if d >= '0' && d <= '9' {
+                v = v * 10.0 + (d - '0').to_f64()
+                part = part * 10.0
+            } else if d != '+' { break }
+            l.at += 1
+        }
+        if part > 1.0 { v = v / part }
+        return .Num { v: if minus { -v } else { v } }
+    }
+    if c == '/' {
+        l.at += 1
+        let from = l.at
+        while l.at < b.len && !gap_byte(b[l.at]) && !special(b[l.at]) { l.at += 1 }
+        return .Name { s: std.text.from_utf8_lossy(b[from..l.at]) }
+    }
+    if c == '(' {
+        l.at += 1
+        let out: Vec<u8> = []
+        let deep: u64 = 1
+        while l.at < b.len {
+            let d = b[l.at]
+            l.at += 1
+            if d == '(' { deep += 1 }
+            if d == ')' { deep -= 1; if deep == 0 { break } }
+            if d != '\\' { out.push(d); continue }
+            if l.at >= b.len { break }
+            let e = b[l.at]
+            l.at += 1
+            match e {
+                'n' => out.push('\n')
+                'r' => out.push('\r')
+                't' => out.push('\t')
+                'b' => out.push(8)
+                'f' => out.push(12)
+                '\n' => {}
+                '\r' => { if l.at < b.len && b[l.at] == '\n' { l.at += 1 } }
+                _ => {
+                    if e < '0' || e > '7' { out.push(e); continue }
+                    let v = (e - '0').to_u64()
+                    for _ in 0..2 { if l.at < b.len && b[l.at] >= '0' && b[l.at] <= '7' { v = v * 8 + (b[l.at] - '0').to_u64(); l.at += 1 } }
+                    out.push((v % 256).to_u8())
+                }
+            }
+        }
+        return .Str { b: move out }
+    }
+    if c == '<' {
+        l.at += 1
+        if l.at < b.len && b[l.at] == '<' { l.at += 1; return .Skip }
+        let out: Vec<u8> = []
+        let half: u8 = 0
+        let odd = false
+        while l.at < b.len && b[l.at] != '>' {
+            if std.enc.hex_nibble(b[l.at]) is .Some(v) { if odd { out.push(half * 16 + v) } else { half = v }; odd = !odd }
+            l.at += 1
+        }
+        if odd { out.push(half * 16) }
+        l.at += 1
+        return .Str { b: move out }
+    }
+    if c == '[' { l.at += 1; return .Open }
+    if c == ']' { l.at += 1; return .Close }
+    if special(c) { l.at += 1; return .Skip }
+    let from = l.at
+    while l.at < b.len && !gap_byte(b[l.at]) && !special(b[l.at]) { l.at += 1 }
+    .Word { s: std.text.from_utf8_lossy(b[from..l.at]) }
+}
+
+priv fn Pdf.see(mut p: Pdf, id: pdf.ObjId) -> pdf.ObjId { pdf.resolve_obj(p.data, mut p.doc, id) catch { _ => id } }
+
+priv fn Pdf.at(mut p: Pdf, id: pdf.ObjId) -> pdf.Obj { let r = p.see(id); pdf.arena_get(p.doc.arena, r) }
+
+priv fn Pdf.get(mut p: Pdf, id: pdf.ObjId, key: str) -> Option<pdf.ObjId> {
+    let dict = p.see(id)
+    if pdf.arena_get(p.doc.arena, dict) is .Stream { dict: d, .. } { dict = p.see(d) }
+    let got = pdf.dict_get(p.data, p.doc.arena, p.doc.objstm_pool.view_of(), dict, std.bytes.of_str(key))
+    if got is .Some(x) { let r = p.see(x); if pdf.arena_get(p.doc.arena, r) is .Null { .None } else { .Some(r) } } else { .None }
+}
+
+priv fn Pdf.text(p: Pdf, s: pdf.ByteSpan) -> str { pdf.span_to_str_lossy(p.data, p.doc.arena.pool(), p.doc.objstm_pool.view_of(), s) }
+
+priv fn Pdf.name(mut p: Pdf, id: pdf.ObjId, key: str) -> str {
+    let .Some(x) = p.get(id, key) else { return "" }
+    if p.at(x) is .Name(s) { return p.text(s) }
+    ""
+}
+
+priv fn Pdf.num(mut p: Pdf, id: pdf.ObjId) -> f64 {
+    match p.at(id) {
+        .Int(n) => n.to_f64()
+        .Real(s) => std.num.parse_f64(p.text(s)) catch { _ => { let l = Lexer {}; let t = p.text(s); if l.next(std.bytes.of_str(t)) is .Num { v } { v } else { 0.0 } } }
+        _ => 0.0
+    }
+}
+
+priv fn Pdf.num_of(mut p: Pdf, id: pdf.ObjId, key: str, usual: f64) -> f64 { let .Some(x) = p.get(id, key) else { return usual }; p.num(x) }
+
+priv fn Pdf.items(mut p: Pdf, id: pdf.ObjId) -> Vec<pdf.ObjId> {
+    let out: Vec<pdf.ObjId> = []
+    if p.at(id) is .Array { start, len } { for i in 0..len.to_u64() { out.push(p.doc.arena.items()[start.to_u64() + i]) } }
+    out
+}
+
+priv fn Pdf.keys(mut p: Pdf, id: pdf.ObjId) -> Vec<(str, pdf.ObjId)> {
+    let out: Vec<(str, pdf.ObjId)> = []
+    if p.at(id) is .Dict { start, len } { for i in 0..len.to_u64() { let e = p.doc.arena.entries()[start.to_u64() + i]; out.push((p.text(e.key), e.val)) } }
+    out
+}
+
+/// A stream as it is in the file, or unpacked.
+priv fn Pdf.stream(mut p: Pdf, id: pdf.ObjId, unpack: bool) -> Vec<u8> {
+    let .Stream { dict, data_src, data_start, data_len } = p.at(id) else { return [] }
+    let d = p.see(dict)
+    let pool = p.doc.objstm_pool.view_of()
+    let from: [u8] = if data_src is .Main { p.data.view_of() } else { pool }
+    if data_start + data_len > from.len { return [] }
+    let raw = from[data_start..(data_start + data_len)]
+    if !unpack { let out: Vec<u8> = Vec.with_capacity(raw.len); for i in 0..raw.len { out.push(raw[i]) }; return out }
+    pdf.decode_stream_with_dict(p.data, p.doc.arena, pool, d, raw, 200_000_000) catch { _ => [] }
+}
+
+pub fn open_pdf(bytes: [u8]) -> Pdf fails { Error } {
+    // Some files have a few bytes before the start.
+    let data: Vec<u8> = Vec.with_capacity(bytes.len)
+    for i in 0..bytes.len { data.push(bytes[i]) }
+    let doc = pdf.parse_doc(data) catch {
+        pdf.Error.Unsupported { what } => { if what.contains("encrypt") { fail .Encrypted } else { fail .Malformed { what: move what } } }
+        pdf.Error.LimitExceeded { .. } => fail .TooLarge
+        e => fail .Malformed { what: pdf.format_pdf_error(e) }
+    }
+    let pages = pdf.collect_pages(data, mut doc) catch { _ => fail .Malformed { what: "the list of pages can't be read" } }
+    let p = Pdf { data: move data, doc: move doc }
+    for g in pages {
+        let id = pdf.get_obj(p.data, mut p.doc, g.obj_num) catch { _ => continue }
+        p.page(id, g.inh_resources, if g.inh_cropbox is .Some(_) { g.inh_cropbox } else { g.inh_mediabox }, g.inh_rotate ?? 0)
+    }
+    p
+}
+
+priv fn Pdf.page(mut p: Pdf, id: pdf.ObjId, res: Option<pdf.ObjId>, box: Option<pdf.ObjId>, turned: i64) {
+    let own = p.get(id, "CropBox")
+    if own is .None { own = p.get(id, "MediaBox") }
+    let edge: Vec<f64> = [0.0, 0.0, 612.0, 792.0]
+    let from = if own is .Some(_) { own } else { box }
+    if from is .Some(b) { let v = [p.num(x) for x in p.items(b)]; if v.len() == 4 { edge = move v } }
+    let (x0, x1) = (std.num.min(edge[0], edge[2]), std.num.max(edge[0], edge[2]))
+    let (y0, y1) = (std.num.min(edge[1], edge[3]), std.num.max(edge[1], edge[3]))
+    let turn = if p.get(id, "Rotate") is .Some(r) { p.num(r).to_i64() } else { turned }
+    turn = ((turn % 360) + 360) % 360
+    let m = match turn {
+        90 => Matrix { a: 0.0, b: -1.0, c: 1.0, d: 0.0, e: -y0, f: x1 }
+        180 => Matrix { a: -1.0, b: 0.0, c: 0.0, d: -1.0, e: x1, f: y1 }
+        270 => Matrix { a: 0.0, b: 1.0, c: -1.0, d: 0.0, e: y1, f: -x0 }
+        _ => Matrix { e: -x0, f: -y0 }
+    }
+    let side = turn == 90 || turn == 270
+    p.sheets.push(Sheet { w: if side { y1 - y0 } else { x1 - x0 }, h: if side { x1 - x0 } else { y1 - y0 } })
+    let content: Vec<u8> = []
+    if p.get(id, "Contents") is .Some(c) {
+        if p.at(c) is .Stream { .. } { content = p.stream(c, true) } else {
+            for x in p.items(c) { for b in p.stream(x, true) { content.push(b) }; content.push('\n') }
+        }
+    }
+    let means = p.get(id, "Resources")
+    if means is .None { means = res }
+    p.draw(content, means, m, 0)
+    // Where a click goes.
+    if p.get(id, "Annots") is .Some(list) {
+        for a in p.items(list) {
+            if p.name(a, "Subtype") != "Link" { continue }
+            let .Some(act) = p.get(a, "A") else { continue }
+            let .Some(uri) = p.get(act, "URI") else { continue }
+            let .Str(s) = p.at(uri) else { continue }
+            let url = blocks.web_address(p.text(s))
+            let .Some(rect) = p.get(a, "Rect") else { continue }
+            let r = [p.num(x) for x in p.items(rect)]
+            if url.is_empty() || r.len() != 4 { continue }
+            let (ax, ay) = (r[0] * m.a + r[1] * m.c + m.e, r[0] * m.b + r[1] * m.d + m.f)
+            let (bx, by) = (r[2] * m.a + r[3] * m.c + m.e, r[2] * m.b + r[3] * m.d + m.f)
+            let n = p.sheets.len() - 1
+            for i in 0..p.sheets[n].pieces.len() {
+                let (mx, my) = ((p.sheets[n].pieces[i].x + p.sheets[n].pieces[i].end) / 2.0, p.sheets[n].pieces[i].y + p.sheets[n].pieces[i].size * 0.3)
+                if mx >= std.num.min(ax, bx) && mx <= std.num.max(ax, bx) && my >= std.num.min(ay, by) && my <= std.num.max(ay, by) { p.sheets[n].pieces[i].url = url.clone() }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Pen { m: Matrix, face: Option<u64> = .None, size: f64 = 1.0, tc: f64 = 0.0, tw: f64 = 0.0, tz: f64 = 1.0, tl: f64 = 0.0, rise: f64 = 0.0 }
+
+priv fn Pdf.draw(mut p: Pdf, b: [u8], res: Option<pdf.ObjId>, start: Matrix, deep: u64) {
+    if deep > 8 { return }
+    let l = Lexer {}
+    let pen = Pen { m: start }
+    let stack: Vec<Pen> = []
+    let nums: Vec<f64> = []
+    let name = ""
+    // Strings and the steps between them.
+    let shown: Vec<(Vec<u8>, f64)> = []
+    let listing = false
+    let tm = Matrix {}
+    let line = Matrix {}
+    loop {
+        match l.next(b) {
+            .End => break
+            .Skip => {}
+            .Open => { listing = true; shown = [] }
+            .Close => listing = false
+            .Num { v } => { if listing { shown.push(([], v)) } else { nums.push(v) } }
+            .Name { s } => name = s.clone()
+            .Str { b: s } => { if !listing { shown = [] }; shown.push((s.clone(), 0.0)) }
+            .Word { s: op } => {
+                let n = nums.len()
+                match op {
+                    "q" => { if stack.len() < 200 { stack.push(pen) } }
+                    "Q" => { if !stack.is_empty() { pen = stack[stack.len() - 1]; let _ = try stack.pop() } }
+                    "cm" => { if n >= 6 { pen.m = times(Matrix { a: nums[n - 6], b: nums[n - 5], c: nums[n - 4], d: nums[n - 3], e: nums[n - 2], f: nums[n - 1] }, pen.m) } }
+                    "BT" => { tm = Matrix {}; line = Matrix {} }
+                    "Tf" => { if n >= 1 { pen.size = nums[n - 1] }; pen.face = p.face(res, name) }
+                    "Tc" => { if n >= 1 { pen.tc = nums[n - 1] } }
+                    "Tw" => { if n >= 1 { pen.tw = nums[n - 1] } }
+                    "Tz" => { if n >= 1 { pen.tz = nums[n - 1] / 100.0 } }
+                    "TL" => { if n >= 1 { pen.tl = nums[n - 1] } }
+                    "Ts" => { if n >= 1 { pen.rise = nums[n - 1] } }
+                    "Td" => { if n >= 2 { line = times(Matrix { e: nums[n - 2], f: nums[n - 1] }, line); tm = line } }
+                    "TD" => { if n >= 2 { pen.tl = -nums[n - 1]; line = times(Matrix { e: nums[n - 2], f: nums[n - 1] }, line); tm = line } }
+                    "Tm" => { if n >= 6 { line = Matrix { a: nums[n - 6], b: nums[n - 5], c: nums[n - 4], d: nums[n - 3], e: nums[n - 2], f: nums[n - 1] }; tm = line } }
+                    "T*" => { line = times(Matrix { f: -pen.tl }, line); tm = line }
+                    "Tj" => p.show(pen, shown, mut tm)
+                    "TJ" => p.show(pen, shown, mut tm)
+                    "'" => { line = times(Matrix { f: -pen.tl }, line); tm = line; p.show(pen, shown, mut tm) }
+                    "\"" => {
+                        if n >= 2 { pen.tw = nums[n - 2]; pen.tc = nums[n - 1] }
+                        line = times(Matrix { f: -pen.tl }, line)
+                        tm = line
+                        p.show(pen, shown, mut tm)
+                    }
+                    "Do" => p.thing(res, name, pen.m, deep)
+                    "ID" => {
+                        // A small picture inside the page: on to its end.
+                        while l.at + 3 < b.len && !(gap_byte(b[l.at]) && b[l.at + 1] == 'E' && b[l.at + 2] == 'I' && gap_byte(b[l.at + 3])) { l.at += 1 }
+                        l.at = std.num.min(l.at + 3, b.len)
+                    }
+                    _ => {}
+                }
+                nums.clear()
+                shown = []
+            }
+        }
+    }
+}
+
+priv fn Pdf.thing(mut p: Pdf, res: Option<pdf.ObjId>, name: str, m: Matrix, deep: u64) {
+    let .Some(r) = res else { return }
+    let .Some(all) = p.get(r, "XObject") else { return }
+    let .Some(x) = p.get(all, name) else { return }
+    let kind = p.name(x, "Subtype")
+    if kind == "Form" {
+        let own = Matrix {}
+        if p.get(x, "Matrix") is .Some(mx) { let v = [p.num(i) for i in p.items(mx)]; if v.len() == 6 { own = Matrix { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] } } }
+        let inside = p.stream(x, true)
+        let means = p.get(x, "Resources")
+        if means is .None { means = res }
+        p.draw(inside, means, times(own, m), deep + 1)
+    } else if kind == "Image" {
+        let (w, h) = (p.num_of(x, "Width", 0.0), p.num_of(x, "Height", 0.0))
+        // Lines, dots and icons are not worth a block.
+        if w < 48.0 || h < 48.0 || w * h > 60_000_000.0 { return }
+        let (wide, tall) = (std.num.max(size_of_two(m.a, m.b), 1.0), std.num.max(size_of_two(m.c, m.d), 1.0))
+        if wide < 24.0 || tall < 24.0 { return }
+        // The same picture on every page is a logo; it is shown once.
+        if p.pics.contains(x) { return }
+        p.pics.insert(x, p.pictures.len())
+        let bytes = p.picture_bytes(x, w.to_u64(), h.to_u64())
+        if bytes.is_empty() { return }
+        let left = std.num.min(m.e, std.num.min(m.e + m.a, m.e + m.c))
+        let low = std.num.min(m.f, std.num.min(m.f + m.d, m.f + m.b))
+        let n = p.sheets.len() - 1
+        p.sheets[n].shots.push(Shot { x: left, y: low + tall, w: wide, h: tall, at: p.pictures.len() })
+        p.pictures.push(move bytes)
+    }
+}
+
+priv fn size_of_two(a: f64, b: f64) -> f64 { std.f64.sqrt(a * a + b * b) }
+
+priv fn Pdf.picture_bytes(mut p: Pdf, x: pdf.ObjId, w: u64, h: u64) -> Vec<u8> {
+    let filter = p.name(x, "Filter")
+    if p.get(x, "Filter") is .Some(f) { let all = p.items(f); if all.len() == 1 { if p.at(all[0]) is .Name(s) { filter = p.text(s) } } }
+    if filter == "DCTDecode" { return p.stream(x, false) }
+    if filter == "JPXDecode" || filter == "CCITTFaxDecode" || filter == "JBIG2Decode" { return [] }
+    let raw = p.stream(x, true)
+    if p.num_of(x, "BitsPerComponent", 8.0) != 8.0 { return [] }
+    let n = w * h
+    let colors: u64 = if raw.len() >= n * 4 { 4 } else if raw.len() >= n * 3 { 3 } else if raw.len() >= n { 1 } else { return [] }
+    // One byte for each dot is a shade of grey, or a place in a list of colors.
+    let list: Vec<u8> = []
+    if colors == 1 && p.get(x, "ColorSpace") is .Some(cs) {
+        let parts = p.items(cs)
+        if parts.len() == 4 {
+            match p.at(parts[3]) {
+                .Stream { .. } => list = p.stream(parts[3], true)
+                .Str(s) => { let o = std.bytes.Bytes.new(); pdf.push_span(mut o, p.data, p.doc.arena.pool(), p.doc.objstm_pool.view_of(), s); list = std.bytes.Bytes.into_vec(move o) }
+                _ => {}
+            }
+        }
+    }
+    let px: Vec<u8> = Vec.with_capacity(n * 4)
+    for i in 0..n {
+        if colors == 3 { px.push(raw[i * 3]); px.push(raw[i * 3 + 1]); px.push(raw[i * 3 + 2]) } else if colors == 4 {
+            let k = 255 - raw[i * 4 + 3].to_u64()
+            for c in 0..3 { px.push(((255 - raw[i * 4 + c].to_u64()) * k / 255).to_u8()) }
+        } else if !list.is_empty() {
+            let at = raw[i].to_u64() * 3
+            for c in 0..3 { px.push(if at + c < list.len() { list[at + c] } else { 0 }) }
+        } else { for _ in 0..3 { px.push(raw[i]) } }
+        px.push(255)
+    }
+    image.png_encode(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move px }) catch { _ => [] }
+}
+
+priv fn Pdf.show(mut p: Pdf, pen: Pen, shown: [(Vec<u8>, f64)], mut tm: Matrix) {
+    let .Some(at) = pen.face else { return }
+    let text = ""
+    let from = tm
+    let started = false
+    let base = times(tm, pen.m)
+    let size = size_of_two(base.c, base.d) * pen.size
+    if size < 0.0 { size = -size }
+    // Text that runs up the side of a page is not part of what is read.
+    let flat = (if base.b < 0.0 { -base.b } else { base.b }) <= (if base.a < 0.0 { -base.a } else { base.a })
+    for part in shown {
+        if part.0.is_empty() {
+            let step = -part.1 / 1000.0 * pen.size * pen.tz
+            let em = -part.1 / 1000.0
+            if em > 1.0 && started {
+                p.put(pen, from, tm, size, text, at, flat)
+                text = ""
+                started = false
+            } else if em > 0.11 && !text.is_empty() && !text.ends_with(" ") { text.push(" ") }
+            tm = times(Matrix { e: step }, tm)
+            continue
+        }
+        if !started { from = tm; started = true }
+        let i: u64 = 0
+        let two = p.faces[at].two
+        while i < part.0.len() {
+            let code = part.0[i].to_u32()
+            i += 1
+            if two { if i >= part.0.len() { break }; code = code * 256 + part.0[i].to_u32(); i += 1 }
+            let wide = p.faces[at].widths.lookup(code) ?? p.faces[at].usual
+            let step = (wide / 1000.0 * pen.size + pen.tc + if code == 32 && !two { pen.tw } else { 0.0 }) * pen.tz
+            tm = times(Matrix { e: step }, tm)
+            let said = if p.faces[at].map.lookup(code) is .Some(s) { s.clone() } else if !two && code.to_u64() < p.faces[at].names.len() { p.faces[at].names[code.to_u64()].clone() } else { "" }
+            if said.is_empty() { p.bad += 1 } else { p.good += 1; text.push(said) }
+            // Some programs write a space as room after a letter: `(,t)` with the letters far apart.
+            if i == 1 && !two && part.0.len() == 2 && pen.tc > pen.size * 0.2 { text.push(" ") }
+        }
+    }
+    if started { p.put(pen, from, tm, size, text, at, flat) }
+}
+
+priv fn Pdf.put(mut p: Pdf, pen: Pen, from: Matrix, to: Matrix, size: f64, text: str, face: u64, flat: bool) {
+    if text.trim().is_empty() || !flat { return }
+    let a = times(times(Matrix { f: pen.rise }, from), pen.m)
+    let b = times(to, pen.m)
+    let n = p.sheets.len() - 1
+    if a.e > p.sheets[n].w + 2.0 || b.e < -2.0 || a.f < -2.0 || a.f > p.sheets[n].h + 2.0 { return }
+    p.sheets[n].pieces.push(Piece { x: std.num.min(a.e, b.e), y: a.f, end: std.num.max(a.e, b.e), size, mark: p.faces[face].mark, text: blocks.clean(text).replace("ﬁ", "fi").replace("ﬂ", "fl").replace("ﬀ", "ff").replace("ﬃ", "ffi").replace("ﬄ", "ffl") })
+}
+
+priv fn Pdf.face(mut p: Pdf, res: Option<pdf.ObjId>, name: str) -> Option<u64> {
+    let .Some(r) = res else { return .None }
+    let .Some(all) = p.get(r, "Font") else { return .None }
+    let .Some(f) = p.get(all, name) else { return .None }
+    if p.known.lookup(f) is .Some(i) { return .Some(i) }
+    let one = p.read_face(f)
+    p.faces.push(move one)
+    p.known.insert(f, p.faces.len() - 1)
+    .Some(p.faces.len() - 1)
+}
+
+priv fn Pdf.read_face(mut p: Pdf, f: pdf.ObjId) -> Face {
+    let face = Face {}
+    let base = blocks.lower(p.name(f, "BaseFont"))
+    let kind = p.name(f, "Subtype")
+    face.two = kind == "Type0"
+    let about = p.get(f, "FontDescriptor")
+    if face.two && p.get(f, "DescendantFonts") is .Some(list) {
+        let kids = p.items(list)
+        if kids.len() > 0 {
+            let d = kids[0]
+            about = p.get(d, "FontDescriptor")
+            face.usual = p.num_of(d, "DW", 1000.0)
+            if p.get(d, "W") is .Some(w) {
+                let v = p.items(w)
+                let i: u64 = 0
+                while i + 1 < v.len() {
+                    let first = std.num.max(p.num(v[i]), 0.0).to_u32()
+                    if p.at(v[i + 1]) is .Array { .. } {
+                        let at = first
+                        for x in p.items(v[i + 1]) { let n = p.num(x); face.widths.insert(at, n); at += 1 }
+                        i += 2
+                    } else {
+                        if i + 2 >= v.len() { break }
+                        let last = std.num.min(std.num.max(p.num(v[i + 1]), 0.0).to_u32(), 65535)
+                        let n = p.num(v[i + 2])
+                        for c in first..=last { face.widths.insert(c, n) }
+                        i += 3
+                    }
+                }
+            }
+        }
+    } else {
+        let scale = if kind == "Type3" { 0.0 } else { 1.0 }
+        if kind == "Type3" { if p.get(f, "FontMatrix") is .Some(mx) { let v = p.items(mx); if v.len() == 6 { scale = p.num(v[0]) * 1000.0 } } }
+        if base.contains("courier") { face.usual = 600.0 }
+        let first = std.num.max(p.num_of(f, "FirstChar", 0.0), 0.0).to_u32()
+        if p.get(f, "Widths") is .Some(w) { for x in p.items(w) { let n = p.num(x) * scale; face.widths.insert(first, n); first += 1 } }
+    }
+    if about is .Some(d) {
+        let flags = std.num.max(p.num_of(d, "Flags", 0.0), 0.0).to_u64()
+        if flags & 1 != 0 { face.mark |= blocks.CODE }
+        if flags & 64 != 0 { face.mark |= blocks.ITALIC }
+        if flags & 262_144 != 0 || p.num_of(d, "FontWeight", 400.0) >= 600.0 { face.mark |= blocks.BOLD }
+    }
+    if base.contains("bold") || base.contains("black") || base.contains("heavy") || base.contains("cmbx") || base.contains("semibold") { face.mark |= blocks.BOLD }
+    if base.contains("italic") || base.contains("oblique") || base.contains("cmti") || base.contains("cmsl") { face.mark |= blocks.ITALIC }
+    if base.contains("courier") || base.contains("mono") || base.contains("cmtt") || base.contains("menlo") || base.contains("consolas") { face.mark |= blocks.CODE }
+    if face.mark & blocks.CODE != 0 { face.mark = blocks.CODE }
+    if !face.two { face.names = p.letters(f, base) }
+    if p.get(f, "ToUnicode") is .Some(u) { let b = p.stream(u, true); read_map(b, mut face.map) }
+    face
+}
+
+const MAC: str = "ÄÅÇÉÑÖÜáàâäãåçéèêëíìîïñóòôöõúùûü†°¢£§•¶ß®©™´¨≠ÆØ∞±≤≥¥µ∂∑∏π∫ªºΩæø¿¡¬√ƒ≈∆«»…\u{a0}ÀÃÕŒœ–—“”‘’÷◊ÿŸ⁄€‹›ﬁﬂ‡·‚„‰ÂÊÁËÈÍÎÏÌÓÔ\u{a0}ÒÚÛÙıˆ˜¯˘˙˚¸˝˛ˇ"
+
+/// What each of the 256 codes of a simple font says.
+priv fn Pdf.letters(mut p: Pdf, f: pdf.ObjId, base: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let coding = p.name(f, "Encoding")
+    let changes: Option<pdf.ObjId> = .None
+    if p.get(f, "Encoding") is .Some(e) { if p.at(e) is .Dict { .. } { coding = p.name(e, "BaseEncoding"); changes = p.get(e, "Differences") } }
+    let mac: Vec<str> = []
+    if coding == "MacRomanEncoding" { for c in MAC.chars() { let s = ""; std.text.push_scalar(mut s, c); mac.push(s) } }
+    let symbols = base.contains("symbol") || base.contains("dingbat") || base.contains("cmsy")
+    for c in 0..256 {
+        if c < 32 {
+            out.push(if coding.is_empty() && !symbols { match c { 11 => "ff", 12 => "fi", 13 => "fl", 14 => "ffi", 15 => "ffl", _ => "" } } else if c == 15 { "•" } else { "" })
+            continue
+        }
+        if c >= 128 && c - 128 < mac.len() { out.push(mac[c - 128].clone()); continue }
+        if symbols && (c == 183 || c == 108 || c == 110) { out.push("•"); continue }
+        let one: Vec<u8> = [c.to_u8()]
+        out.push(if c == 127 { "" } else { std.text.from_windows_1252(one) })
+    }
+    if coding == "StandardEncoding" || (coding.is_empty() && !symbols && !base.contains("cm")) { for c in 0..256 { let g = standard(standard_place(c)); if !g.is_empty() { out[c] = g } } }
+    if coding.is_empty() { p.built_in(f, mut out) }
+    if coding.is_empty() && !symbols { out[39] = "’"; out[96] = "‘" }
+    if changes is .Some(list) {
+        let at: u64 = 0
+        for x in p.items(list) {
+            match p.at(x) {
+                .Int(n) => at = std.num.max(n, 0).to_u64()
+                .Name(s) => { if at < 256 { out[at] = glyph(p.text(s)) }; at += 1 }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// A font can say itself which code is which letter: `dup 140 /fi put`.
+priv fn Pdf.built_in(mut p: Pdf, f: pdf.ObjId, mut out: Vec<str>) {
+    let .Some(d) = p.get(f, "FontDescriptor") else { return }
+    if p.get(d, "FontFile3") is .Some(small) { let b = p.stream(small, true); read_compact(b, mut out); return }
+    let .Some(file) = p.get(d, "FontFile") else { return }
+    let b = p.stream(file, true)
+    // The rest of the file, from `eexec`, is the shapes of the letters.
+    let l = Lexer {}
+    let code: u64 = 256
+    let name = ""
+    loop {
+        match l.next(b) {
+            .End => break
+            .Num { v } => code = std.num.max(v, 0.0).to_u64()
+            .Name { s } => name = s.clone()
+            .Word { s } => {
+                if s == "eexec" { break }
+                if s == "put" && code < 256 { let g = glyph(name); if !g.is_empty() { out[code] = g }; code = 256 }
+            }
+            _ => {}
+        }
+    }
+}
+
+const GLYPHS: str = "space  |exclam !|quotedbl \"|numbersign #|dollar $|percent %|ampersand &|quotesingle '|quoteright ’|quoteleft ‘|parenleft (|parenright )|asterisk *|plus +|comma ,|hyphen -|minus −|period .|slash /|zero 0|one 1|two 2|three 3|four 4|five 5|six 6|seven 7|eight 8|nine 9|colon :|semicolon ;|less <|equal =|greater >|question ?|at @|bracketleft [|backslash \\|bracketright ]|asciicircum ^|circumflex ˆ|underscore _|grave `|braceleft {|braceright }|asciitilde ~|tilde ˜|bullet •|endash –|emdash —|ellipsis …|quotedblleft “|quotedblright ”|quotedblbase „|quotesinglbase ‚|guillemotleft «|guillemotright »|guilsinglleft ‹|guilsinglright ›|fi fi|fl fl|ff ff|ffi ffi|ffl ffl|dagger †|daggerdbl ‡|section §|paragraph ¶|copyright ©|registered ®|trademark ™|degree °|plusminus ±|multiply ×|divide ÷|periodcentered ·|Euro €|sterling £|yen ¥|cent ¢|florin ƒ|dotlessi ı|germandbls ß|ae æ|AE Æ|oe œ|OE Œ|oslash ø|Oslash Ø|aring å|Aring Å|ccedilla ç|Ccedilla Ç|ntilde ñ|Ntilde Ñ|aacute á|agrave à|acircumflex â|adieresis ä|atilde ã|eacute é|egrave è|ecircumflex ê|edieresis ë|iacute í|igrave ì|icircumflex î|idieresis ï|oacute ó|ograve ò|ocircumflex ô|odieresis ö|otilde õ|uacute ú|ugrave ù|ucircumflex û|udieresis ü|yacute ý|ydieresis ÿ|Aacute Á|Agrave À|Acircumflex Â|Adieresis Ä|Atilde Ã|Eacute É|Egrave È|Ecircumflex Ê|Edieresis Ë|Iacute Í|Igrave Ì|Icircumflex Î|Idieresis Ï|Oacute Ó|Ograve Ò|Ocircumflex Ô|Odieresis Ö|Otilde Õ|Uacute Ú|Ugrave Ù|Ucircumflex Û|Udieresis Ü|onehalf ½|onequarter ¼|threequarters ¾|onesuperior ¹|twosuperior ²|threesuperior ³|mu µ|alpha α|beta β|gamma γ|delta δ|epsilon ε|lambda λ|pi π|sigma σ|tau τ|phi φ|omega ω|theta θ|Delta Δ|Sigma Σ|Omega Ω|arrowright →|arrowleft ←|lessequal ≤|greaterequal ≥|notequal ≠|approxequal ≈|infinity ∞|nbspace  |bar ||scaron š|Scaron Š|zcaron ž|Zcaron Ž"
+
+priv fn glyph(name: str) -> str {
+    let short = name.split(".")[0].clone()
+    if short.len() == 1 { return short }
+    if short.starts_with("uni") && short.len() == 7 { return scalar_text(short[3..7]) }
+    if short.starts_with("u") && short.len() >= 5 && short.len() <= 7 { let s = scalar_text(short[1..short.len()]); if !s.is_empty() { return s } }
+    if short == "bar" { return "|" }
+    let at = GLYPHS.find("|$short ") catch { _ => { if short == "space" { return " " }; return "" } }
+    let from = at + short.len() + 2
+    let end = GLYPHS.find_from("|", from) catch { _ => GLYPHS.len() }
+    GLYPHS[from..end].clone()
+}
+
+priv fn scalar_text(hex: str) -> str {
+    let v: u32 = 0
+    for i in 0..hex.len() { let .Some(d) = std.enc.hex_nibble(hex.byte(i)) else { return "" }; v = v * 16 + d.to_u32() }
+    let out = ""
+    if v >= 32 && v < 0x110000 && !(v >= 0xD800 && v < 0xE000) { std.text.push_scalar(mut out, v) }
+    out
+}
+
+priv fn code_of(b: [u8]) -> u32 { let v: u32 = 0; for i in 0..std.num.min(b.len, 3) { v = v * 256 + b[i].to_u32() }; v }
+
+priv fn said_by(b: [u8]) -> str {
+    let units: Vec<u16> = []
+    let i: u64 = 0
+    if b.len == 1 { units.push(b[0].to_u16()) }
+    while i + 1 < b.len { units.push(b[i].to_u16() * 256 + b[i + 1].to_u16()); i += 2 }
+    std.utf16.utf16_to_utf8_lossy(units).replace("\u{0}", "")
+}
+
+/// Reads which letters the codes of a font stand for.
+priv fn read_map(b: [u8], mut map: Map<u32, str>) {
+    let l = Lexer {}
+    let had: Vec<Vec<u8>> = []
+    let many: Vec<Vec<u8>> = []
+    let listing = false
+    // 1 while single codes are listed, 2 for ranges.
+    let mode: u64 = 0
+    loop {
+        match l.next(b) {
+            .End => break
+            .Word { s } => {
+                if s == "beginbfchar" { mode = 1; had = [] } else if s == "beginbfrange" { mode = 2; had = [] } else if s == "endbfchar" || s == "endbfrange" { mode = 0 }
+            }
+            .Open => { listing = true; many = [] }
+            .Close => {
+                listing = false
+                if mode == 2 && had.len() == 2 {
+                    let at = code_of(had[0])
+                    for m in many { map.insert(at, said_by(m)); at += 1 }
+                    had = []
+                }
+            }
+            .Str { b: s } => {
+                if listing { many.push(s.clone()); continue }
+                had.push(s.clone())
+                if mode == 1 && had.len() == 2 { map.insert(code_of(had[0]), said_by(had[1])); had = [] }
+                if mode == 2 && had.len() == 3 {
+                    let first = code_of(had[0])
+                    let last = std.num.min(code_of(had[1]), first + 65535)
+                    let to = had[2].clone()
+                    if last >= first { for c in first..=last {
+                        map.insert(c, said_by(to))
+                        // The next letter: one more in the last two bytes.
+                        let n = to.len()
+                        if n >= 1 { if to[n - 1] == 255 { to[n - 1] = 0; if n >= 2 { to[n - 2] = if to[n - 2] == 255 { 0 } else { to[n - 2] + 1 } } } else { to[n - 1] += 1 } }
+                    } }
+                    had = []
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The letters that fonts number the same way, from 1.
+const LETTERS: str = " !\"#$%&’()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_‘abcdefghijklmnopqrstuvwxyz{|}~¡¢£⁄¥ƒ§¤'“«‹›ﬁﬂ–†‡·¶•‚„”»…‰¿`´ˆ˜¯˘˙¨˚¸˝˛ˇ—ÆªŁØŒºæıłøœß¹¬µ™Ð½±Þ¼÷¦°þ¾²®−ð×³©ÁÂÄÀÅÃÇÉÊËÈÍÎÏÌÑÓÔÖÒÕŠÚÛÜÙÝŸŽáâäàåãçéêëèíîïìñóôöòõšúûüùýÿž"
+
+priv fn standard(n: u64) -> str {
+    let i: u64 = 0
+    for c in LETTERS.chars() { i += 1; if i == n { let s = ""; std.text.push_scalar(mut s, c); return s } }
+    ""
+}
+
+/// The number of the letter that Adobe's standard encoding has at a code, or 0.
+priv fn standard_place(c: u64) -> u64 {
+    if c >= 32 && c <= 126 { return c - 31 }
+    if c >= 161 && c <= 175 { return c - 65 }
+    if c >= 177 && c <= 180 { return c - 66 }
+    if c >= 182 && c <= 189 { return c - 67 }
+    if c >= 193 && c <= 200 { return c - 69 }
+    if c >= 232 && c <= 235 { return c - 92 }
+    if c >= 248 && c <= 251 { return c - 102 }
+    match c { 191 => 123, 202 => 132, 203 => 133, 205 => 134, 206 => 135, 207 => 136, 208 => 137, 225 => 138, 227 => 139, 241 => 144, 245 => 145, _ => 0 }
+}
+
+priv fn big(b: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v = v * 256 + if at + i < b.len { b[at + i].to_u64() } else { 0 } }
+    v
+}
+
+/// The start and end of each thing in a list of a compact font, and where the list ends.
+priv fn index_at(b: [u8], at: u64) -> (Vec<(u64, u64)>, u64) {
+    let out: Vec<(u64, u64)> = []
+    let n = big(b, at, 2)
+    if n == 0 { return (move out, at + 2) }
+    let size = big(b, at + 2, 1)
+    if size == 0 || size > 4 || at + 3 + (n + 1) * size > b.len { return (move out, b.len) }
+    let base = at + 2 + (n + 1) * size
+    for i in 0..n {
+        let from = base + big(b, at + 3 + i * size, size)
+        let to = base + big(b, at + 3 + (i + 1) * size, size)
+        if to < from || to > b.len { out.push((0, 0)) } else { out.push((from, to)) }
+    }
+    let end = base + big(b, at + 3 + n * size, size)
+    (move out, std.num.min(end, b.len))
+}
+
+/// Reads from a compact font (CFF) which code is which letter.
+priv fn read_compact(b: [u8], mut out: Vec<str>) {
+    if b.len < 8 { return }
+    let (_, tops) = index_at(b, b[2].to_u64())
+    let (top, strings) = index_at(b, tops)
+    if top.is_empty() { return }
+    let (names, _) = index_at(b, strings)
+    let i = top[0].0
+    let last: u64 = 0
+    let charset: u64 = 0
+    let coding: u64 = 0
+    let shapes: u64 = 0
+    while i < top[0].1 {
+        let c = b[i].to_u64()
+        i += 1
+        if c == 12 { if i < b.len && b[i] == 30 { return }; i += 1 } else if c <= 21 {
+            if c == 15 { charset = last }
+            if c == 16 { coding = last }
+            if c == 17 { shapes = last }
+            last = 0
+        } else if c == 28 { last = big(b, i, 2); i += 2 } else if c == 29 { last = big(b, i, 4); i += 4 } else if c == 30 {
+            while i < top[0].1 && b[i] % 16 != 15 && b[i] / 16 != 15 { i += 1 }
+            i += 1
+        } else if c >= 32 && c <= 246 { last = if c >= 139 { c - 139 } else { 0 } } else if c >= 247 && c <= 250 { last = (c - 247) * 256 + big(b, i, 1) + 108; i += 1 } else { last = 0; i += 1 }
+    }
+    // 0 and 1 are encodings that every reader knows.
+    if coding < 2 || charset < 3 || shapes == 0 { return }
+    let many = std.num.min(big(b, shapes, 2), 65535)
+    let ids: Vec<u64> = [0]
+    let at = charset + 1
+    let form = big(b, charset, 1)
+    while ids.len() < many && at < b.len {
+        let first = big(b, at, 2)
+        at += 2
+        if form == 0 { ids.push(first); continue }
+        let more = big(b, at, form)
+        at += form
+        for k in 0..=more { if ids.len() < many { ids.push(first + k) } }
+    }
+    let said = [glyph_id(b, names, x) for x in ids]
+    let kind = big(b, coding, 1)
+    let n = big(b, coding + 1, 1)
+    let g: u64 = 1
+    if kind % 128 == 0 { for k in 0..n { let c = big(b, coding + 2 + k, 1); if g < said.len() && !said[g].is_empty() { out[c] = said[g].clone() }; g += 1 } } else {
+        for k in 0..n {
+            let first = big(b, coding + 2 + k * 2, 1)
+            for j in 0..=big(b, coding + 3 + k * 2, 1) { if g < said.len() && first + j < 256 && !said[g].is_empty() { out[first + j] = said[g].clone() }; g += 1 }
+        }
+    }
+}
+
+priv fn glyph_id(b: [u8], names: [(u64, u64)], id: u64) -> str {
+    if id < 229 { return standard(id) }
+    if id < 391 || id - 391 >= names.len { return "" }
+    glyph(std.text.from_utf8_lossy(b[names[id - 391].0..names[id - 391].1]))
+}

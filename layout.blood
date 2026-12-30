@@ -1,0 +1,371 @@
+/// Where every line of the page goes, and which place in the text is at a point.
+namespace blocks
+
+/// Measures text. The window answers with real fonts, tests with a fixed width.
+pub service Ruler {
+    fn width(move text: str, font: ui.Font) -> f32
+}
+
+/// Every character is half its point size wide.
+pub layer FlatRuler: Ruler {
+    fn width(move text: str, font: ui.Font) -> f32 { std.text.grapheme_count(text).to_f32() * font.size_pt * 0.5 }
+}
+
+/// Measures with the fonts of an open window.
+pub layer WindowRuler(window: u64): Ruler needs { ui.WindowHost } {
+    fn width(move text: str, font: ui.Font) -> f32 {
+        let none: [u8] = text[0..0]
+        ui.WindowHost.measure_text(window, text, font.size_pt, font.face.to_u64(), none)
+    }
+}
+
+pub const FACE_ITALIC: u8 = 16
+pub const FACE_BOLD_ITALIC: u8 = 17
+
+/// Height of the bar over the page.
+pub const BAR: f32 = 48.0
+const COLUMN: f32 = 700.0
+const GUTTER: f32 = 64.0
+const STEP: f32 = 26.0
+const CODE_PAD: f32 = 14.0
+pub const CELL_PAD: f32 = 10.0
+const CELL_PAD_Y: f32 = 7.0
+
+@derive(Copy, Eq, Show)
+pub struct Line { pub block: u64, pub start: u64, pub end: u64, pub x: f32, pub y: f32, pub h: f32, pub cell: u64 = 0 }
+
+/// One block's space on the page. `x` is where its text starts.
+@derive(Copy, Eq, Show)
+pub struct Spot { pub x: f32, pub y: f32, pub h: f32, pub first: u64, pub lines: u64, pub number: u64 }
+
+/// Where a table's cells are: the edges of its columns and rows, and each cell's first line.
+@derive(Eq)
+pub struct Grid { pub block: u64, pub cols: u64, pub xs: Vec<f32>, pub ys: Vec<f32>, pub firsts: Vec<u64> }
+
+/// Where a picture is.
+@derive(Copy, Eq)
+pub struct Shot { pub block: u64, pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+pub struct Layout {
+    pub page_w: f32 = 0.0
+    pub x: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub lines: Vec<Line> = []
+    pub spots: Vec<Spot> = []
+    pub grids: Vec<Grid> = []
+    pub shots: Vec<Shot> = []
+}
+
+@derive(Copy)
+pub struct Look { pub size: f32, pub face: u8, pub line_h: f32, pub above: f32 }
+
+pub fn Kind.look(k: Kind) -> Look {
+    match k {
+        .Title => Look { size: 36.0, face: ui.FACE_BOLD, line_h: 44.0, above: 0.0 }
+        .H1 => Look { size: 27.0, face: ui.FACE_SEMIBOLD, line_h: 35.0, above: 26.0 }
+        .H2 => Look { size: 21.0, face: ui.FACE_SEMIBOLD, line_h: 29.0, above: 20.0 }
+        .H3 => Look { size: 17.5, face: ui.FACE_SEMIBOLD, line_h: 26.0, above: 14.0 }
+        .Code => Look { size: 13.0, face: ui.FACE_MONO, line_h: 20.0, above: 8.0 + CODE_PAD }
+        .Divider => Look { size: 15.5, face: ui.FACE_REGULAR, line_h: 21.0, above: 4.0 }
+        .Quote => Look { size: 15.5, face: ui.FACE_REGULAR, line_h: 25.0, above: 8.0 }
+        .Table => Look { size: 14.0, face: ui.FACE_REGULAR, line_h: 21.0, above: 12.0 }
+        .Image => Look { size: 13.0, face: ui.FACE_REGULAR, line_h: 20.0, above: 12.0 }
+        .Text => Look { size: 15.5, face: ui.FACE_REGULAR, line_h: 25.0, above: 7.0 }
+        _ => Look { size: 15.5, face: ui.FACE_REGULAR, line_h: 25.0, above: 3.0 }
+    }
+}
+
+pub fn font_of(kind: Kind, mark: u32) -> ui.Font {
+    let look = kind.look()
+    if (mark & CODE) != 0 { return ui.Font.sized(look.size - 2.0, ui.FACE_MONO) }
+    let heavy = look.face == ui.FACE_SEMIBOLD || look.face == ui.FACE_BOLD
+    let face = if (mark & ITALIC) != 0 { if heavy || (mark & BOLD) != 0 { FACE_BOLD_ITALIC } else { FACE_ITALIC } }
+        else if (mark & BOLD) != 0 { if heavy { ui.FACE_BOLD } else { ui.FACE_SEMIBOLD } } else { look.face }
+    ui.Font.sized(look.size, face)
+}
+
+/// The end of the run of one style that starts at `from`.
+pub fn run_end(b: Block, from: u64, to: u64) -> u64 {
+    let i = from
+    while i < to && b.marks[i] == b.marks[from] { i += 1 }
+    i
+}
+
+pub fn span_width(b: Block, from: u64, to: u64) -> f32 needs { Ruler } {
+    let w: f32 = 0.0
+    let i = from
+    while i < to {
+        let end = run_end(b, i, to)
+        w += Ruler.width(b.text[i..end].clone(), font_of(b.kind, b.marks[i]))
+        i = end
+    }
+    w
+}
+
+/// Breaks a block's text into lines at most `room` wide.
+pub fn wrap(b: Block, from: u64, to: u64, room: f32) -> Vec<(u64, u64)> needs { Ruler } {
+    let out: Vec<(u64, u64)> = []
+    let text = b.text[0..to]
+    let start = from
+    let i = from
+    let used: f32 = 0.0
+    while i < text.len() {
+        if text.byte(i) == '\n' {
+            out.push((start, i))
+            i += 1
+            start = i
+            used = 0.0
+            continue
+        }
+        let word = i
+        while word < text.len() && text.byte(word) != ' ' && text.byte(word) != '\n' { word += 1 }
+        let next = word
+        while next < text.len() && text.byte(next) == ' ' { next += 1 }
+        let wide = span_width(b, i, word)
+        if used + wide > room && i > start { out.push((start, i)); start = i; used = 0.0 }
+        if wide > room {
+            // One word wider than the page: break it where it runs out of room.
+            while i < word {
+                let g = std.text.next_grapheme(text, i)
+                let one = span_width(b, i, g)
+                if used + one > room && i > start { out.push((start, i)); start = i; used = 0.0 }
+                used += one
+                i = g
+            }
+        } else { used += wide }
+        used += span_width(b, word, next)
+        i = next
+    }
+    out.push((start, text.len()))
+    out
+}
+
+pub fn Layout.of(blocks: [Block], page_w: f32) -> Layout needs { Ruler } {
+    let w = std.num.max(std.num.min(COLUMN, page_w - GUTTER * 2.0), 120.0)
+    let l = Layout { page_w, w, x: std.num.max((page_w - w) / 2.0, GUTTER) }
+    let nums = numbers(blocks)
+    let y = BAR + 36.0
+    for i in 0..blocks.len {
+        let b = blocks[i]
+        let look = b.kind.look()
+        let pad = if b.kind.is_list() { STEP * (b.depth + 1).to_f32() } else if b.kind is .Quote { 18.0 } else if b.kind is .Code { CODE_PAD } else { 0.0 }
+        let room = l.w - pad - (if b.kind is .Code { CODE_PAD } else { 0.0 })
+        if i > 0 { y += look.above }
+        let first = l.lines.len()
+        let top = y
+        if b.kind is .Table { y = l.lay_table(b, i, y) }
+        else {
+            if b.kind is .Image {
+                let shot = l.shot_of(b, i, y)
+                y += shot.h + 6.0
+                l.shots.push(shot)
+            }
+            for (start, end) in wrap(b, 0, b.text.len(), room) {
+                l.lines.push(Line { block: i, start, end, x: l.x + pad, y, h: look.line_h })
+                y += look.line_h
+            }
+        }
+        l.spots.push(Spot { x: l.x + pad, y: top, h: y - top, first, lines: l.lines.len() - first, number: nums[i] })
+        if b.kind is .Code { y += CODE_PAD + 6.0 }
+        if b.kind is .Title { y += 12.0 }
+        if b.kind is .Table { y += 8.0 }
+    }
+    l.h = y
+    l
+}
+
+/// A picture as large as it is, but no wider than its share of the column.
+priv fn Layout.shot_of(l: Layout, b: Block, block: u64, y: f32) -> Shot {
+    if b.px_w == 0 || b.px_h == 0 { return Shot { block, x: l.x, y, w: l.w, h: 80.0 } }
+    let (pw, ph) = (b.px_w.to_f32(), b.px_h.to_f32())
+    let w = std.num.min(l.w * b.wide.to_f32() / 100.0, pw)
+    let h = w * ph / pw
+    if h > 900.0 { Shot { block, x: l.x, y, w: 900.0 * pw / ph, h: 900.0 } } else { Shot { block, x: l.x, y, w: std.num.max(w, 8.0), h: std.num.max(h, 8.0) } }
+}
+
+/// Places a table's cells and answers where it ends. Columns are as wide as their text when that
+/// fits; otherwise the wide ones give up room.
+priv fn Layout.lay_table(mut l: Layout, b: Block, block: u64, top: f32) -> f32 needs { Ruler } {
+    let cells = b.cells()
+    let cols: u64 = 1
+    for c in cells { cols = std.num.max(cols, c.col + 1) }
+    let want: Vec<f32> = Vec.filled(cols, 0.0)
+    for c in cells {
+        // Long texts wrap anyway, so there is no need to measure all of one.
+        let end = b.text.floor_char_boundary(std.num.min(c.to, c.from + 240))
+        let from = c.from
+        for i in c.from..=end {
+            if i < end && b.text.byte(i) != '\n' { continue }
+            want[c.col] = std.num.max(want[c.col], span_width(b, from, i) + CELL_PAD * 2.0 + 2.0)
+            from = i + 1
+        }
+    }
+    let least: f32 = 54.0
+    let total: f32 = 0.0
+    for i in 0..cols { want[i] = std.num.clamp(want[i], least, 360.0); total += want[i] }
+    // A wide table may go on past the text, up to the window's edge.
+    let most = std.num.max(l.w, l.page_w - l.x - 24.0)
+    let room = if total <= l.w { l.w } else { std.num.min(total, most) }
+    if total <= l.w { for i in 0..cols { want[i] = want[i] + (l.w - total) / cols.to_f32() } }
+    else if total > room {
+        // Takes the same height off the tall ones: finds the widest a column may be.
+        let (low, high): (f32, f32) = (0.0, 360.0)
+        for _ in 0..24 {
+            let mid = (low + high) / 2.0
+            let sum: f32 = 0.0
+            for w in want { sum += std.num.min(w, mid) }
+            if sum > room { high = mid } else { low = mid }
+        }
+        for i in 0..cols { want[i] = std.num.max(std.num.min(want[i], low), 24.0) }
+    }
+    let g = Grid { block, cols, xs: [l.x], ys: [top], firsts: [] }
+    let x = l.x
+    for w in want { x += w; g.xs.push(x) }
+    let look = b.kind.look()
+    let y = top
+    let low = top
+    for c in cells {
+        if c.col == 0 && c.row > 0 { y = low; g.ys.push(y) }
+        g.firsts.push(l.lines.len())
+        let at = y + CELL_PAD_Y
+        for (start, end) in wrap(b, c.from, c.to, std.num.max(want[c.col] - CELL_PAD * 2.0, 10.0)) {
+            l.lines.push(Line { block, start, end, x: g.xs[c.col] + CELL_PAD, y: at, h: look.line_h, cell: g.firsts.len() - 1 })
+            at += look.line_h
+        }
+        low = std.num.max(low, at + CELL_PAD_Y)
+    }
+    g.ys.push(low)
+    g.firsts.push(l.lines.len())
+    l.grids.push(move g)
+    low
+}
+
+pub fn Layout.grid_of(l: Layout, block: u64) -> Option<Grid> {
+    for g in l.grids { if g.block == block { return .Some(g.clone()) } }
+    .None
+}
+
+pub fn Layout.shot_at(l: Layout, block: u64) -> Option<Shot> {
+    for s in l.shots { if s.block == block { return .Some(s) } }
+    .None
+}
+
+/// The top and height of what a block's handle is next to.
+pub fn Layout.grip(l: Layout, block: u64) -> (f32, f32) {
+    let spot = l.spots[block]
+    if l.shot_at(block).is_some() { return (spot.y, 24.0) }
+    let line = l.lines[spot.first]
+    (line.y, line.h)
+}
+
+/// The line `p` is on. At a line break the lower line has it.
+pub fn Layout.line_of(l: Layout, p: Pos) -> u64 {
+    if p.block >= l.spots.len() { return l.lines.len() - 1 }
+    let s = l.spots[p.block]
+    for back in 0..s.lines {
+        let i = s.first + s.lines - 1 - back
+        if p.at >= l.lines[i].start { return i }
+    }
+    s.first
+}
+
+/// `p`, moved to a place that exists in `blocks`.
+pub fn Layout.held(l: Layout, blocks: [Block], p: Pos) -> Pos {
+    let block = std.num.min(p.block, std.num.min(blocks.len, l.spots.len()) - 1)
+    Pos { block, at: std.num.min(p.at, blocks[block].text.len()) }
+}
+
+pub fn Layout.x_of(l: Layout, blocks: [Block], p: Pos) -> f32 needs { Ruler } {
+    let line = l.lines[l.line_of(p)]
+    line.x + span_width(blocks[p.block], line.start, std.num.min(p.at, line.end))
+}
+
+/// The place on line `at` nearest to `x`.
+pub fn Layout.place_on(l: Layout, blocks: [Block], at: u64, x: f32) -> Pos needs { Ruler } {
+    let line = l.lines[at]
+    let b = blocks[line.block]
+    let left = line.x
+    let i = line.start
+    while i < line.end {
+        let end = run_end(b, i, line.end)
+        let font = font_of(b.kind, b.marks[i])
+        let wide = Ruler.width(b.text[i..end].clone(), font)
+        if left + wide < x { left += wide; i = end; continue }
+        let j = i
+        let before: f32 = 0.0
+        while j < end {
+            let g = std.num.min(std.text.next_grapheme(b.text, j), end)
+            let after = Ruler.width(b.text[i..g].clone(), font)
+            if left + (before + after) / 2.0 > x { return Pos { block: line.block, at: j } }
+            before = after
+            j = g
+        }
+        return Pos { block: line.block, at: l.inside(line, blocks, end) }
+    }
+    Pos { block: line.block, at: l.inside(line, blocks, line.end) }
+}
+
+/// Keeps a place at the end of a wrapped line on that line, before its last space.
+priv fn Layout.inside(l: Layout, line: Line, blocks: [Block], at: u64) -> u64 {
+    let s = l.spots[line.block]
+    let last = l.lines[s.first + s.lines - 1]
+    if at == line.end && line != last && at > line.start && blocks[line.block].text.byte(at) >= 32 {
+        return std.text.prev_grapheme(blocks[line.block].text, at)
+    }
+    at
+}
+
+/// The block at height `y`, or the nearest one.
+pub fn Layout.block_at(l: Layout, y: f32) -> u64 {
+    for i in 0..l.spots.len() { if y < l.spots[i].y + l.spots[i].h + 3.0 { return i } }
+    l.spots.len() - 1
+}
+
+/// The place in the text nearest to a point on the page.
+pub fn Layout.hit(l: Layout, blocks: [Block], x: f32, y: f32) -> Pos needs { Ruler } {
+    let s = l.spots[l.block_at(y)]
+    let at = s.first
+    if l.grid_of(l.lines[at].block) is .Some(g) {
+        let (row, col): (u64, u64) = (0, 0)
+        while row + 2 < g.ys.len() && y >= g.ys[row + 1] { row += 1 }
+        while col + 1 < g.cols && x >= g.xs[col + 1] { col += 1 }
+        let cell = row * g.cols + col
+        at = g.firsts[cell]
+        while at + 1 < g.firsts[cell + 1] && y >= l.lines[at].y + l.lines[at].h { at += 1 }
+        return l.place_on(blocks, at, x)
+    }
+    while at + 1 < s.first + s.lines && y >= l.lines[at].y + l.lines[at].h { at += 1 }
+    l.place_on(blocks, at, x)
+}
+
+/// One line up or down from `p`, keeping to column `x`.
+pub fn Layout.vertical(l: Layout, blocks: [Block], p: Pos, x: f32, down: bool) -> Pos needs { Ruler } {
+    let at = l.line_of(p)
+    if !down && at == 0 { return Pos {} }
+    if down && (at + 1 >= l.lines.len() || l.next_line(at, x, true) == at) { return Pos { block: blocks.len - 1, at: blocks[blocks.len - 1].text.len() } }
+    l.place_on(blocks, l.next_line(at, x, down), x)
+}
+
+/// The line under or over line `at`. In a table that is in the same column.
+priv fn Layout.next_line(l: Layout, at: u64, x: f32, down: bool) -> u64 {
+    let line = l.lines[at]
+    let next = at
+    if l.grid_of(line.block) is .Some(g) {
+        let c = line.cell
+        if down && at + 1 < g.firsts[c + 1] { return at + 1 }
+        if !down && at > g.firsts[c] { return at - 1 }
+        if down && c + g.cols + 1 < g.firsts.len() { return g.firsts[c + g.cols] }
+        if !down && c >= g.cols { return g.firsts[c - g.cols + 1] - 1 }
+        let s = l.spots[line.block]
+        if down && s.first + s.lines >= l.lines.len() { return at }
+        next = if down { s.first + s.lines } else { s.first - 1 }
+    } else { next = if down { at + 1 } else { at - 1 } }
+    let to = l.lines[next]
+    if to.block == line.block { return next }
+    let .Some(g) = l.grid_of(to.block) else { return next }
+    // Into a table: the column that is under or over the caret.
+    let col: u64 = 0
+    while col + 1 < g.cols && x >= g.xs[col + 1] { col += 1 }
+    if down { g.firsts[col] } else { g.firsts[g.firsts.len() - g.cols + col] - 1 }
+}

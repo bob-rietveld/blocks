@@ -1,0 +1,69 @@
+/// Plays the lines of a test script as if somebody pressed the keys and moved the mouse.
+namespace blocks
+
+pub fn event(kind: u32, mods: u32, a: i64, b: i64) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind, mods, a: a.to_i32(), b: b.to_i32(), t_ns: 0 }
+}
+
+priv fn number(s: str) -> i64 { std.num.parse_i64(s) catch { _ => 0 } }
+
+/// Plays one line: `text WORDS`, `key [cmd+][shift+][opt+][ctrl+]NAME`, `click X Y [TIMES]`,
+/// `drag X Y X Y`, `move X Y`, `scroll DY`, `size W H` or `wait MS`. Answers the events and how
+/// many milliseconds to let the app go on after them.
+pub fn play(line: str) -> (Vec<ui.engine.HostEvent>, u64) {
+    let evs: Vec<ui.engine.HostEvent> = []
+    let words = line.split(" ")
+    let pause: u64 = 40
+    match words[0] {
+        "text" => { for c in line[5..line.len()].chars() { evs.push(event(8, 0, 0, c.to_i64())) } }
+        "key" => {
+            let mods: u32 = 0
+            let name = words[1].clone()
+            for part in words[1].split("+") {
+                match part {
+                    "shift" => { mods |= 2 }
+                    "opt" => { mods |= 4 }
+                    "ctrl" => { mods |= 8 }
+                    "cmd" => { mods |= 1 }
+                    _ => { name = part.clone() }
+                }
+            }
+            let code: i64 = match name {
+                "enter" => 13
+                "tab" => 9
+                "esc" => 27
+                "space" => 32
+                "back" => 127
+                "up" => 0xF700
+                "down" => 0xF701
+                "left" => 0xF702
+                "right" => 0xF703
+                "home" => 0xF729
+                "end" => 0xF72B
+                "delete" => 0xF728
+                _ => name.byte(0).to_i64()
+            }
+            evs.push(event(7, mods, code, 0))
+        }
+        "click" => {
+            let (x, y) = (number(words[1]) * 16, number(words[2]) * 16)
+            evs.push(event(3, 0, x, y))
+            for _ in 0..(if words.len() > 3 { number(words[3]) } else { 1 }) { evs.push(event(4, 0, x, y)); evs.push(event(5, 0, x, y)) }
+        }
+        "move" => evs.push(event(3, 0, number(words[1]) * 16, number(words[2]) * 16))
+        "drag" => {
+            let (x, y) = (number(words[1]) * 16, number(words[2]) * 16)
+            let (x2, y2) = (number(words[3]) * 16, number(words[4]) * 16)
+            evs.push(event(3, 0, x, y))
+            evs.push(event(4, 0, x, y))
+            evs.push(event(3, 0, (x + x2) / 2, (y + y2) / 2))
+            evs.push(event(3, 0, x2, y2))
+            if words.len() == 5 { evs.push(event(5, 0, x2, y2)) }
+        }
+        "scroll" => evs.push(event(6, 0, 0, number(words[1]) * 16))
+        "size" => evs.push(event(2, 0, number(words[1]) * 16, number(words[2]) * 16))
+        "wait" => { pause = number(words[1]).to_u64() }
+        _ => {}
+    }
+    (move evs, pause)
+}

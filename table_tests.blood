@@ -1,0 +1,259 @@
+/// Tables, links and pictures in a page.
+namespace blocks.table_tests
+
+priv fn page(md: str) -> blocks.Editor {
+    let all: Vec<blocks.Block> = [blocks.Block.new(.Title, "Page")]
+    for b in blocks.from_md(md) { all.push(b.clone()) }
+    blocks.Editor.new(move all)
+}
+priv fn out(e: blocks.Editor) -> str { blocks.to_md(e.blocks[1..e.blocks.len()]) }
+priv fn go(mut e: blocks.Editor, block: u64, at: u64) { e.go(blocks.Pos { block, at }, false) }
+priv fn to(mut e: blocks.Editor, block: u64, at: u64) { e.go(blocks.Pos { block, at }, true) }
+
+const T: str = "| a | b |\n| --- | --- |\n| c | d |"
+
+test "links in Markdown come back the same" {
+    for s in ["[one](https://a.nl/x_y)", "a [**b** c](https://a.nl) d", "**a [b](https://a.nl)**", "<https://a.nl/b?c=d&e=f>", "[x](<https://a.nl/w_(z)>)", "\\[a\\](b)", "a\\](b)", T, "| a\\|b | **c** [d](https://e.nl) |\n| --- | --- |\n| x<br>y |  |", "![cat](images/a.png)", "a &amp; b"] {
+        let first = blocks.to_md(blocks.from_md(s))
+        let again = blocks.to_md(blocks.from_md(first))
+        assert first == again
+        if !s.starts_with("**") && !s.contains("&amp;") && !s.starts_with("\\[") { assert first == s }
+    }
+    let b = blocks.from_md("see https://a.nl/b_c, ok")
+    assert b[0].text == "see https://a.nl/b_c, ok"
+    assert b[0].url_of(b[0].marks[4]) == "https://a.nl/b_c"
+    assert b[0].marks[20] == 0
+    // An address that can't be opened safely is only text.
+    assert blocks.to_md(blocks.from_md("[x](javascript:alert)")) == "x"
+    assert blocks.to_md(blocks.from_md("[x](file:///etc/passwd)")) == "x"
+}
+
+test "what counts as a web address" {
+    assert blocks.web_address("example.com") == "https://example.com"
+    assert blocks.web_address("a.nl:8080/x") == "https://a.nl:8080/x"
+    assert blocks.web_address("me@a.nl") == "mailto:me@a.nl"
+    for bad in ["", "javascript:x.y", "file:///a.b", "a b.c", "hello", "ftp://a.b", "data:text.html,x", "smb://a.b/c", "-a.b\n"] { assert blocks.web_address(bad) == "" || bad == "-a.b\n" }
+}
+
+test "links stay whole while the text around them changes" {
+    let e = page("go [here](https://a.nl) now")
+    go(mut e, 1, 7)
+    e.type_text("x")
+    assert out(e) == "go [here](https://a.nl)x now"
+    go(mut e, 1, 5)
+    e.type_text("y")
+    assert out(e) == "go [heyre](https://a.nl)x now"
+    e.enter()
+    assert out(e) == "go [hey](https://a.nl)\n\n[re](https://a.nl)x now"
+    e.backspace(false)
+    assert out(e) == "go [heyre](https://a.nl)x now"
+    assert e.link_at(blocks.Pos { block: 1, at: 4 }) is .Some(_)
+    go(mut e, 1, 0)
+    to(mut e, 1, 2)
+    e.set_link("https://b.nl")
+    assert out(e) == "[go](https://b.nl) [heyre](https://a.nl)x now"
+    e.set_link("")
+    e.do_undo()
+    assert out(e).starts_with("[go]")
+    // Blocks with other links join.
+    let f = page("[a](https://a.nl)\n[b](https://b.nl)")
+    go(mut f, 2, 0)
+    f.backspace(false)
+    assert out(f) == "[a](https://a.nl)[b](https://b.nl)"
+}
+
+test "typed links" {
+    let e = page("x")
+    go(mut e, 1, 1)
+    for c in ["[", "a", "]", "(", "b.nl", ")"] { e.type_text(c) }
+    assert out(e) == "x[a](https://b.nl)"
+    e.space()
+    e.type_text("https://c.nl.")
+    e.space()
+    assert out(e) == "x[a](https://b.nl) <https://c.nl>. "
+}
+
+test "typing and deleting stay in a cell" {
+    let e = page(T)
+    assert e.blocks[1].kind is .Table
+    go(mut e, 1, 1)
+    e.type_text("1")
+    e.space()
+    e.type_text("\t\x1f2")
+    assert out(e) == "| a1     2 | b |\n| --- | --- |\n| c | d |"
+    e.do_undo()
+    e.do_undo()
+    assert out(e) == T
+    go(mut e, 1, 2)
+    e.backspace(false)
+    assert out(e) == T
+    go(mut e, 1, 1)
+    e.delete(false)
+    e.delete(true)
+    assert out(e) == T
+    e.backspace(true)
+    e.backspace(true)
+    assert out(e) == "|  | b |\n| --- | --- |\n| c | d |"
+}
+
+test "keys go from cell to cell" {
+    let e = page(T)
+    go(mut e, 1, 0)
+    e.indent(true)
+    assert e.range().0.at == 2 && e.range().1.at == 3
+    e.indent(false)
+    assert e.range().0.at == 0
+    e.enter()
+    assert e.caret.at == 5
+    go(mut e, 1, 7)
+    e.indent(true)
+    assert out(e) == "$T\n|  |  |"
+    e.type_text("z")
+    e.enter()
+    assert e.caret.block == 2
+    assert e.blocks[2].kind is .Text
+}
+
+test "rows and columns come and go" {
+    let e = page(T)
+    let c = e.blocks[1].cell_at(0)
+    e.reshape(1, c, .ColumnRight)
+    e.type_text("n")
+    assert out(e) == "| a | n | b |\n| --- | --- | --- |\n| c |  | d |"
+    e.reshape(1, c, .DropColumn)
+    e.reshape(1, c, .DropRow)
+    assert out(e) == "|  | d |\n| --- | --- |"
+    e.reshape(1, c, .DropRow)
+    assert e.blocks[1].kind is .Text
+}
+
+test "deleting over the edge of a table" {
+    // Part of a table and part of the text under it.
+    let e = page("up\n\n$T\n\ndown")
+    go(mut e, 2, 5)
+    to(mut e, 3, 2)
+    e.backspace(false)
+    assert out(e) == "up\n\n| a | b |\n| --- | --- |\n| c |  |\n\nwn"
+        || out(e) == "up\n\n| a | b |\n| --- | --- |\n|  |  |\n\nwn"
+    e.do_undo()
+    // From the text above into the table.
+    go(mut e, 1, 1)
+    to(mut e, 2, 3)
+    e.backspace(false)
+    assert out(e) == "u\n\n|  |  |\n| --- | --- |\n| c | d |\n\ndown"
+    e.do_undo()
+    // All of it.
+    go(mut e, 1, 1)
+    to(mut e, 3, 2)
+    e.backspace(false)
+    assert out(e) == "uwn"
+    e.do_undo()
+    go(mut e, 2, 0)
+    to(mut e, 2, 7)
+    e.backspace(false)
+    assert out(e) == "up\n\n|  |  |\n| --- | --- |\n|  |  |\n\ndown"
+    e.do_undo()
+    // Backspace under a table goes into it and leaves the text alone.
+    go(mut e, 3, 0)
+    e.backspace(false)
+    assert out(e) == "up\n\n$T\n\ndown"
+    assert e.caret.block == 2
+    go(mut e, 1, 2)
+    e.delete(false)
+    assert out(e) == "up\n\n$T\n\ndown"
+}
+
+test "copying and pasting tables" {
+    let e = page("$T\n\nx")
+    go(mut e, 1, 0)
+    to(mut e, 1, 3)
+    assert blocks.to_md(e.selected()) == "| a | b |\n| --- | --- |"
+    let all = e.blocks[1].clone()
+    go(mut e, 2, 1)
+    e.insert([all.clone()])
+    assert out(e) == "$T\n\nx\n\n$T\n\n&nbsp;"
+    // Into a cell: only the words.
+    go(mut e, 1, 1)
+    e.insert([all.clone()])
+    assert e.blocks[1].cells().len() == 4
+    e.set_kind(.H1)
+    assert e.blocks[1].kind is .Table
+}
+
+test "random editing keeps a page sound" {
+    let e = page("one [two](https://a.nl)\n\n$T\n\n- x\n\n![p](images/q.png)\n\nlast")
+    let r: u64 = 7
+    for n in 0..6000 {
+        r = (r * 1103515245 + 12345) % 2147483648
+        let k = r / 65536
+        let b = (r / 256) % e.blocks.len()
+        let p = blocks.Pos { block: b, at: k % (e.blocks[b].text.len() + 1) }
+        match n % 17 {
+            0 => e.go(p, false)
+            1 => e.go(p, true)
+            2 => e.type_text("a é")
+            3 => e.backspace(k % 2 == 0)
+            4 => e.delete(k % 2 == 0)
+            5 => e.enter()
+            6 => e.indent(k % 2 == 0)
+            7 => { let s = e.selected(); if s.len() < 6 { e.go(p, false); e.insert(s) } }
+            8 => e.set_link(if k % 3 == 0 { "" } else { "https://c.nl/${k % 9}" })
+            9 => { let c = e.blocks[b].cell_at(p.at); let how: blocks.Grow = if k % 4 == 0 { .RowBelow } else if k % 4 == 1 { .DropRow } else if k % 4 == 2 { .ColumnRight } else { .DropColumn }; e.reshape(b, c, how) }
+            10 => e.toggle_mark(blocks.BOLD)
+            11 => e.space()
+            12 => { if k % 5 == 0 { e.add_table() } else { e.do_undo() } }
+            13 => e.set_kind(if k % 2 == 0 { .Bullet } else { .Code })
+            14 => e.soft_break()
+            15 => { if k % 3 == 0 { e.duplicate() } else { e.shift(k % 2 == 0) } }
+            _ => { if e.blocks.len() > 30 { e.go(blocks.Pos { block: 5, at: 0 }, false); e.go(blocks.Pos { block: 25, at: 0 }, true); e.remove_blocks() } }
+        }
+        for x in e.blocks {
+            assert x.text.len() == x.marks.len()
+            if !(x.kind is .Table) { assert !x.text.contains(blocks.CELL) && !x.text.contains(blocks.ROW_END) }
+            else {
+                let cells = x.cells()
+                assert cells.len() == (cells[cells.len() - 1].row + 1) * (cells[cells.len() - 1].col + 1)
+            }
+            for m in x.marks { assert (m / blocks.LINK).to_u64() <= x.urls.len() }
+        }
+        assert e.clamp(e.caret) == e.caret && e.clamp(e.anchor) == e.anchor
+        assert e.blocks[0].kind is .Title
+    }
+    // Saving and opening gives the same page.
+    let .Some(back) = blocks.load_page(blocks.save_page(e.blocks, blocks.Sent {})) else { assert false; return }
+    assert blocks.to_md(back) == blocks.to_md(e.blocks)
+}
+
+test "pages saved before there were links still open" {
+    let old = "{\"version\":1,\"blocks\":[{\"kind\":\"title\",\"depth\":0,\"done\":false,\"text\":\"T\",\"marks\":[]},{\"kind\":\"text\",\"depth\":0,\"done\":false,\"text\":\"ab\",\"marks\":[{\"len\":1,\"mark\":1},{\"len\":1,\"mark\":0}]}]}"
+    let .Some(b) = blocks.load_page(old) else { assert false; return }
+    assert blocks.to_md(b) == "# T\n\n**a**b"
+}
+
+test "clicks and arrows find their way in a table" {
+    provide { blocks.FlatRuler } {
+        let e = page("above words here\n\n| aa | bbb bbb bbb bbb bbb bbb bbb bbb bbb bbb bbb bbb bbb |\n| --- | --- |\n| c | d |\n\nunder")
+        let l = blocks.Layout.of(e.blocks, 420.0)
+        for b in 0..e.blocks.len() {
+            for at in 0..=e.blocks[b].text.len() {
+                let p = blocks.Pos { block: b, at }
+                let line = l.lines[l.line_of(p)]
+                if line.end == at && at < e.blocks[b].text.len() && e.blocks[b].text.byte(at) >= 32 { continue }
+                assert l.hit(e.blocks, l.x_of(e.blocks, p) + 0.1, line.y + 1.0) == p
+            }
+        }
+        // Down through the first column and back.
+        let p = blocks.Pos { block: 1, at: 1 }
+        let x = l.x_of(e.blocks, p)
+        let seen: Vec<u64> = []
+        for _ in 0..4 { p = l.vertical(e.blocks, p, x, true); seen.push(p.block) }
+        assert seen.contains(2) && p.block == 3
+        for _ in 0..3 { p = l.vertical(e.blocks, p, x, false) }
+        assert p.block == 1
+    }
+}
+
+test "wrapped Markdown files read as paragraphs" {
+    let b = blocks.read_md("Head\n====\n\none\ntwo  \nthree\n\n- a\n  b\n- c\n\n> q\n> r\n\n[x][1] and [1]\n\n[1]: https://a.nl \"t\"\n\nbefore ![pic](a/b.png \"t\") after", true)
+    assert blocks.to_md(b) == "# Head\n\none two<br>three\n\n- a b\n- c\n\n> q r\n\n[x](https://a.nl) and [1](https://a.nl)\n\nbefore  after\n\n![pic](a/b.png)"
+}

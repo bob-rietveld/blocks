@@ -1,0 +1,226 @@
+/// A reader for XML and HTML that never gives up: what is wrong in it is skipped.
+namespace blocks.importer
+
+pub struct Attr { pub name: str, pub value: str }
+
+/// A tag, or a piece of text when `name` is empty. Names have no `w:` and the like in front;
+/// attributes do.
+pub struct Node { pub name: str = "", pub text: str = "", pub attrs: Vec<Attr> = [], pub kids: Vec<u64> = [] }
+
+/// All nodes of a file. The first is around everything.
+pub struct Tree { pub nodes: Vec<Node> }
+
+/// More than any real document has.
+const MOST_NODES: u64 = 6_000_000
+
+pub enum Step { Open { name: str, attrs: Vec<Attr>, closed: bool }, Close { name: str }, Text { text: str }, End }
+
+/// Goes through a file tag by tag.
+pub struct Puller { pub at: u64 = 0, pub html: bool = false, raw: str = "" }
+
+priv fn name_byte(c: u8) -> bool { c > 32 && c != '>' && c != '/' && c != '=' && c != '<' }
+priv fn blank(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 12 }
+
+priv fn after(s: str, from: u64, what: str) -> u64 {
+    if from >= s.len() { return s.len() }
+    let at = s.find_from(what, from) catch { _ => return s.len() }
+    at + what.len()
+}
+
+priv fn local(name: str) -> str {
+    let i = name.len()
+    while i > 0 { if name.byte(i - 1) == ':' { return name[i..name.len()].clone() }; i -= 1 }
+    name.clone()
+}
+
+pub fn Puller.next(mut p: Puller, s: str) -> Step {
+    loop {
+        if p.at >= s.len() { return .End }
+        if !p.raw.is_empty() {
+            // Inside a script or style, where nothing is a tag but its own end.
+            let from = p.at
+            let i = from
+            let name = std.mem.replace(mut p.raw, "")
+            while i < s.len() {
+                i = s.find_from("</", i) catch { _ => s.len() }
+                if i >= s.len() || blocks.lower(s[(i + 2)..s.floor_char_boundary(std.num.min(i + 2 + name.len(), s.len()))]) == name { break }
+                i += 2
+            }
+            p.at = i
+            if i > from { return .Text { text: s[from..i].clone() } }
+            continue
+        }
+        if s.byte(p.at) != '<' {
+            let from = p.at
+            let end = s.find_from("<", from) catch { _ => s.len() }
+            p.at = end
+            let text = s[from..end].clone()
+            return .Text { text: if text.contains("&") { html.decode_entities(text) } else { text } }
+        }
+        let i = p.at + 1
+        if i >= s.len() { p.at = s.len(); return .Text { text: "<" } }
+        let c = s.byte(i)
+        if c == '!' {
+            if s[i..s.len()].starts_with("!--") { p.at = after(s, i + 3, "-->"); continue }
+            if s[i..s.len()].starts_with("![CDATA[") {
+                let end = after(s, i + 8, "]]>")
+                p.at = end
+                return .Text { text: s[(i + 8)..std.num.max(if s[0..end].ends_with("]]>") { end - 3 } else { end }, i + 8)].clone() }
+            }
+            p.at = after(s, i, ">")
+            continue
+        }
+        if c == '?' { p.at = after(s, i, if p.html { ">" } else { "?>" }); continue }
+        if c == '/' {
+            let end = i + 1
+            while end < s.len() && name_byte(s.byte(end)) { end += 1 }
+            let name = local(s[(i + 1)..end].clone())
+            p.at = after(s, end, ">")
+            return .Close { name: if p.html { blocks.lower(name) } else { name } }
+        }
+        if !blocks.is_alnum(c) && c != '_' { p.at = i; return .Text { text: "<" } }
+        let end = i
+        while end < s.len() && name_byte(s.byte(end)) { end += 1 }
+        let name = if p.html { blocks.lower(local(s[i..end].clone())) } else { local(s[i..end].clone()) }
+        let attrs: Vec<Attr> = []
+        let closed = false
+        i = end
+        loop {
+            while i < s.len() && (blank(s.byte(i)) || s.byte(i) == '=') { i += 1 }
+            if i >= s.len() { break }
+            if s.byte(i) == '>' { i += 1; break }
+            if s.byte(i) == '/' { closed = i + 1 < s.len() && s.byte(i + 1) == '>'; i += 1; continue }
+            if s.byte(i) == '<' { break }
+            let from = i
+            while i < s.len() && name_byte(s.byte(i)) { i += 1 }
+            if i == from { i += 1; continue }
+            let key = if p.html { blocks.lower(s[from..i]) } else { s[from..i].clone() }
+            while i < s.len() && blank(s.byte(i)) { i += 1 }
+            let value = ""
+            if i < s.len() && s.byte(i) == '=' {
+                i += 1
+                while i < s.len() && blank(s.byte(i)) { i += 1 }
+                if i < s.len() && (s.byte(i) == '"' || s.byte(i) == '\'') {
+                    let stop = s.find_from(s[i..(i + 1)], i + 1) catch { _ => s.len() }
+                    value = s[(i + 1)..stop].clone()
+                    i = std.num.min(stop + 1, s.len())
+                } else {
+                    let start = i
+                    while i < s.len() && !blank(s.byte(i)) && s.byte(i) != '>' { i += 1 }
+                    value = s[start..i].clone()
+                }
+            }
+            if value.contains("&") { value = html.decode_entities_in(value, .Attribute) }
+            attrs.push(Attr { name: move key, value: move value })
+        }
+        p.at = i
+        if p.html && !closed && (name == "script" || name == "style" || name == "textarea" || name == "title") { p.raw = name.clone() }
+        return .Open { name: move name, attrs: move attrs, closed }
+    }
+}
+
+priv fn is_empty_tag(name: str) -> bool {
+    for n in ["br", "hr", "img", "input", "meta", "link", "col", "area", "base", "embed", "source", "track", "wbr"] { if n == name { return true } }
+    false
+}
+
+/// Whether the start of `next` ends an open `name`, for tags that people leave open.
+priv fn ends(name: str, next: str) -> bool {
+    match name {
+        "p" => { for n in ["p", "div", "ul", "ol", "dl", "table", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre", "hr", "section", "article", "header", "footer", "form", "figure"] { if n == next { return true } }; false }
+        "li" => next == "li"
+        "dt" => next == "dt" || next == "dd"
+        "dd" => next == "dt" || next == "dd"
+        "td" => next == "td" || next == "th" || next == "tr" || next == "tbody" || next == "tfoot"
+        "th" => next == "td" || next == "th" || next == "tr" || next == "tbody" || next == "tfoot"
+        "tr" => next == "tr" || next == "tbody" || next == "tfoot"
+        "thead" => next == "tbody" || next == "tfoot"
+        "tbody" => next == "tbody" || next == "tfoot"
+        "option" => next == "option"
+        _ => false
+    }
+}
+
+pub fn tree_of(s: str, is_html: bool) -> Tree {
+    let t = Tree { nodes: [Node { name: "#" }] }
+    let open: Vec<u64> = [0]
+    let p = Puller { html: is_html }
+    loop {
+        if t.nodes.len() > MOST_NODES { break }
+        match p.next(s) {
+            .End => break
+            .Text { text } => {
+                let at = t.nodes.len()
+                t.nodes.push(Node { text: text.clone() })
+                t.nodes[open[open.len() - 1]].kids.push(at)
+            }
+            .Open { name, attrs, closed } => {
+                if is_html { while open.len() > 1 && ends(t.nodes[open[open.len() - 1]].name, name) { let _ = try open.pop() } }
+                let at = t.nodes.len()
+                t.nodes[open[open.len() - 1]].kids.push(at)
+                let keep = open.len() < DEEPEST && !(closed && !is_html) && !(is_html && is_empty_tag(name))
+                t.nodes.push(Node { name: name.clone(), attrs: attrs.clone() })
+                if keep { open.push(at) }
+            }
+            .Close { name } => {
+                let i = open.len()
+                while i > 1 && t.nodes[open[i - 1]].name != name { i -= 1 }
+                if i > 1 { while open.len() >= i { let _ = try open.pop() } }
+            }
+        }
+    }
+    t
+}
+
+pub fn xml_of(bytes: [u8]) -> Tree { tree_of(text_of(bytes), false) }
+
+/// An attribute by its whole name, or by the part after the colon. Empty when it isn't there.
+pub fn Tree.attr(t: Tree, n: u64, name: str) -> str {
+    for a in t.nodes[n].attrs { if a.name == name { return a.value.clone() } }
+    for a in t.nodes[n].attrs { if a.name.len() > name.len() && a.name.ends_with(name) && a.name.byte(a.name.len() - name.len() - 1) == ':' { return a.value.clone() } }
+    ""
+}
+
+pub fn Tree.has_attr(t: Tree, n: u64, name: str) -> bool {
+    for a in t.nodes[n].attrs { if a.name == name || a.name.ends_with(":$name") { return true } }
+    false
+}
+
+/// The first tag called `name` directly in `n`, or 0.
+pub fn Tree.kid(t: Tree, n: u64, name: str) -> u64 {
+    for k in t.nodes[n].kids { if t.nodes[k].name == name { return k } }
+    0
+}
+
+/// The first tag called `name` anywhere in `n`, or 0.
+pub fn Tree.find(t: Tree, n: u64, name: str) -> u64 {
+    for k in t.nodes[n].kids {
+        if t.nodes[k].name == name { return k }
+        let deep = t.find(k, name)
+        if deep != 0 { return deep }
+    }
+    0
+}
+
+/// All tags called `name` in `n`, but not those inside another one.
+pub fn Tree.all(t: Tree, n: u64, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    t.gather(n, name, mut out)
+    out
+}
+
+priv fn Tree.gather(t: Tree, n: u64, name: str, mut out: Vec<u64>) {
+    for k in t.nodes[n].kids { if t.nodes[k].name == name { out.push(k) } else { t.gather(k, name, mut out) } }
+}
+
+/// All text in `n`.
+pub fn Tree.words(t: Tree, n: u64) -> str {
+    let out = ""
+    t.gather_words(n, mut out)
+    out
+}
+
+priv fn Tree.gather_words(t: Tree, n: u64, mut out: str) {
+    if t.nodes[n].name.is_empty() { out.push(t.nodes[n].text); return }
+    for k in t.nodes[n].kids { t.gather_words(k, mut out) }
+}

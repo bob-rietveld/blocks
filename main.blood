@@ -1,0 +1,104 @@
+/// Blocks: a block editor with Claude built in.
+namespace blocks
+
+/// Hands what the window wants done to the worker, and takes in its answers.
+priv fn turn(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, calls: std.sync.Channel<Call>, news: std.sync.Channel<News>, stop: std.sync.Channel<u64>,
+    todo: std.sync.Channel<Errand>, words: std.sync.Channel<Word>, halt: std.sync.Channel<u64>)
+    needs { Ruler, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, ui.desktop.CredentialHost, ui.desktop.Host } {
+    if msg is .Listen {
+        while words.try_recv().ok() is .Some(w) { s.take_word(move w, mut cmds) }
+        let any = false
+        while news.try_recv().ok() is .Some(n) { s.hear(move n, mut cmds); any = true }
+        if any && (s.ai.phase is .Writing || s.ai.phase is .Ready) { s.show_answer() }
+        if any && !(s.ai.phase is .Writing) && !(s.ai.phase is .Off) && !s.key_open { cmds.focus(prompt_id()) }
+    }
+    update(mut s, move msg, mut cmds)
+    for r in s.stops { let _ = stop.send(r) }
+    s.stops.clear()
+    for r in s.desk_stops { let _ = halt.send(r) }
+    s.desk_stops.clear()
+    let jobs = std.mem.replace(mut s.jobs, [])
+    for job in jobs {
+        match job {
+            .Ask { run, text } => {
+                if access() is .Some(found) {
+                    let (url, key) = found
+                    let _ = calls.send(Call { run, text: text.clone(), url: url.clone(), key: key.clone() })
+                } else { s.hear(.NeedKey { run, why: "" }, mut cmds) }
+            }
+            .PickPicture => s.pick_picture(mut cmds)
+            .PickDocs => s.pick_docs(mut cmds)
+            .Desk { want } => s.do_want(want, todo)
+            .SaveKey { key } => { let ok = save_key(key); s.hear(.KeySaved { ok }, mut cmds); cmds.send(.Listen) }
+        }
+    }
+    s.layout()
+    s.load_pictures()
+}
+
+/// With `--headless-render PICTURE --frames 100000 LINE...`, plays the lines without a window and
+/// saves a picture of the end; see `play`. This is how the app is tested. With `--to-markdown FILE`,
+/// writes a document as Markdown; see `convert`. With `--to-quarto PAGE`, writes a saved page as it goes to Substance.
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+        let words = std.os.args()
+        if words.len() >= 2 && words[0] == "--to-markdown" { std.os.exit(convert(words)) }
+        if words.len() >= 2 && words[0] == "--to-quarto" { std.os.exit(show_quarto(words[1])) }
+        let script: Vec<str> = if words.len() > 4 && words[0] == "--headless-render" { [words[i].clone() for i in 4..words.len()] } else { [] }
+        if !script.is_empty() { script.insert(0, "wait 100") catch { _ => {} } }
+        let sh = ui.Window.open(1120.0, 780.0, "Blocks", .Light, .Standard { min_w_pt: 720.0, min_h_pt: 460.0 })
+        if !sh.is_open() { return 2 }
+        let _ = sh.font(FACE_ITALIC, "HelveticaNeue-Italic", 0)
+        let _ = sh.font(FACE_BOLD_ITALIC, "HelveticaNeue-BoldItalic", 2)
+        let window = sh.host_handle()
+        provide { WindowRuler(window) } {
+            with_substance { todo, words, halt =>
+                with_claude { calls, news, stop =>
+                    let s = State.start(folder(), window)
+                    for face in 0..18 {
+                        s.ascents.push(if sh.font_metrics(100.0, face.to_u8()) is .Some(m) { m.ascent / 100.0 } else { 0.95 })
+                    }
+                    s.layout()
+                    let w = ui.Scene.open<Msg>(4096, 1120.0, 780.0)
+                    ui.dispatch_with(mut w, mut s, .Refocus, draw) { mut s, move m, move c =>
+                        turn(mut s, move m, mut c, calls, news, stop, todo, words, halt)
+                        move c
+                    }
+                    // No display sends ticks to a test script, so each event is followed by some.
+                    for line in script {
+                        let (evs, pause) = play(line)
+                        for i in 0..(pause / 16 + 2) { evs.push(event(1, 0, 0, 0)); let _ = i }
+                        for ev in evs {
+                            let tick = ev.kind == 1
+                            if tick { std.time.sleep(std.time.millis(16)) }
+                            let now = ui.engine.HostEvent { kind: ev.kind, mods: ev.mods, a: ev.a, b: ev.b, t_ns: ui.WindowHost.now_ns() }
+                            let _ = sh.route_event_with(now, mut w, mut s, draw) { mut s, move m, move c =>
+                                turn(mut s, move m, mut c, calls, news, stop, todo, words, halt)
+                                move c
+                            }
+                            let kind = w.step_host_with(s, mut sh, draw)
+                            if !(kind is .Idle) { let _ = sh.present(mut w, kind, w.wants_frame()) }
+                        }
+                    }
+                    if script.is_empty() {
+                        sh.run_with(mut w, mut s, 16, draw) { mut s, move m, move c =>
+                            turn(mut s, move m, mut c, calls, news, stop, todo, words, halt)
+                            move c
+                        }
+                    }
+                    s.save()
+                    sh.close()
+                    // A page that is on its way comes back with where it went, which has to be written down.
+                    for _ in 0..200 {
+                        if !(s.desk.step is .Sending) { break }
+                        std.time.sleep(std.time.millis(50))
+                        while words.try_recv().ok() is .Some(w) { let c: ui.Cmds<Msg> = ui.Cmds.new(); s.take_word(move w, mut c) }
+                    }
+                    // Leave at once, even when a request is still running.
+                    std.os.exit(0)
+                }
+            }
+        }
+    }
+    0
+}

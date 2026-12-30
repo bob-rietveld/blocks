@@ -1,0 +1,682 @@
+/// Draws the window: the list of pages, the page itself, and the panels over it.
+namespace blocks
+
+priv fn ink() -> ui.Color { ui.Color.srgb(55, 53, 47, 1.0) }
+priv fn soft() -> ui.Color { ui.Color.srgb(120, 119, 116, 1.0) }
+priv fn faint() -> ui.Color { ui.Color.srgb(176, 174, 169, 1.0) }
+priv fn paper() -> ui.Color { ui.Color.srgb(255, 255, 255, 1.0) }
+priv fn blue() -> ui.Color { ui.Color.srgb(35, 131, 226, 1.0) }
+priv fn clay() -> ui.Color { ui.Color.srgb(201, 100, 66, 1.0) }
+priv fn shade(a: f32) -> ui.Color { ui.Color.over_srgb(paper(), ink(), a) }
+
+const REGULAR: u8 = 0
+const MEDIUM: u8 = 1
+
+/// A box at a fixed place in the stack it is drawn in.
+priv fn spot_box(x: f32, y: f32, w: f32, h: f32) -> ui.Box {
+    ui.Box { w: .Fixed(x + w), h: .Fixed(y + h), pad: ui.Insets { left: x, top: y } }
+}
+
+priv fn slab(mut v: ui.View<Msg>, name: str, ix: u64, x: f32, y: f32, w: f32, h: f32, look: ui.Style) {
+    // What is above the page's top edge is cut off, since places can't be negative.
+    let top = std.num.max(y, 0.0)
+    let tall = y + h - top
+    if tall <= 0.0 || w <= 0.0 { return }
+    v.stack_at(name, ix, spot_box(x, top, w, tall)) { mut v =>
+        let st = v.style(look)
+        v.rect("r", ui.Box { w: .Fixed(w), h: .Fixed(tall), style: st })
+    }
+}
+
+priv fn words(mut v: ui.View<Msg>, name: str, ix: u64, x: f32, y: f32, w: f32, text: str, font: ui.Font, color: ui.Color) {
+    if y < 0.0 { return }
+    v.stack_at(name, ix, spot_box(x, y, w + 4.0, font.size_pt * 1.5)) { mut v =>
+        let st = v.style(ui.Style { font, color: .Some(color) })
+        v.text("t", text, st)
+    }
+}
+
+priv fn mark_icon(mut v: ui.View<Msg>, name: str, ix: u64, x: f32, y: f32, symbol: str, size: f32, color: ui.Color) {
+    if y < 0.0 { return }
+    v.stack_at(name, ix, spot_box(x, y, 22.0, 22.0)) { mut v =>
+        v.system_symbol("i", symbol, 22.0, size, 0, .Color { color })
+    }
+}
+
+priv fn ascent(s: State, face: u8) -> f32 { if face.to_u64() < s.ascents.len() { s.ascents[face.to_u64()] } else { 0.95 } }
+
+/// Draws one line of text, with the selection and code backgrounds behind it.
+priv fn draw_line(s: State, l: Layout, mut v: ui.View<Msg>, at: u64) needs { Ruler } {
+    let line = l.lines[at]
+    let b = s.ed.blocks[line.block]
+    let y = line.y - s.scroll
+    let look = b.kind.look()
+    let base = y + (line.h - look.size * 1.2) / 2.0 + ascent(s, look.face) * look.size
+    let (from, to) = s.ed.range()
+    let own_end = at + 1 >= l.lines.len() || l.lines[at + 1].block != line.block || l.lines[at + 1].start > line.end
+    let ai = !(s.ai.phase is .Off)
+    if from != to && !ai || (ai && s.ai.phase is .Asking && from != to) {
+        let a = Pos { block: line.block, at: line.start }
+        let z = Pos { block: line.block, at: line.end }
+        if !to.before(a) && !z.before(from) && !(to == a && line.start != from.at) {
+            let left = if a.before(from) { from.at } else { line.start }
+            let right = if to.before(z) { to.at } else { line.end }
+            let x0 = line.x + span_width(b, line.start, left)
+            let w = span_width(b, left, right) + (if z.before(to) && own_end { 6.0 } else { 0.0 })
+            slab(mut v, "sel", at, x0, y, w, line.h, ui.Style { bg: .Some(ui.Color.srgb(190, 220, 250, 1.0)) })
+        }
+    }
+    let color = if b.kind is .Todo && b.done { faint() } else { ink() }
+    let i = line.start
+    let x = line.x
+    while i < line.end {
+        let end = run_end(b, i, line.end)
+        let mark = b.marks[i]
+        let font = font_of(b.kind, mark)
+        let text = b.text[i..end]
+        let w = Ruler.width(text.clone(), font)
+        if (mark & CODE) != 0 { slab(mut v, "chip", at * 1000 + i, x - 2.0, y + 3.0, w + 4.0, line.h - 6.0, ui.Style { bg: .Some(ink().with_alpha(0.08)), radius: 4.0 }) }
+        words(mut v, "run", at * 100000 + i, x, base - ascent(s, font.face) * font.size_pt, w, text, font, if (mark & CODE) != 0 { ui.Color.srgb(196, 60, 50, 1.0) } else if mark >= LINK { ui.Color.srgb(24, 102, 184, 1.0) } else { color })
+        if mark >= LINK { slab(mut v, "under", at * 100000 + i, x, base + 2.5, w, 1.0, ui.Style { bg: .Some(ui.Color.srgb(24, 102, 184, 0.35)) }) }
+        if (mark & STRIKE) != 0 || (b.kind is .Todo && b.done) { slab(mut v, "cut", at * 100000 + i, x, y + line.h / 2.0 + 1.0, w, 1.0, ui.Style { bg: .Some(color) }) }
+        x += w
+        i = end
+    }
+}
+
+/// The words shown in an empty block.
+priv fn hint_of(s: State, block: u64) -> str {
+    let b = s.ed.blocks[block]
+    if !b.text.is_empty() || !s.composing.is_empty() { return "" }
+    match b.kind {
+        .Title => "Untitled"
+        .H1 => "Heading 1"
+        .H2 => "Heading 2"
+        .H3 => "Heading 3"
+        .Todo => "To-do"
+        .Quote => "Quote"
+        .Image => if s.ed.caret.block == block { "Write a caption" } else { "" }
+        .Text => if s.ed.caret.block == block && s.ai.phase is .Off { "Type / for blocks, or ⌘J to ask Claude" } else { "" }
+        _ => ""
+    }
+}
+
+priv fn draw_grid(s: State, l: Layout, mut v: ui.View<Msg>, i: u64) {
+    let .Some(g) = l.grid_of(i) else { return }
+    let (left, right) = (g.xs[0], g.xs[g.xs.len() - 1])
+    let edge = ui.Style { bg: .Some(shade(0.16)) }
+    let top = g.ys[0] - s.scroll
+    let low = g.ys[g.ys.len() - 1] - s.scroll
+    slab(mut v, "head", i, left, top, right - left, g.ys[1] - g.ys[0], ui.Style { bg: .Some(shade(0.04)) })
+    for r in 0..g.ys.len() {
+        let y = g.ys[r] - s.scroll
+        if y > 0.0 && y < s.page_h { slab(mut v, "gy", i * 100000 + r, left, y, right - left + 1.0, 1.0, edge) }
+    }
+    for c in 0..g.xs.len() { slab(mut v, "gx", i * 1000 + c, g.xs[c], top, 1.0, low - top, edge) }
+    if s.hover is .Some(h) && h == i && s.ai.phase is .Off && s.drag is .None {
+        let look = ui.Style { bg: .Some(shade(0.05)), radius: 4.0 }
+        slab(mut v, "more", i * 2, left, low + 3.0, right - left, 12.0, look)
+        mark_icon(mut v, "moreplus", i * 2, (left + right) / 2.0 - 11.0, low - 2.0, "plus", 9.0, soft())
+        slab(mut v, "more", i * 2 + 1, right + 4.0, top, 12.0, low - top, look)
+        mark_icon(mut v, "moreplus", i * 2 + 1, right - 1.0, (top + low) / 2.0 - 11.0, "plus", 9.0, soft())
+    }
+}
+
+priv fn draw_picture(s: State, l: Layout, mut v: ui.View<Msg>, i: u64) {
+    let .Some(p) = l.shot_at(i) else { return }
+    let y = p.y - s.scroll
+    let id = s.shown.lookup(s.ed.blocks[i].src) ?? 0
+    if y + p.h <= 0.0 { return }
+    if id == 0 {
+        slab(mut v, "pic", i, p.x, y, p.w, p.h, ui.Style { bg: .Some(shade(0.05)), radius: 6.0 })
+        words(mut v, "nopic", i, p.x + 14.0, y + 14.0, 300.0, "This picture can't be shown", ui.Font.sized(13.0, REGULAR), soft())
+    } else {
+        // The part above the window's top is cut off.
+        let top = std.num.max(y, 0.0)
+        v.stack_at("pic", i, spot_box(p.x, top, p.w, y + p.h - top)) { mut v =>
+            let cut = v.style(ui.Style { clip_children: true })
+            v.col("cut", ui.Box { w: .Fixed(p.w), h: .Fixed(y + p.h - top), justify: .End, style: cut }) { mut v =>
+                v.image("i", ui.Size { w: p.w, h: p.h }, ui.ImageId { raw: id })
+            }
+        }
+    }
+    let (from, to) = s.ed.range()
+    if from != to && from.block <= i && to.block >= i && s.ai.phase is .Off { slab(mut v, "picked", i, p.x, y, p.w, p.h, ui.Style { bg: .Some(blue().with_alpha(0.22)) }) }
+}
+
+priv fn draw_block(s: State, l: Layout, mut v: ui.View<Msg>, i: u64) needs { Ruler } {
+    let b = s.ed.blocks[i]
+    let p = l.spots[i]
+    let y = p.y - s.scroll
+    let first = l.lines[p.first]
+    let (from, to) = s.ed.range()
+    match b.kind {
+        .Code => slab(mut v, "code", i, l.x, y - 12.0, l.w, p.h + 24.0, ui.Style { bg: .Some(shade(0.045)), radius: 6.0 })
+        .Quote => slab(mut v, "bar", i, l.x, y, 3.0, p.h, ui.Style { bg: .Some(ink()) })
+        .Bullet => {
+            let dot = b.depth % 3
+            let look = ui.Style { bg: .Some(if dot == 1 { paper() } else { ink() }), border: .Some(ink()), border_w: if dot == 1 { 1.2 } else { 0.0 }, radius: if dot == 2 { 0.0 } else { 3.0 } }
+            slab(mut v, "dot", i, p.x - 16.0, y + 10.0, 6.0, 6.0, look)
+        }
+        .Number => {
+            let font = font_of(.Number, 0)
+            let text = "${p.number}."
+            let w = Ruler.width(text.clone(), font)
+            words(mut v, "num", i, p.x - 7.0 - w, y + (first.h - font.size_pt * 1.2) / 2.0, w, text, font, ink())
+        }
+        .Todo => {
+            let look = if b.done { ui.Style { bg: .Some(blue()), radius: 3.5 } } else { ui.Style { bg: .Some(paper()), border: .Some(ink().with_alpha(0.75)), border_w: 1.3, radius: 3.5 } }
+            slab(mut v, "box", i, p.x - 24.0, y + 4.5, 16.0, 16.0, look)
+            if b.done { mark_icon(mut v, "tick", i, p.x - 27.0, y + 1.5, "checkmark", 9.5, paper()) }
+        }
+        .Divider => {
+            let picked = from != to && from.block <= i && to.block >= i
+            slab(mut v, "rule", i, l.x, y + 10.0, l.w, if picked { 3.0 } else { 1.0 }, ui.Style { bg: .Some(if picked { blue() } else { shade(0.18) }) })
+        }
+        _ => {}
+    }
+    if b.kind is .Table { draw_grid(s, l, mut v, i) }
+    if b.kind is .Image { draw_picture(s, l, mut v, i) }
+    let hint = hint_of(s, i)
+    if !hint.is_empty() {
+        let font = font_of(b.kind, 0)
+        words(mut v, "hint", i, p.x, y + (first.h - font.size_pt * 1.2) / 2.0, 400.0, hint, font, faint().with_alpha(0.8))
+    }
+    for at in p.first..(p.first + p.lines) {
+        let ly = l.lines[at].y - s.scroll
+        if ly + l.lines[at].h > 0.0 && ly < s.page_h { draw_line(s, l, mut v, at) }
+    }
+}
+
+priv fn draw_caret(s: State, l: Layout, mut v: ui.View<Msg>) needs { Ruler } {
+    if !(s.ai.phase is .Off) || !s.focused || s.key_open || s.link_open || s.ed.selecting() { return }
+    let c = s.ed.caret
+    let line = l.lines[l.line_of(c)]
+    let look = s.ed.blocks[c.block].kind.look()
+    let x = l.x_of(s.ed.blocks, c)
+    let y = line.y - s.scroll
+    let tall = look.size * 1.3
+    if !s.composing.is_empty() {
+        let font = font_of(s.ed.blocks[c.block].kind, 0)
+        let w = Ruler.width(s.composing.clone(), font)
+        slab(mut v, "ime", 0, x, y + 1.0, w, line.h - 2.0, ui.Style { bg: .Some(ui.Color.srgb(255, 244, 200, 1.0)) })
+        words(mut v, "imet", 0, x, y + (line.h - font.size_pt * 1.2) / 2.0, w, s.composing, font, ink())
+        return
+    }
+    if s.lit { slab(mut v, "caret", 0, x - 0.75, y + (line.h - tall) / 2.0, 1.75, tall, ui.Style { bg: .Some(ink()) }) }
+}
+
+/// Everything on the page, from its top edge down.
+priv fn draw_page(s: State, l: Layout, mut v: ui.View<Msg>, h: f32) needs { Ruler } {
+    if !(s.ai.phase is .Off) && !(s.ai.phase is .Asking) && !s.ai.answer.is_empty() && s.ai.to.block < l.spots.len() {
+        let a = l.lines[l.line_of(s.ai.from)]
+        let z = l.lines[l.line_of(s.ai.to)]
+        slab(mut v, "new", 0, l.x - 12.0, a.y - s.scroll - 4.0, l.w + 24.0, z.y + z.h - a.y + 8.0, ui.Style { bg: .Some(ui.Color.over_srgb(paper(), clay(), 0.08)), radius: 6.0 })
+    }
+    for i in 0..l.spots.len() {
+        let p = l.spots[i]
+        if p.y + p.h + 30.0 < s.scroll || p.y - 30.0 > s.scroll + h { continue }
+        draw_block(s, l, mut v, i)
+    }
+    draw_caret(s, l, mut v)
+    if s.hover is .Some(i) && i > 0 && i < l.spots.len() && s.ai.phase is .Off && s.drag is .None {
+        let (top, tall) = l.grip(i)
+        let y = top - s.scroll + (tall - 22.0) / 2.0
+        mark_icon(mut v, "plus", 0, l.x - 49.0, y, "plus", 14.0, faint())
+        mark_icon(mut v, "grip", 0, l.x - 25.0, y, "circle.grid.2x2.fill", 11.0, faint())
+    }
+    if s.drag is .Move { dest, moved } && moved {
+        let y = if dest < l.spots.len() { l.spots[dest].y - 4.0 } else { l.h + 2.0 }
+        slab(mut v, "drop", 0, l.x, y - s.scroll, l.w, 3.0, ui.Style { bg: .Some(blue().with_alpha(0.6)), radius: 1.5 })
+    }
+}
+
+priv fn card(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        overlay: true, blocks_input: false, clip_children: true
+        bg: .Some(paper()), border: .Some(shade(0.13)), border_w: 1.0, radius: 9.0
+        shadow_blur: 22.0, shadow_dy: 7.0, shadow_alpha: 0.16, pad: ui.Insets.all(5.0)
+    })
+}
+
+/// A system symbol, or the letters H1, H2 and H3.
+priv fn glyph(mut v: ui.View<Msg>, symbol: str, size: f32, color: ui.Color) {
+    if !symbol.starts_with("H") { v.system_symbol("i", symbol, size, 13.0, 1, .Color { color }); return }
+    v.row("i", ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center }) { mut v =>
+        let st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(color) })
+        v.text("n", symbol, st)
+    }
+}
+
+/// A row with a symbol, a label and a short hint that can be clicked.
+priv fn row(mut v: ui.View<Msg>, ix: u64, symbol: str, label: str, hint: str, on: bool, tint: ui.Color, move msg: Msg) {
+    let look = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(if on { shade(0.07) } else { paper() }), hover_bg: .Some(shade(0.05)), radius: 6.0, pad: ui.Insets.xy(8.0, 0.0) })
+    v.row_at("row", ix, ui.Box { h: .Fixed(ROW), align: .Center, gap: 9.0, style: look }) { mut v =>
+        glyph(mut v, symbol, 20.0, tint)
+        let name = v.style(ui.Style { font: ui.Font.sized(13.5, REGULAR), color: .Some(ink()) })
+        let side = v.style(ui.Style { font: ui.Font.sized(12.0, REGULAR), color: .Some(faint()) })
+        v.text("n", label, name)
+        v.space()
+        if !hint.is_empty() { v.text("h", hint, side) }
+    }
+    v.on_click(move msg)
+    v.describe_click_label(label)
+}
+
+priv fn draw_menu(s: State, l: Layout, mut v: ui.View<Msg>, h: f32) needs { Ruler } {
+    let (x, top, tall): (f32, f32, f32) = match s.menu {
+        .None => return
+        .Slash(from) => { let line = l.lines[l.line_of(from)]; (l.x_of(s.ed.blocks, from), line.y - s.scroll, line.h) }
+        .Handle(block) => { let (top, tall) = l.grip(std.num.min(block, l.spots.len() - 1)); (l.x - 30.0, top - s.scroll, tall) }
+    }
+    let items = s.items()
+    if items.is_empty() { return }
+    let n = std.num.min(items.len(), MENU_ROWS)
+    let size = n.to_f32() * ROW + 12.0
+    let y = if top + tall + 6.0 + size < h { top + tall + 6.0 } else { std.num.max(top - size - 6.0, BAR + 4.0) }
+    let first = if s.pick >= n { s.pick + 1 - n } else { 0 }
+    v.stack("menu", spot_box(x, y, 270.0, size)) { mut v =>
+        let look = card(mut v)
+        v.col("card", ui.Box { w: .Fixed(270.0), h: .Fixed(size), style: look }) { mut v =>
+            for i in first..std.num.min(first + n, items.len()) {
+                let it = items[i]
+                row(mut v, i, it.symbol, it.label, it.hint, i == s.pick, if it.act is .Ask || it.act is .Do(_) { clay() } else { soft() }, .Pick { at: i })
+            }
+        }
+    }
+}
+
+priv fn tool(mut v: ui.View<Msg>, name: str, symbol: str, label: str, on: bool, move msg: Msg) {
+    let look = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(if on { ui.Color.over_srgb(paper(), blue(), 0.16) } else { paper() }), hover_bg: .Some(shade(0.07)), radius: 5.0 })
+    v.stack(name, ui.Box { w: .Fixed(30.0), h: .Fixed(28.0), style: look, pad: ui.Insets.xy(4.0, 3.0) }) { mut v =>
+        let color = if on { blue() } else { ink() }
+        glyph(mut v, symbol, 22.0, color)
+    }
+    v.on_click(move msg)
+    v.describe_click_label(label)
+}
+
+/// The bar that floats over selected text.
+priv fn draw_tools(s: State, l: Layout, mut v: ui.View<Msg>) needs { Ruler } {
+    if !s.ed.selecting() || !(s.ai.phase is .Off) || !(s.drag is .None) || !(s.menu is .None) || s.key_open || s.link_open { return }
+    let (from, to) = s.ed.range()
+    if to.block == 0 { return }
+    let line = l.lines[l.line_of(from)]
+    let wide: f32 = 395.0
+    let x = std.num.max(std.num.min(l.x_of(s.ed.blocks, from) - 20.0, s.page_w - wide - 10.0), 8.0)
+    let above = line.y - s.scroll - 46.0
+    let last = l.lines[l.line_of(to)]
+    let y = if above > BAR + 2.0 { above } else { std.num.max(std.num.min(last.y + last.h - s.scroll + 8.0, s.page_h - 50.0), BAR + 6.0) }
+    let kind = s.ed.blocks[std.num.max(from.block, 1)].kind
+    v.stack("tools", spot_box(x, y, wide, 38.0)) { mut v =>
+        let look = card(mut v)
+        v.row("card", ui.Box { w: .Fixed(wide), h: .Fixed(38.0), gap: 1.0, align: .Center, style: look }) { mut v =>
+            let ask = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(paper()), hover_bg: .Some(shade(0.07)), radius: 5.0, pad: ui.Insets.xy(6.0, 0.0) })
+            v.row("ask", ui.Box { w: .Fixed(104.0), h: .Fixed(28.0), align: .Center, gap: 5.0, style: ask }) { mut v =>
+                v.system_symbol("i", "sparkles", 18.0, 13.0, 1, .Color { color: clay() })
+                let name = v.style(ui.Style { font: ui.Font.sized(13.0, MEDIUM), color: .Some(clay()) })
+                v.text("n", "Ask Claude", name)
+            }
+            v.on_click(.OpenAi)
+            v.describe_click_label("Ask Claude")
+            tool(mut v, "b", "bold", "Bold", s.ed.has_mark(BOLD), .Mark { bit: BOLD })
+            tool(mut v, "i", "italic", "Italic", s.ed.has_mark(ITALIC), .Mark { bit: ITALIC })
+            tool(mut v, "s", "strikethrough", "Strikethrough", s.ed.has_mark(STRIKE), .Mark { bit: STRIKE })
+            tool(mut v, "c", "chevron.left.forwardslash.chevron.right", "Code", s.ed.has_mark(CODE), .Mark { bit: CODE })
+            tool(mut v, "a", "link", "Link", s.ed.link_at(Pos { block: from.block, at: from.at + 1 }) is .Some(_), .LinkOpen)
+            tool(mut v, "h1", "H1", "Heading 1", kind is .H1, .Turn { kind: .H1 })
+            tool(mut v, "h2", "H2", "Heading 2", kind is .H2, .Turn { kind: .H2 })
+            tool(mut v, "ul", "list.bullet", "Bulleted list", kind is .Bullet, .Turn { kind: .Bullet })
+            tool(mut v, "td", "checklist", "To-do list", kind is .Todo, .Turn { kind: .Todo })
+        }
+    }
+}
+
+priv fn push(mut v: ui.View<Msg>, name: str, label: str, main: bool, move msg: Msg) {
+    let look = v.style(ui.Style {
+        overlay: true, blocks_input: false, radius: 6.0, pad: ui.Insets.xy(11.0, 0.0)
+        bg: .Some(if main { clay() } else { shade(0.06) }), hover_bg: .Some(if main { ui.Color.over_srgb(clay(), ink(), 0.15) } else { shade(0.11) })
+    })
+    v.row(name, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, style: look }) { mut v =>
+        let st = v.style(ui.Style { font: ui.Font.sized(13.0, MEDIUM), color: .Some(if main { paper() } else { ink() }) })
+        v.text("n", label, st)
+    }
+    v.on_click(move msg)
+    v.describe_click_label(label)
+}
+
+/// The bar over a table the caret is in.
+priv fn draw_table_tools(s: State, l: Layout, mut v: ui.View<Msg>) {
+    let i = s.ed.caret.block
+    if s.ed.selecting() || !(s.ai.phase is .Off) || !(s.menu is .None) || s.key_open || s.link_open || !s.focused { return }
+    let .Some(g) = l.grid_of(i) else { return }
+    let wide: f32 = 134.0
+    let y = std.num.max(g.ys[0] - s.scroll - 42.0, BAR + 4.0)
+    if g.ys[g.ys.len() - 1] - s.scroll < BAR + 50.0 || y > s.page_h { return }
+    let x = std.num.max(std.num.min(g.xs[g.xs.len() - 1], s.page_w - 10.0) - wide, 8.0)
+    v.stack("grid", spot_box(x, y, wide, 38.0)) { mut v =>
+        let look = card(mut v)
+        v.row("card", ui.Box { w: .Fixed(wide), h: .Fixed(38.0), gap: 1.0, align: .Center, style: look }) { mut v =>
+            tool(mut v, "rb", "rectangle.bottomthird.inset.filled", "Add row below", false, .Shape { how: .RowBelow })
+            tool(mut v, "cr", "rectangle.trailingthird.inset.filled", "Add column to the right", false, .Shape { how: .ColumnRight })
+            tool(mut v, "dr", "rectangle.split.1x2", "Delete row", false, .Shape { how: .DropRow })
+            tool(mut v, "dc", "rectangle.split.2x1", "Delete column", false, .Shape { how: .DropColumn })
+        }
+    }
+}
+
+/// Under a link: where it goes, or the field to change that.
+priv fn draw_link(s: State, l: Layout, mut v: ui.View<Msg>) needs { Ruler } {
+    if !(s.ai.phase is .Off) || s.key_open || !(s.menu is .None) { return }
+    let found = s.ed.link_at(s.ed.caret)
+    if !s.link_open && (s.ed.selecting() || found is .None || !s.focused) { return }
+    let from = if !s.link_open && found is .Some(f) { Pos { block: s.ed.caret.block, at: f.0 } } else { s.ed.range().0 }
+    let line = l.lines[l.line_of(from)]
+    let last = l.lines[l.line_of(s.ed.range().1)]
+    let wide: f32 = if s.link_open { 420.0 } else { 330.0 }
+    let x = std.num.max(std.num.min(l.x_of(s.ed.blocks, from) - 8.0, s.page_w - wide - 10.0), 8.0)
+    let y = std.num.max(if last.y + last.h - s.scroll + 48.0 < s.page_h { last.y + last.h - s.scroll + 5.0 } else { line.y - s.scroll - 46.0 }, BAR + 4.0)
+    v.stack("link", spot_box(x, y, wide, 42.0)) { mut v =>
+        let look = card(mut v)
+        v.row("card", ui.Box { w: .Fixed(wide), h: .Fixed(42.0), gap: 6.0, align: .Center, style: look }) { mut v =>
+            if s.link_open {
+                let field = v.style(ui.Style { overlay: true, blocks_input: false, font: ui.Font.sized(13.5, REGULAR), color: if s.link_text.is_empty() { .None } else { .Some(ink()) }, caret_ink: .Some(clay()), pad: ui.Insets.xy(8.0, 6.0), bg: .Some(paper()), border_w: 0.0 })
+                v.field("url", "Paste or type a web address", s.link_text, ui.FieldSpec { h: .Fixed(32.0), style: field }) { move t => .LinkText { text: move t } }
+                v.on_key(.Enter, ui.Mods {}, .LinkSave)
+                v.on_key(.Escape, ui.Mods {}, .LinkClose)
+                push(mut v, "save", "Save", true, .LinkSave)
+                if found is .Some(_) { push(mut v, "drop", "Remove", false, .LinkDrop) }
+            } else if found is .Some(f) {
+                v.system_symbol("i", "link", 20.0, 12.0, 0, .Color { color: soft() })
+                let st = v.style(ui.Style { font: ui.Font.sized(12.5, REGULAR), color: .Some(soft()) })
+                v.text("to", clip(mut v, f.2, ui.Font.sized(12.5, REGULAR), 170.0), st)
+                v.space()
+                push(mut v, "go", "Open", false, .LinkGo)
+                push(mut v, "edit", "Edit", false, .LinkOpen)
+            }
+        }
+        v.key(.Escape, ui.Mods {}, .LinkClose)
+    }
+}
+
+/// The panel for talking to Claude, under the selection, the caret or the answer.
+priv fn draw_ai(s: State, l: Layout, mut v: ui.View<Msg>, h: f32) {
+    if s.ai.phase is .Off { return }
+    let offers = s.offered()
+    let end = if s.ai.phase is .Asking || s.ai.phase is .Failed || s.ai.answer.is_empty() { s.ed.range().1 } else { s.ai.to }
+    let line = l.lines[l.line_of(l.held(s.ed.blocks, end))]
+    let rows = offers.len().to_f32() * ROW
+    let foot: f32 = if s.ai.phase is .Asking { 0.0 } else { 38.0 }
+    let size = 52.0 + rows + foot
+    let y = std.num.max(std.num.min(line.y + line.h - s.scroll + 10.0, h - size - 12.0), BAR + 6.0)
+    let w = std.num.min(l.w, 560.0)
+    v.stack("ai", spot_box(l.x, y, w, size)) { mut v =>
+        let look = card(mut v)
+        v.col("top", ui.Box { w: .Fixed(w), h: .Fixed(size), style: look }) { mut v =>
+            if s.ai.phase is .Writing {
+                v.row("busy", ui.Box { h: .Fixed(40.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                    v.system_symbol("i", "sparkles", 20.0, 14.0, 1, .Color { color: clay() })
+                    let st = v.style(ui.Style { font: ui.Font.sized(14.0, REGULAR), color: .Some(soft()) })
+                    v.text("n", if s.ai.answer.is_empty() { "Claude is thinking…" } else { "Claude is writing…" }, st)
+                }
+            } else {
+                let field = v.style(ui.Style { overlay: true, blocks_input: false, font: ui.Font.sized(14.5, REGULAR), color: if s.ai.prompt.is_empty() { .None } else { .Some(ink()) }, caret_ink: .Some(clay()), pad: ui.Insets.xy(10.0, 8.0), bg: .Some(paper()), border_w: 0.0 })
+                let hint = if s.ai.phase is .Ready { "Tell Claude what to change" } else if s.ed.selecting() { "Ask Claude to change the selection" } else { "Ask Claude to write something" }
+                v.field("prompt", hint, s.ai.prompt, ui.FieldSpec { h: .Fixed(40.0), style: field }) { move t => .Prompt { text: move t } }
+                v.on_key(.Enter, ui.Mods {}, .Send)
+                v.on_key(.Escape, ui.Mods {}, .Close)
+                v.on_key(.Down, ui.Mods {}, .Choose { step: 1 })
+                v.on_key(.Up, ui.Mods {}, .Choose { step: -1 })
+            }
+            for i in 0..offers.len() {
+                let o = offers[i]
+                row(mut v, i, o.symbol, o.label, if i == s.ai.pick { "↩" } else { "" }, i == s.ai.pick, clay(), .Offered { task: o.task })
+            }
+            if !(s.ai.phase is .Asking) {
+                v.row("foot", ui.Box { h: .Fixed(foot), align: .Center, gap: 7.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                    if s.ai.phase is .Writing { push(mut v, "stop", "Stop", false, .Stop) }
+                    if s.ai.phase is .Ready { push(mut v, "yes", "Keep", true, .Accept) }
+                    if s.ai.phase is .Ready || s.ai.phase is .Failed {
+                        push(mut v, "again", "Try again", false, .Retry)
+                        push(mut v, "no", if s.ai.phase is .Ready { "Discard" } else { "Close" }, false, .Close)
+                    }
+                    let st = v.style(ui.Style { font: ui.Font.sized(12.5, REGULAR), color: .Some(soft()) })
+                    if !s.ai.note.is_empty() { v.text("note", s.ai.note, st) }
+                }
+            }
+        }
+        v.key(.Escape, ui.Mods {}, .Close)
+        v.key(.Enter, ui.Mods {}, .Send)
+    }
+}
+
+/// The panel that asks for an API key.
+priv fn draw_key(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
+    if !s.key_open { return }
+    let w: f32 = 440.0
+    let h: f32 = if s.key_note.is_empty() { 208.0 } else { 236.0 }
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0, 0, 0, 0.3)) })
+    v.stack("keys", ui.Box { w: .Fill, h: .Fill, style: scrim, pad: ui.Insets { left: (vw - w) / 2.0, top: (vh - h) / 2.5 } }) { mut v =>
+        let look = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(paper()), radius: 12.0, shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.25, pad: ui.Insets.all(22.0) })
+        v.col("panel", ui.Box { w: .Fixed(w), h: .Fixed(h), gap: 11.0, style: look }) { mut v =>
+            let title = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD), color: .Some(ink()) })
+            let body = v.style(ui.Style { font: ui.Font.sized(13.0, REGULAR), color: .Some(soft()) })
+            v.text("title", "Connect Claude", title)
+            v.text("about", "Paste an API key from the Claude Console. It is kept in the macOS keychain and sent only to Anthropic. Use is billed to that key.", body)
+            let edge = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(shade(0.03)), border: .Some(clay()), border_w: 1.3, radius: 7.0, pad: ui.Insets.xy(11.0, 0.0) })
+            v.row("secret", ui.Box { h: .Fixed(38.0), align: .Center, style: edge }) { mut v =>
+                let n = std.num.min(std.text.grapheme_count(s.key_text), 40)
+                let dots = ""
+                for _ in 0..n { dots.push("•") }
+                v.text("dots", if n == 0 { "Press ⌘V to paste the key" } else { dots }, body)
+            }
+            v.on_input { move e => secret_reply(move e) }
+            v.describe_label("API key")
+            v.row("foot", ui.Box { align: .Center, gap: 8.0, h: .Fixed(34.0) }) { mut v =>
+                push(mut v, "save", "Save key", true, .KeySave)
+                push(mut v, "cancel", "Cancel", false, .Close)
+                push(mut v, "get", "Get a key", false, .KeyPage)
+            }
+            if !s.key_note.is_empty() { v.text("note", s.key_note, body) }
+        }
+    }
+}
+
+/// Keys while the panel for Substance is open. None of them reach the page.
+priv fn desk_reply(move e: ui.InputEvent) -> ui.Reply<Msg> {
+    if e.kind is .Key { key } {
+        if key is .Escape { return .Send(.Desk { press: .Close }) }
+        if e.mods.cmd { return .Pass }
+    }
+    if e.kind is .Key { .. } || e.kind is .Text { .. } { .Take } else { .Pass }
+}
+
+/// The panel for Substance.
+priv fn draw_desk(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
+    if !s.desk.open { return }
+    let d = s.desk
+    let w: f32 = 470.0
+    let has = !s.sent.doc.is_empty() && d.connected
+    let public = !s.sent.article.is_empty()
+    let title = title_of(s.ed.blocks)
+    let (head, about): (str, str) = match d.step {
+        .Ready => (if d.connected { "Substance" } else { "Connect to Substance" }, s.standing())
+        .Connecting => ("Connect to Substance", if d.url.is_empty() { "Opening Substance in your browser…" } else { "Waiting for you to press Allow in the browser…" })
+        .Sending => ("Substance", if d.publish { "Publishing…" } else { "Sending the page…" })
+        .Sure => (if public { "Update the article?" } else { "Publish this page?" }, if public { "Readers will see this page as it is now, at the same address." } else { "Anyone will be able to read it on your publication. You can take it offline again in Substance." })
+        .Conflict => ("Changed in Substance", "This document was changed in Substance after you last sent it. Replacing it puts the page from this Mac there. The other text stays in the document's history in Substance.")
+        .Gone => ("Not found in Substance", "The document this page went to is gone, or belongs to another account. You can send the page as a new one.")
+        .MayNot => ("Publishing isn't allowed yet", d.note.clone())
+    }
+    let note = if d.step is .MayNot { "" } else { d.note.clone() }
+    let small = ui.Font.sized(13.0, REGULAR)
+    let rows = (v.measure_text(about, small) / (w - 60.0)).ceil() + (if note.is_empty() { 0.0 } else { (v.measure_text(note, small) / (w - 60.0)).ceil() + 0.7 })
+    let named = d.step is .Sure || (d.step is .Ready && d.connected)
+    let links = d.step is .Ready && has
+    let h: f32 = 113.0 + rows * 17.0 + (if named { 28.0 } else { 0.0 }) + (if links { 39.0 } else { 0.0 })
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0, 0, 0, 0.3)) })
+    v.stack("desk", ui.Box { w: .Fill, h: .Fill, style: scrim, pad: ui.Insets { left: (vw - w) / 2.0, top: (vh - h) / 2.5 } }) { mut v =>
+        let look = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(paper()), radius: 12.0, shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.25, pad: ui.Insets.all(22.0) })
+        v.col("panel", ui.Box { w: .Fixed(w), h: .Fixed(h), gap: 11.0, style: look }) { mut v =>
+            let big = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD), color: .Some(ink()) })
+            let body = v.style(ui.Style { font: small, color: .Some(soft()) })
+            v.row("top", ui.Box { w: .Fill, h: .Fixed(24.0), align: .Center, gap: 8.0 }) { mut v =>
+                v.text("title", head, big)
+                v.space()
+                if d.step is .Ready && d.connected { push(mut v, "leave", "Disconnect", false, .Desk { press: .Leave }) }
+            }
+            v.on_input { move e => desk_reply(move e) }
+            v.describe_label("Substance")
+            if named {
+                let name = v.style(ui.Style { font: ui.Font.sized(13.5, MEDIUM), color: .Some(ink()) })
+                v.text("page", clip(mut v, title, ui.Font.sized(13.5, MEDIUM), w - 60.0), name)
+            }
+            v.text("about", about, body)
+            v.row("foot", ui.Box { align: .Center, gap: 8.0, h: .Fixed(30.0) }) { mut v =>
+                match d.step {
+                    .Ready => {
+                        if !d.connected { push(mut v, "connect", "Connect", true, .Desk { press: .Connect }) }
+                        else {
+                            let sent = has && s.sent.print == d.print
+                            if !sent { push(mut v, "save", if !has { "Save as a private document" } else if public { "Update only the document" } else { "Send changes" }, !public, .Desk { press: .Save }) }
+                            if !public || s.sent.article_print != d.print { push(mut v, "publish", if public { "Update the article…" } else { "Publish…" }, sent || public, .Desk { press: .Publish }) }
+                        }
+                        push(mut v, "close", "Close", false, .Desk { press: .Close })
+                    }
+                    .Connecting => {
+                        if !d.url.is_empty() { push(mut v, "browse", "Open the browser again", false, .Desk { press: .Browse }) }
+                        push(mut v, "close", "Cancel", false, .Desk { press: .Close })
+                    }
+                    .Sending => push(mut v, "close", "Hide", false, .Desk { press: .Close })
+                    .Sure => {
+                        push(mut v, "yes", if public { "Update for all readers" } else { "Publish for everyone" }, true, .Desk { press: .Yes })
+                        push(mut v, "close", "Cancel", false, .Desk { press: .Close })
+                    }
+                    .Conflict => {
+                        push(mut v, "replace", "Replace it", true, .Desk { press: .Replace })
+                        push(mut v, "see", "Look in Substance", false, .Desk { press: .See })
+                        push(mut v, "close", "Cancel", false, .Desk { press: .Close })
+                    }
+                    .Gone => {
+                        push(mut v, "fresh", if d.publish { "Publish as a new document" } else { "Send as a new document" }, true, .Desk { press: .Fresh })
+                        push(mut v, "close", "Cancel", false, .Desk { press: .Close })
+                    }
+                    .MayNot => {
+                        push(mut v, "rights", "Open Substance settings", true, .Desk { press: .Rights })
+                        push(mut v, "close", "Back", false, .Desk { press: .Close })
+                    }
+                }
+            }
+            if links {
+                v.row("links", ui.Box { align: .Center, gap: 8.0, h: .Fixed(28.0) }) { mut v =>
+                    push(mut v, "see", "Open in Substance", false, .Desk { press: .See })
+                    if public { push(mut v, "read", "Open the article", false, .Desk { press: .Read }) }
+                }
+            }
+            if !note.is_empty() { v.text("note", note, body) }
+        }
+    }
+}
+
+priv fn is_char(key: ui.KeyIn, ch: u32) -> bool { key == .Char { ch } }
+
+priv fn secret_reply(move e: ui.InputEvent) -> ui.Reply<Msg> {
+    if e.kind is .Down { return .Take }
+    let mine = if e.kind is .Key { key } { !e.mods.cmd || is_char(key, 'v') || key is .Backspace } else { e.kind is .Text }
+    if mine { .Send(.KeyEv { ev: move e }) } else { .Pass }
+}
+
+/// Which events the page handles; the rest go on to macOS, such as Cmd+Q.
+priv fn page_reply(move e: ui.InputEvent) -> ui.Reply<Msg> {
+    let system = e.kind is .Key { key } && e.mods.cmd && (is_char(key, 'q') || is_char(key, 'w') || is_char(key, 'h') || is_char(key, 'm') || is_char(key, ','))
+    if system || e.kind is .KeyUp || e.kind is .Mods { return .Pass }
+    .Send(.Ev { ev: move e })
+}
+
+priv fn draw_side(s: State, mut v: ui.View<Msg>) {
+    let back = v.style(ui.Style { bg: .Some(shade(0.035)) })
+    v.col("side", ui.Box { w: .Fixed(SIDE), h: .Fill, gap: 1.0, style: back, pad: ui.Insets { left: 8.0, right: 8.0, top: 10.0, bottom: 10.0 } }) { mut v =>
+        let plain = v.style(ui.Style { font: ui.Font.sized(13.5, REGULAR), color: .Some(soft()) })
+        let strong = v.style(ui.Style { font: ui.Font.sized(13.5, MEDIUM), color: .Some(ink()) })
+        side_row(mut v, "new", 0, "square.and.pencil", "New page", "⌘N", false, plain, .NewPage)
+        side_row(mut v, "import", 0, "square.and.arrow.down", "Import", "⌘O", false, plain, .Import)
+        v.spacer("gap", .Fill, .Fixed(10.0))
+        v.scroll("list", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
+            for i in 0..s.pages.len() {
+                let title = if i == s.open { title_of(s.ed.blocks) } else { s.pages[i].title.clone() }
+                let short = clip(mut v, title, ui.Font.sized(13.5, MEDIUM), SIDE - 74.0)
+                side_row(mut v, "page", i, "doc.text", short, "", i == s.open, if i == s.open { strong } else { plain }, .Open { at: i })
+            }
+        }
+        side_row(mut v, "key", 0, "key", "Claude API key", "", false, plain, .KeyOpen)
+    }
+}
+
+priv fn clip(mut v: ui.View<Msg>, text: str, font: ui.Font, w: f32) -> str {
+    if v.measure_text(text, font) <= w { return text.clone() }
+    let end = text.len()
+    while end > 0 {
+        end = std.text.prev_grapheme(text, end)
+        let short = "${text[0..end]}…"
+        if v.measure_text(short, font) <= w { return short }
+    }
+    ""
+}
+
+priv fn side_row(mut v: ui.View<Msg>, name: str, ix: u64, symbol: str, label: str, hint: str, on: bool, look: ui.StyleId, move msg: Msg) {
+    let back = v.style(ui.Style { bg: .Some(shade(if on { 0.085 } else { 0.035 })), hover_bg: .Some(shade(0.085)), radius: 6.0, pad: ui.Insets.xy(8.0, 0.0) })
+    v.row_at(name, ix, ui.Box { h: .Fixed(30.0), align: .Center, gap: 8.0, style: back }) { mut v =>
+        v.system_symbol("i", symbol, 18.0, 12.5, 0, .Color { color: soft() })
+        v.text("n", label, look)
+        v.space()
+        if !hint.is_empty() { v.text("h", hint, look) }
+    }
+    v.on_click(move msg)
+    v.describe_click_label(label)
+}
+
+priv fn draw_bar(s: State, mut v: ui.View<Msg>, w: f32) {
+    let back = v.style(ui.Style { bg: .Some(paper()), pad: ui.Insets.xy(16.0, 0.0) })
+    v.row("bar", ui.Box { w: .Fixed(w), h: .Fixed(BAR), align: .Center, gap: 8.0, style: back }) { mut v =>
+        let small = v.style(ui.Style { font: ui.Font.sized(12.5, REGULAR), color: .Some(soft()) })
+        let title = clip(mut v, title_of(s.ed.blocks), ui.Font.sized(12.5, REGULAR), std.num.max(w - 510.0, 0.0))
+        v.text("title", title, small)
+        v.space()
+        let n = s.ed.word_count()
+        let busy = s.ed.rev != s.saved && s.note != "Couldn't save"
+        v.text("note", if busy { "Editing…" } else { s.note.clone() }, small)
+        v.text("count", "$n ${if n == 1 { "word" } else { "words" }}", small)
+        ui.kit.button(mut v, "desk", "Substance", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Light, .Desk { press: .Open })
+        ui.kit.button(mut v, "copy", "Copy as Markdown", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Light, .CopyAll)
+        ui.kit.button(mut v, "drop", "Delete", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Light, .DropPage)
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) needs { Ruler } {
+    let vw = v.width()
+    let h = v.height()
+    let w = std.num.max(vw - SIDE, 200.0)
+    let back = v.style(ui.Style { bg: .Some(paper()) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: back }) { mut v =>
+        v.stack("left", ui.Box { w: .Fixed(SIDE), h: .Fill }) { mut v => draw_side(s, mut v) }
+        v.stack("main", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: SIDE } }) { mut v =>
+            if s.lay.page_w == w { draw_main(s, s.lay, mut v, w, h) }
+            else { let l = Layout.of(s.ed.blocks, w); draw_main(s, l, mut v, w, h) }
+        }
+        draw_key(s, mut v, vw, h)
+        draw_desk(s, mut v, vw, h)
+    }
+}
+
+priv fn draw_main(s: State, l: Layout, mut v: ui.View<Msg>, w: f32, h: f32) needs { Ruler } {
+    let clipped = v.style(ui.Style { clip_children: true })
+    v.stack("page", ui.Box { w: .Fixed(w), h: .Fixed(h), style: clipped }) { mut v => draw_page(s, l, mut v, h) }
+    v.on_input { move e => page_reply(move e) }
+    v.describe_label("Page")
+    draw_bar(s, mut v, w)
+    draw_menu(s, l, mut v, h)
+    draw_tools(s, l, mut v)
+    draw_table_tools(s, l, mut v)
+    draw_link(s, l, mut v)
+    draw_ai(s, l, mut v, h)
+}

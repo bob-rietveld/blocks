@@ -1,0 +1,130 @@
+/// PowerPoint presentations.
+namespace blocks.importer
+
+pub fn read_slides(a: zip.Archive) -> Doc fails { Error } {
+    let main = first_of(rels_of(a, ""), "officeDocument")
+    if main.is_empty() { main = "ppt/presentation.xml" }
+    let t = xml_of(part(a, main))
+    let list = t.find(0, "sldIdLst")
+    if list == 0 { fail .Malformed { what: "there is no list of slides" } }
+    let rels = rels_of(a, main)
+    let d = Doc {}
+    let core = xml_of(part(a, "docProps/core.xml"))
+    let title = core.find(0, "title")
+    if title != 0 { d.title = core.words(title).trim().clone() }
+    let i: u64 = 0
+    for s in t.all(list, "sldId") {
+        i += 1
+        // It has an `id` of its own too, so the name is asked for in full.
+        let path = target(rels, t.attr(s, "r:id"))
+        let bytes = part(a, path)
+        if bytes.is_empty() { continue }
+        let slide = xml_of(bytes)
+        let own = rels_of(a, path)
+        let tree = slide.find(0, "spTree")
+        let head = ""
+        let rest: Vec<blocks.Block> = []
+        let old = std.mem.replace(mut d.blocks, [])
+        d.shapes(a, slide, tree, own, mut head)
+        rest = std.mem.replace(mut d.blocks, move old)
+        // Without a title of its own, the presentation is called after its first slide.
+        if i == 1 && d.title.is_empty() && !head.trim().is_empty() { d.title = head.trim().clone(); for b in rest { d.blocks.push(b.clone()) }; continue }
+        d.blocks.push(blocks.Block.new(.H2, if head.trim().is_empty() { "Slide $i" } else { head.trim().clone() }))
+        for b in rest { d.blocks.push(b.clone()) }
+        let notes = first_of(own, "notesSlide")
+        if notes.is_empty() { continue }
+        let nt = xml_of(part(a, notes))
+        for sp in nt.all(0, "sp") {
+            let ph = nt.find(sp, "ph")
+            if ph == 0 || nt.attr(ph, "type") != "body" { continue }
+            let said = blocks.Block { kind: .Quote }
+            for p in nt.all(sp, "p") {
+                let line = blocks.Block {}
+                slide_words(nt, p, [], mut line)
+                if line.text.trim().is_empty() { continue }
+                said.add(if said.text.is_empty() { "Notes: " } else { "\n" }, 0, "")
+                said.append(line)
+            }
+            d.blocks.push(move said)
+        }
+    }
+    d
+}
+
+priv fn Doc.shapes(mut d: Doc, a: zip.Archive, t: Tree, n: u64, rels: [Rel], mut head: str) {
+    for k in t.nodes[n].kids {
+        match t.nodes[k].name {
+            "sp" => {
+                let ph = t.find(k, "ph")
+                let kind = if ph == 0 { "-" } else { t.attr(ph, "type") }
+                if kind == "dt" || kind == "ftr" || kind == "sldNum" || kind == "hdr" { continue }
+                let body = t.kid(k, "txBody")
+                if body == 0 { continue }
+                if (kind == "title" || kind == "ctrTitle") && head.is_empty() {
+                    let line = blocks.Block {}
+                    for p in t.all(body, "p") { if !line.text.is_empty() { line.add(" ", 0, "") }; slide_words(t, p, rels, mut line) }
+                    head = line.text.replace("\n", " ")
+                    continue
+                }
+                for p in t.all(body, "p") {
+                    let b = blocks.Block {}
+                    slide_words(t, p, rels, mut b)
+                    if b.text.trim().is_empty() { continue }
+                    let props = t.kid(p, "pPr")
+                    let level = if props == 0 { 0 } else { whole(t.attr(props, "lvl")) }
+                    let plain = props != 0 && t.kid(props, "buNone") != 0
+                    let marked = props != 0 && (t.kid(props, "buChar") != 0 || t.kid(props, "buAutoNum") != 0)
+                    if marked || (!plain && (kind.is_empty() || kind == "body" || kind == "obj")) {
+                        b.kind = if props != 0 && t.kid(props, "buAutoNum") != 0 { .Number } else { .Bullet }
+                        b.depth = std.num.min(level, 8)
+                    }
+                    d.blocks.push(move b)
+                }
+            }
+            "pic" => {
+                let bytes = part(a, target(rels, t.attr(t.find(k, "blip"), "embed")))
+                if !bytes.is_empty() { let b = d.picture(move bytes, t.attr(t.find(k, "cNvPr"), "descr")); d.blocks.push(move b) }
+            }
+            "graphicFrame" => {
+                let table = t.find(k, "tbl")
+                if table == 0 { continue }
+                let rows: Vec<Vec<blocks.Block>> = []
+                for r in t.all(table, "tr") {
+                    let row: Vec<blocks.Block> = []
+                    for c in t.all(r, "tc") {
+                        let one = blocks.Block {}
+                        for p in t.all(c, "p") { if !one.text.is_empty() { one.add("\n", 0, "") }; slide_words(t, p, rels, mut one) }
+                        row.push(move one)
+                    }
+                    rows.push(move row)
+                }
+                d.table(move rows)
+            }
+            "grpSp" => d.shapes(a, t, k, rels, mut head)
+            "AlternateContent" => { let c = t.kid(k, "Choice"); if c != 0 { d.shapes(a, t, c, rels, mut head) } }
+            _ => {}
+        }
+    }
+}
+
+priv fn slide_words(t: Tree, p: u64, rels: [Rel], mut b: blocks.Block) {
+    for r in t.nodes[p].kids {
+        let name = t.nodes[r].name
+        if name == "br" { b.add("\n", 0, ""); continue }
+        if name == "oMath" || name == "m" { b.add(blocks.clean(formula(t, r)), 0, ""); continue }
+        if name == "AlternateContent" { slide_words(t, t.kid(r, "Choice"), rels, mut b); continue }
+        if name != "r" && name != "fld" { continue }
+        let props = t.kid(r, "rPr")
+        let mark: u32 = 0
+        let url = ""
+        if props != 0 {
+            if t.attr(props, "b") == "1" { mark |= blocks.BOLD }
+            if t.attr(props, "i") == "1" { mark |= blocks.ITALIC }
+            if t.attr(props, "strike").ends_with("Strike") { mark |= blocks.STRIKE }
+            let link = t.kid(props, "hlinkClick")
+            if link != 0 { url = blocks.web_address(target(rels, t.attr(link, "r:id"))) }
+        }
+        let text = t.kid(r, "t")
+        if text != 0 { b.add(blocks.clean(t.words(text)), mark, url) }
+    }
+}

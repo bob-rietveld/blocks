@@ -1,0 +1,435 @@
+/// PDF: puts the pieces on the pages back together as lines, paragraphs, lists and tables.
+namespace blocks.importer
+
+/// Pieces that belong together on one line.
+priv struct Seg { x: f64, end: f64, size: f64, line: blocks.Block }
+
+/// One line of a page. `shot` is a picture instead of text, counted from 1.
+/// `loose` is the same line, parted at smaller gaps.
+priv struct Row { page: u64, y: f64, segs: Vec<Seg> = [], loose: Vec<Seg> = [], shot: u64 = 0, col: u64 = 0, left: f64 = 0.0, right: f64 = 0.0 }
+
+priv fn off(a: f64, b: f64) -> f64 { if a > b { a - b } else { b - a } }
+
+pub fn read_pdf(bytes: [u8]) -> Doc fails { Error } {
+    let p = open_pdf(bytes)?
+    if p.good == 0 || p.bad > p.good { fail .NeedsOcr }
+    let rows: Vec<Row> = []
+    for i in 0..p.sheets.len() { for r in lines_of(p.sheets[i], i) { rows.push(r.clone()) } }
+    let all = drop_margins(rows, p.sheets)
+    let d = build(all)
+    d.pictures = std.mem.replace(mut p.pictures, [])
+    d
+}
+
+priv fn close_up(mut segs: Vec<Seg>, one: Piece, most: f64) {
+    let n = segs.len()
+    if n > 0 {
+        let gap = one.x - segs[n - 1].end
+        let size = std.num.max(segs[n - 1].size, one.size)
+        if gap < size * most {
+            if gap > size * 0.11 && !segs[n - 1].line.text.ends_with(" ") && !one.text.starts_with(" ") { segs[n - 1].line.add(" ", 0, "") }
+            segs[n - 1].line.add(one.text, one.mark, one.url)
+            segs[n - 1].end = std.num.max(segs[n - 1].end, one.end)
+            segs[n - 1].size = size
+            return
+        }
+    }
+    let line = blocks.Block {}
+    line.add(one.text, one.mark, one.url)
+    segs.push(Seg { x: one.x, end: one.end, size: one.size, line: move line })
+}
+
+/// The lines of a page in the order they are read.
+priv fn lines_of(s: Sheet, page: u64) -> Vec<Row> {
+    let pieces = s.pieces.clone()
+    // From the top down, and pieces that were drawn first stay first.
+    pieces.sort_by { a, b => std.Ord.cmp((b.y * 4.0).to_i64(), (a.y * 4.0).to_i64()) }
+    let groups: Vec<Vec<Piece>> = []
+    let at: f64 = 0.0
+    let tall: f64 = 0.0
+    for one in pieces {
+        let n = groups.len()
+        if n > 0 && off(at, one.y) <= std.num.max(tall, one.size) * 0.45 {
+            groups[n - 1].push(one.clone())
+            // The biggest letters say where the line is; small ones beside them are raised or lowered.
+            if one.size > tall { tall = one.size; at = one.y }
+            continue
+        }
+        at = one.y
+        tall = one.size
+        groups.push([one.clone()])
+    }
+    let rows: Vec<Row> = []
+    for g in groups {
+        let line = g.clone()
+        line.sort_by { a, b => std.Ord.cmp((a.x * 8.0).to_i64(), (b.x * 8.0).to_i64()) }
+        let row = Row { page, y: 0.0 }
+        let size: f64 = 0.0
+        for one in line {
+            if one.size > size { size = one.size; row.y = one.y }
+            close_up(mut row.segs, one, 1.5)
+            close_up(mut row.loose, one, 0.6)
+        }
+        rows.push(move row)
+    }
+    for x in s.shots { rows.push(Row { page, y: x.y, shot: x.at + 1, left: x.x, right: x.x + x.w }) }
+    rows.sort_by { a, b => std.Ord.cmp((b.y * 4.0).to_i64(), (a.y * 4.0).to_i64()) }
+    let out = in_columns(rows, s.w)
+    let left: f64 = 100000.0
+    let right: f64 = 0.0
+    for c in 0..3 {
+        left = 100000.0
+        right = 0.0
+        for r in out { if r.col == c && r.shot == 0 { left = std.num.min(left, r.segs[0].x); right = std.num.max(right, r.segs[r.segs.len() - 1].end) } }
+        for i in 0..out.len() { if out[i].col == c && out[i].shot == 0 { out[i].left = left; out[i].right = right } }
+    }
+    out
+}
+
+/// Puts the lines of a page with two columns in order: down the left, then down the right.
+priv fn in_columns(rows: [Row], wide: f64) -> Vec<Row> {
+    let same: Vec<Row> = []
+    for r in rows { same.push(r.clone()) }
+    if rows.len < 10 { return same }
+    // The strip without text nearest the middle that most lines leave open.
+    let best: f64 = 0.0
+    let most: u64 = 0
+    let step: u64 = 0
+    while step <= 40 {
+        let x = wide * (0.5 + (if step % 2 == 0 { 1.0 } else { -1.0 }) * (step / 2).to_f64() * 0.01)
+        let open: u64 = 0
+        let sides: u64 = 0
+        for r in rows {
+            if r.shot != 0 { continue }
+            let clear = true
+            let l = false
+            let k = false
+            for g in r.loose {
+                if g.x < x + 3.0 && g.end > x - 3.0 { clear = false }
+                if g.end <= x { l = true }
+                if g.x >= x { k = true }
+            }
+            if clear { open += 1; if l && k { sides += 1 } }
+        }
+        let good = sides * 2 + open
+        if sides >= 6 && good > most + 2 { most = good; best = x }
+        step += 1
+    }
+    if best == 0.0 { return same }
+    let lefts: Vec<f64> = []
+    let rights: Vec<f64> = []
+    let across: u64 = 0
+    let text: u64 = 0
+    for r in rows {
+        if r.shot != 0 { continue }
+        text += 1
+        let a: f64 = 0.0
+        let b: f64 = 0.0
+        let over = false
+        for g in r.loose { if g.end <= best + 3.0 { a = a + g.end - g.x } else if g.x >= best - 3.0 { b = b + g.end - g.x } else { over = true } }
+        if over { across += 1 } else { if a > 0.0 { lefts.push(a) }; if b > 0.0 { rights.push(b) } }
+    }
+    if across * 2 > text || lefts.len() < 6 || rights.len() < 6 { return same }
+    lefts.sort_by { a, b => std.Ord.cmp((a * 8.0).to_i64(), (b * 8.0).to_i64()) }
+    rights.sort_by { a, b => std.Ord.cmp((a * 8.0).to_i64(), (b * 8.0).to_i64()) }
+    // Lines of a text fill their column; the cells of a table don't.
+    if lefts[lefts.len() / 2] < wide * 0.27 || rights[rights.len() / 2] < wide * 0.27 { return same }
+    let out: Vec<Row> = []
+    let l: Vec<Row> = []
+    let k: Vec<Row> = []
+    // Lines with little on both sides, one after another, are a table across the page.
+    let thin: Vec<bool> = []
+    for r in rows {
+        let sum: f64 = 0.0
+        let l = false
+        let k = false
+        for g in r.loose { sum = sum + g.end - g.x; if g.x < best { l = true } else { k = true } }
+        thin.push(r.shot == 0 && l && k && sum < wide * 0.4)
+    }
+    for i in 0..rows.len {
+        let r = rows[i]
+        let over = thin[i] && ((i > 0 && thin[i - 1]) || (i + 1 < rows.len && thin[i + 1]))
+        if r.shot != 0 { over = r.left < best - 10.0 && r.right > best + 10.0 }
+        for g in r.loose { if g.x < best - 3.0 && g.end > best + 3.0 { over = true } }
+        if over {
+            for x in l { out.push(x.clone()) }
+            for x in k { out.push(x.clone()) }
+            l = []
+            k = []
+            out.push(r.clone())
+            continue
+        }
+        if r.shot != 0 { let one = r.clone(); if r.left < best { one.col = 1; l.push(one) } else { one.col = 2; k.push(one) }; continue }
+        let a = Row { page: r.page, y: r.y, col: 1 }
+        let b = Row { page: r.page, y: r.y, col: 2 }
+        for g in r.loose { if g.x < best { a.loose.push(g.clone()) } else { b.loose.push(g.clone()) } }
+        a.segs = regroup(a.loose)
+        b.segs = regroup(b.loose)
+        if !a.segs.is_empty() { l.push(move a) }
+        if !b.segs.is_empty() { k.push(move b) }
+    }
+    for x in l { out.push(x.clone()) }
+    for x in k { out.push(x.clone()) }
+    out
+}
+
+/// Puts pieces of a line that are not far apart together again.
+priv fn regroup(loose: [Seg]) -> Vec<Seg> {
+    let out: Vec<Seg> = []
+    for g in loose {
+        let n = out.len()
+        if n > 0 && g.x - out[n - 1].end < std.num.max(g.size, out[n - 1].size) * 1.5 {
+            if !out[n - 1].line.text.ends_with(" ") { out[n - 1].line.add(" ", 0, "") }
+            out[n - 1].line.append(g.line)
+            out[n - 1].end = g.end
+        } else { out.push(g.clone()) }
+    }
+    out
+}
+
+priv fn words_of(r: Row) -> str { let out = ""; for g in r.segs { if !out.is_empty() { out.push(" ") }; out.push(g.line.text.trim()) }; out }
+
+/// Text with its numbers left out, to compare the edges of pages.
+priv fn without_numbers(s: str) -> str { let out = ""; for i in 0..s.len() { let c = s.byte(i); if c < 128 && !(c >= '0' && c <= '9') && c != ' ' { out.push(s[i..(i + 1)]) } }; out }
+
+/// Leaves out page numbers and the lines that come back at the top or bottom of the pages.
+priv fn drop_margins(rows: Vec<Row>, sheets: [Sheet]) -> Vec<Row> {
+    let seen: Map<str, u64> = Map.new()
+    let edge = [r.shot == 0 && (r.y > sheets[r.page].h * 0.9 || r.y < sheets[r.page].h * 0.1) for r in rows]
+    for i in 0..rows.len() { if edge[i] { let k = without_numbers(words_of(rows[i])); let n = seen.lookup(k) ?? 0; seen.insert(k, n + 1) } }
+    let out: Vec<Row> = []
+    for i in 0..rows.len() {
+        if edge[i] && sheets.len > 1 {
+            let text = words_of(rows[i])
+            let k = without_numbers(text)
+            if (k.is_empty() || k == "--" || k == "Page" || k == "Pageof") && text.len() < 16 { continue }
+            let n = seen.lookup(k) ?? 0
+            if n >= 4 || (n >= 3 && n * 4 >= sheets.len) { continue }
+        }
+        out.push(rows[i].clone())
+    }
+    out
+}
+
+priv const DOTS: [str; 10] = ["•", "◦", "▪", "‣", "●", "○", "■", "–", "∙", "·"]
+
+/// The length of the mark of a list at the start of a line, and whether it is a number.
+priv fn list_mark(s: str) -> (u64, bool) {
+    for i in 0..DOTS.len {
+        let d = DOTS[i]
+        // The round and square ones are only used for lists, also right before a word.
+        if s.starts_with(d) && (i < 7 || s.len() == d.len() || s.byte(d.len()) == ' ') { return (d.len(), false) }
+    }
+    if (s.starts_with("- ") || s.starts_with("* ")) || s == "-" || s == "*" { return (1, false) }
+    let i: u64 = 0
+    while i < s.len() && i < 3 && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    if i > 0 && i < s.len() && (s.byte(i) == '.' || s.byte(i) == ')') && (i + 1 == s.len() || s.byte(i + 1) == ' ') { return (i + 1, true) }
+    (0, false)
+}
+
+priv fn all_have(b: blocks.Block, bit: u32) -> bool {
+    for i in 0..b.marks.len() { if b.text.byte(i) != ' ' && (b.marks[i] & bit) == 0 { return false } }
+    !b.text.is_empty()
+}
+
+/// The rows of a table that starts at `from`, or 0 when no table does.
+priv fn table_at(rows: [Row], from: u64) -> u64 {
+    let n = from
+    let many: u64 = 0
+    let most: u64 = 0
+    while n < rows.len {
+        let r = rows[n]
+        if r.shot != 0 || r.page != rows[from].page || r.col != rows[from].col { break }
+        if n > from && off(rows[n - 1].y, r.y) > r.segs[0].size * 3.2 { break }
+        if r.segs.len() >= 2 && !(list_mark(r.segs[0].line.text.trim()).0 == r.segs[0].line.text.trim().len()) { many += 1; most = std.num.max(most, r.segs.len()); n += 1; continue }
+        // A line with one piece can be the rest of a cell, when more of the table follows.
+        let near = n > from && off(rows[n - 1].y, r.y) < r.segs[0].size * 1.6
+        if r.segs.len() == 1 && near && n + 1 < rows.len && rows[n + 1].segs.len() >= 2 && r.segs[0].end - r.segs[0].x < (r.right - r.left) * 0.6 { n += 1; continue }
+        break
+    }
+    if many < 2 || (many == 2 && most < 3) { return 0 }
+    let cols = columns_of(rows[from..n])
+    if cols.len() < 2 || cols.len() + 1 < most || cols.len() > 24 { return 0 }
+    n - from
+}
+
+/// Whether each piece of `top` lies over a column of its own.
+priv fn heads_table(top: Row, rows: [Row]) -> bool {
+    let cols = columns_of(rows)
+    if top.loose.len() < 2 || top.loose.len() > cols.len() { return false }
+    let used: Vec<u64> = []
+    for g in top.loose {
+        let at = cols.len()
+        let best: f64 = 0.0
+        for c in 0..cols.len() { let over = std.num.min(g.end, cols[c].1) - std.num.max(g.x, cols[c].0); if over > best { best = over; at = c } }
+        if at == cols.len() || used.contains(at) { return false }
+        used.push(at)
+    }
+    true
+}
+
+/// The places of the columns: where the pieces of the lines lie above each other.
+priv fn columns_of(rows: [Row]) -> Vec<(f64, f64)> {
+    let all: Vec<(f64, f64)> = []
+    for r in rows { if r.segs.len() >= 2 { for g in r.segs { all.push((g.x, g.end)) } } }
+    all.sort_by { a, b => std.Ord.cmp((a.0 * 8.0).to_i64(), (b.0 * 8.0).to_i64()) }
+    let out: Vec<(f64, f64)> = []
+    for a in all {
+        let n = out.len()
+        if n > 0 && a.0 < out[n - 1].1 + 1.0 { out[n - 1] = (out[n - 1].0, std.num.max(out[n - 1].1, a.1)) } else { out.push(a) }
+    }
+    out
+}
+
+priv fn build(rows: [Row]) -> Doc {
+    let d = Doc {}
+    // The size most letters have, and how far lines of that size are apart.
+    let sizes: Map<u64, u64> = Map.new()
+    for r in rows { for g in r.segs { let k = (g.size * 2.0 + 0.5).to_u64(); let n = sizes.lookup(k) ?? 0; sizes.insert(k, n + g.line.text.len()) } }
+    let body: u64 = 20
+    let most: u64 = 0
+    for k in sizes.keys_view() { let n = sizes.lookup(k) ?? 0; if n > most { most = n; body = k } }
+    let usual = body.to_f64() / 2.0
+    let gaps: Vec<f64> = []
+    for i in 1..std.num.max(rows.len, 1) {
+        if rows[i].page != rows[i - 1].page || rows[i].col != rows[i - 1].col || rows[i].shot != 0 || rows[i - 1].shot != 0 { continue }
+        let g = rows[i - 1].y - rows[i].y
+        if g > usual * 0.8 && g < usual * 2.5 && off(rows[i].segs[0].size, usual) < 0.6 { gaps.push(g) }
+    }
+    gaps.sort_by { a, b => std.Ord.cmp((a * 8.0).to_i64(), (b * 8.0).to_i64()) }
+    let lead = if gaps.is_empty() { usual * 1.25 } else { gaps[gaps.len() / 3] }
+    // Sizes that are clearly bigger are for headings; the biggest is the first level.
+    let heads: Vec<u64> = []
+    for k in sizes.keys_view() { if k.to_f64() > body.to_f64() * 1.12 { heads.push(k) } }
+    heads.sort_by { a, b => std.Ord.cmp(b, a) }
+    let i: u64 = 0
+    let now = blocks.Block {}
+    let open = false
+    let last = Row { page: 0, y: 0.0 }
+    let last_size: f64 = 0.0
+    let left: f64 = 0.0
+    let marks: Vec<f64> = []
+    while i < rows.len {
+        let r = rows[i].clone()
+        if r.shot != 0 {
+            if open { d.blocks.push(std.mem.replace(mut now, blocks.Block {})); open = false }
+            d.blocks.push(blocks.Block { kind: .Image, src: "#${r.shot - 1}" })
+            i += 1
+            continue
+        }
+        let n = table_at(rows, i)
+        if n > 0 {
+            // The line above can be the head of the table, with its words close together.
+            let taken: Vec<Row> = []
+            if open && i > 0 && last.page == r.page && last.y == rows[i - 1].y && last.y - r.y < last.segs[0].size * 3.2 && words_of(last).trim() == now.text.trim() && heads_table(last, rows[i..(i + n)]) {
+                let top = last.clone()
+                top.segs = last.loose.clone()
+                taken.push(move top)
+                now = blocks.Block {}
+                open = false
+            }
+            if open { d.blocks.push(std.mem.replace(mut now, blocks.Block {})); open = false }
+            for k in i..(i + n) { taken.push(rows[k].clone()) }
+            d.grid(taken)
+            i += n
+            marks.clear()
+            continue
+        }
+        let one = blocks.Block {}
+        for g in r.segs { if !one.text.is_empty() && !one.text.ends_with(" ") { one.add(" ", 0, "") }; one.append(g.line) }
+        one.trim()
+        i += 1
+        if one.text.is_empty() { continue }
+        let size = r.segs[0].size
+        let x = r.segs[0].x
+        let key = (size * 2.0 + 0.5).to_u64()
+        let level: u64 = 0
+        for h in 0..heads.len() { if heads[h] == key { level = h + 1 } }
+        let code = all_have(one, blocks.CODE)
+        let (mark, number) = list_mark(one.text)
+        let gap = last.y - r.y
+        let flows = open && last.page == r.page && last.col == r.col && gap > 0.0
+        // The text goes on at the top of the next column or page.
+        let jumps = open && !flows && !(now.kind is .H1 || now.kind is .H2 || now.kind is .H3) && !ends_sentence(now.text) && one.text.byte(0) >= 'a' && one.text.byte(0) <= 'z'
+        let joins = open && off(size, last_size) < 0.8 && mark == 0 && !code && !(now.kind is .Code) && (jumps || (flows && gap < std.num.max(lead, size * 1.15) * 1.28))
+        if joins && flows {
+            let bold = all_have(now, blocks.BOLD)
+            if bold != all_have(one, blocks.BOLD) && bold { joins = false }
+            if now.kind is .Text && x > left + size * 0.8 && x < left + size * 4.0 && ends_sentence(now.text) { joins = false }
+            // A line that stopped early ended its paragraph.
+            if now.kind is .Text && last.right - last.segs[last.segs.len() - 1].end > (last.right - last.left) * 0.25 && (ends_sentence(now.text) || one.text.byte(0) < 'a') { joins = false }
+            if (now.kind is .Bullet || now.kind is .Number) && x < left + 1.0 { joins = false }
+        }
+        last = r.clone()
+        last_size = size
+        if joins {
+            let m = now.text.len()
+            // A word that was broken off at the end of the line.
+            if now.text.ends_with("-") && m > 1 && blocks.is_alnum(now.text.byte(m - 2)) && one.text.byte(0) >= 'a' && one.text.byte(0) <= 'z' { now.cut(m - 1, m) } else { now.add(" ", 0, "") }
+            now.append(one)
+            continue
+        }
+        if open { d.blocks.push(std.mem.replace(mut now, blocks.Block {})) }
+        open = true
+        left = x
+        now = move one
+        if code {
+            now.kind = .Code
+            now.done = true
+            for k in 0..now.marks.len() { now.marks[k] = 0 }
+            // Spaces at the start are seen only as a place on the page.
+            let pad = std.num.max((x - r.left) / (size * 0.6) + 0.4, 0.0).to_u64()
+            let line = ""
+            for _ in 0..std.num.min(pad, 60) { line.push(" ") }
+            line.push(now.text)
+            now = blocks.Block { kind: .Code, done: true }
+            now.add(line, 0, "")
+            continue
+        }
+        if level > 0 && now.text.len() < 240 { now.kind = if level == 1 { .H1 } else if level == 2 { .H2 } else { .H3 }; marks.clear(); continue }
+        // `2. Costs` in bold is a heading that has a number.
+        if number && all_have(now, blocks.BOLD) && now.text.len() < 90 && !now.text.ends_with(".") { now.kind = .H3; marks.clear(); continue }
+        if mark > 0 && now.text.len() > mark {
+            now.cut(0, mark)
+            now.trim()
+            now.kind = if number { .Number } else { .Bullet }
+            while !marks.is_empty() && marks[marks.len() - 1] > x + 2.0 { let _ = try marks.pop() }
+            if marks.is_empty() || marks[marks.len() - 1] < x - 2.0 { marks.push(x) }
+            now.depth = std.num.min(marks.len() - 1, 8)
+            continue
+        }
+        marks.clear()
+        if all_have(now, blocks.BOLD) && now.text.len() < 90 && !now.text.ends_with(".") && !now.text.ends_with(",") && !now.text.ends_with(":") { now.kind = .H3 }
+    }
+    if open { d.blocks.push(move now) }
+    d
+}
+
+priv fn ends_sentence(s: str) -> bool { s.ends_with(".") || s.ends_with(":") || s.ends_with("?") || s.ends_with("!") || s.ends_with("”") || s.ends_with(";") }
+
+priv fn Doc.grid(mut d: Doc, rows: [Row]) {
+    let cols = columns_of(rows)
+    let out: Vec<Vec<blocks.Block>> = []
+    for r in rows {
+        let row: Vec<blocks.Block> = [blocks.Block {} for _ in cols]
+        for g in r.segs {
+            let at: u64 = 0
+            let best: f64 = 0.0
+            for c in 0..cols.len() {
+                let over = std.num.min(g.end, cols[c].1) - std.num.max(g.x, cols[c].0)
+                if over > best { best = over; at = c }
+            }
+            if !row[at].text.is_empty() { row[at].add(" ", 0, "") }
+            let one = g.line.clone()
+            one.trim()
+            row[at].append(one)
+        }
+        if r.segs.len() == 1 && !out.is_empty() {
+            let n = out.len() - 1
+            for c in 0..cols.len() { if !row[c].text.is_empty() { if !out[n][c].text.is_empty() { out[n][c].add(" ", 0, "") }; out[n][c].append(row[c]) } }
+            continue
+        }
+        out.push(move row)
+    }
+    d.table(move out)
+}

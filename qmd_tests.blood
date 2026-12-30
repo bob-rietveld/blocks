@@ -1,0 +1,41 @@
+/// Pages as Quarto Markdown.
+namespace blocks.qmd_tests
+
+priv fn body(md: str) -> str {
+    let all = blocks.from_md(md)
+    all.insert(0, blocks.Block.new(.Title, "T")) catch { _ => {} }
+    let source = blocks.paper_of(all).source
+    assert source.starts_with("---\ntitle: \"T\"\n---\n")
+    source[21..source.len()].trim().clone()
+}
+
+test "a page becomes a file with its title and its pictures" {
+    let all: Vec<blocks.Block> = [blocks.Block.new(.Title, "A \"b\": c"), blocks.Block.new(.Text, "one\ntwo"), blocks.Block.new(.Text, "")
+        blocks.Block { kind: .Image, src: "aa.png", px_w: 1000, px_h: 10, wide: 30 }, blocks.Block { kind: .Image, src: "aa.png", px_w: 90, px_h: 10 }, blocks.Block { kind: .Image, src: "../no.png" }]
+    let p = blocks.paper_of(all)
+    assert p.title == "A \"b\": c"
+    assert p.source == "---\ntitle: \"A \\\"b\\\": c\"\n---\n\n\none\\\ntwo\n\n![](images/aa.png){width=\"216\"}\n\n![](images/aa.png)\n"
+    assert p.pictures.len() == 1
+    assert blocks.paper_of([blocks.Block.new(.Title, "")]).source == "---\ntitle: \"Untitled\"\n---\n\n"
+}
+
+test "signs that mean something in Quarto stay signs" {
+    let e: [(str, str); 8] = [
+        ("mail @bob for $$5 or $$6", "mail &#64;bob for &#36;5 or &#36;6"), ("a -- b...", "a -\\- b.\\.\\."), ("`r 1`", "`` r 1 ``")
+        ("{{< include x >}}", "&#123;&#123;\\< include x \\>&#125;&#125;"), ("see https://a.com/x_y.", "see <https://a.com/x_y>.")
+        ("[a](https://a.com/(b))", "[a](https://a.com/%28b%29)"), ("**b** *i* ~~s~~", "**b** *i* ~~s~~"), ("x^2 it's", "x&#94;2 it's")
+    ]
+    for (from, to) in e { assert body(from) == to }
+}
+
+test "lists keep their levels and never skip one" {
+    assert body("- a\n    - b\n        1. c\n- d") == "- a\n    - b\n\n        1. c\n\n- d"
+    let deep: Vec<blocks.Block> = [blocks.Block.new(.Title, "T"), blocks.Block { kind: .Bullet, depth: 3 }, blocks.Block { kind: .Text, depth: 2 }]
+    deep[1].add("x", 0, "")
+    deep[2].add("y", 0, "")
+    assert blocks.paper_of(deep).source.ends_with("\n\n- x\n\n    y\n")
+}
+
+test "tables" {
+    assert body("| a | b |\n| --- | --- |\n| `x\\|y` | p\\|q |") == "| a | b |\n| --- | --- |\n| `x\\|y` | p\\|q |"
+}

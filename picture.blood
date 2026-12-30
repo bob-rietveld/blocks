@@ -1,0 +1,132 @@
+/// Picture files: kept in the `images` folder beside the pages, and read for showing.
+namespace blocks
+
+/// The widest a picture is on the graphics card; a page shows none wider than this.
+const MOST_SHOWN: u32 = 1800
+
+/// Whether `name` is a plain file name, such as the ones pictures are kept under.
+pub fn is_picture_name(name: str) -> bool {
+    if name.is_empty() || name.starts_with(".") { return false }
+    for i in 0..name.len() { let c = name.byte(i); if !(is_alnum(c) || c == '.' || c == '-' || c == '_') || c >= 128 { return false } }
+    true
+}
+
+/// How a JPEG photo has to be turned, from 1 (not at all) to 8, as cameras note it.
+pub fn turn_of(bytes: [u8]) -> u32 {
+    if bytes.len < 4 || bytes[0] != 0xff || bytes[1] != 0xd8 { return 1 }
+    let i: u64 = 2
+    while i + 4 <= bytes.len && bytes[i] == 0xff {
+        let mark = bytes[i + 1]
+        let size = bytes[i + 2].to_u64() * 256 + bytes[i + 3].to_u64()
+        if mark == 0xda || size < 2 { return 1 }
+        if mark == 0xe1 && i + 18 < bytes.len && std.bytes.eq(bytes[(i + 4)..(i + 8)], b"Exif") { return exif_turn(bytes, i + 10, std.num.min(i + 2 + size, bytes.len)) }
+        i += 2 + size
+    }
+    1
+}
+
+priv fn exif_two(b: [u8], at: u64, little: bool) -> u64 {
+    if at + 2 > b.len { return 0 }
+    if little { b[at].to_u64() + b[at + 1].to_u64() * 256 } else { b[at].to_u64() * 256 + b[at + 1].to_u64() }
+}
+
+priv fn exif_turn(bytes: [u8], base: u64, end: u64) -> u32 {
+    let b = bytes[base..end]
+    if b.len < 14 { return 1 }
+    let little = b[0] == 'I'
+    let dir = if little { exif_two(b, 4, true) + exif_two(b, 6, true) * 65536 } else { exif_two(b, 4, false) * 65536 + exif_two(b, 6, false) }
+    if dir >= b.len { return 1 }
+    for n in 0..std.num.min(exif_two(b, dir, little), 200) {
+        let at = dir + 2 + n * 12
+        if exif_two(b, at, little) == 0x112 { let v = exif_two(b, at + 8, little); return if v >= 1 && v <= 8 { v.to_u32() } else { 1 } }
+    }
+    1
+}
+
+/// The size a picture is shown at, or none when it can't be read.
+pub fn size_of(bytes: [u8]) -> Option<(u64, u64)> {
+    let .Some(h) = image.probe(bytes, image.Caps.default()) else { return .None }
+    let (w, tall) = (h.w.to_u64(), h.h.to_u64())
+    if w == 0 || tall == 0 { return .None }
+    if turn_of(bytes) >= 5 { .Some((tall, w)) } else { .Some((w, tall)) }
+}
+
+/// A picture's pixels the right way up and no larger than needed.
+pub fn pixels_of(bytes: [u8]) -> Option<image.Image> {
+    let pic = image.decode(bytes, image.Caps.default()) catch { _ => return .None }
+    let longest = std.num.max(pic.w, pic.h)
+    if longest > MOST_SHOWN {
+        let w = std.num.max((pic.w.to_u64() * MOST_SHOWN.to_u64() / longest.to_u64()).to_u32(), 1)
+        let h = std.num.max((pic.h.to_u64() * MOST_SHOWN.to_u64() / longest.to_u64()).to_u32(), 1)
+        pic = image.resample(pic, w, h, .Lanczos) catch { _ => return .None }
+    }
+    .Some(upright(move pic, turn_of(bytes)))
+}
+
+priv fn upright(move pic: image.Image, how: u32) -> image.Image {
+    if how <= 1 { return move pic }
+    let (w, h) = (pic.w.to_u64(), pic.h.to_u64())
+    let (nw, nh) = if how >= 5 { (h, w) } else { (w, h) }
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in 0..nh {
+        for x in 0..nw {
+            let (sx, sy) = match how {
+                2 => (w - 1 - x, y)
+                3 => (w - 1 - x, h - 1 - y)
+                4 => (x, h - 1 - y)
+                5 => (y, x)
+                6 => (y, h - 1 - x)
+                7 => (w - 1 - y, h - 1 - x)
+                _ => (w - 1 - y, x)
+            }
+            let at = (sy * w + sx) * 4
+            for k in 0..4 { out.push(pic.pixels[at + k]) }
+        }
+    }
+    image.Image { w: nw.to_u32(), h: nh.to_u32(), pixels: move out }
+}
+
+/// Keeps a picture's file with the pages and answers a block that shows it. The name comes from what
+/// is in the file, so the same picture is kept once.
+pub fn keep_picture(dir: str, bytes: [u8], caption: str) -> Option<Block> needs { std.sys.Fs } {
+    let .Some(size) = size_of(bytes) else { return .None }
+    let .Some(h) = image.probe(bytes, image.Caps.default()) else { return .None }
+    let mime = h.format.mime()
+    let kind = if mime.contains("jpeg") { "jpg" } else { mime.split("/")[1].replace("x-", "").split("-")[0].split("+")[0].clone() }
+    let b3 = std.hash.Blake3.new()
+    b3.update(bytes)
+    let sum = b3.finish()
+    let name = ""
+    for i in 0..10 { let c = sum[i]; for d in [c / 16, c % 16] { name.push("0123456789abcdef"[d.to_u64()..(d.to_u64() + 1)]) } }
+    name.push(".$kind")
+    if !is_picture_name(name) { return .None }
+    std.sys.Fs.make_dir_all("$dir/images") catch { _ => return .None }
+    let path = "$dir/images/$name"
+    let there = std.sys.Fs.exists(path) catch { _ => false }
+    if !there { std.sys.Fs.write_atomic(path, bytes) catch { _ => return .None } }
+    let b = Block { kind: .Image, src: move name, px_w: size.0, px_h: size.1 }
+    b.add(clean(caption).replace("\n", " "), 0, "")
+    .Some(move b)
+}
+
+/// Reads a file of at most 200 MB.
+pub fn read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { _ => return .None }
+    if bytes.len() > 200_000_000 { .None } else { .Some(move bytes) }
+}
+
+/// Makes the picture blocks in pasted or written Markdown show files that are kept here. Others
+/// become their caption.
+pub fn settle(mut blocks: Vec<Block>, dir: str) needs { std.sys.Fs } {
+    for b in mut blocks {
+        if !(b.kind is .Image) { continue }
+        let name = if b.src.starts_with("images/") { b.src[7..b.src.len()].clone() } else { b.src.clone() }
+        let known = false
+        if is_picture_name(name) {
+            if read_file("$dir/images/$name") is .Some(bytes) {
+                if size_of(bytes) is .Some(size) { b.src = name.clone(); b.px_w = size.0; b.px_h = size.1; known = true }
+            }
+        }
+        if !known { b.become(.Text) }
+    }
+}

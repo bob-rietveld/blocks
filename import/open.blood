@@ -1,0 +1,234 @@
+/// OpenDocument: text, sheets and presentations of LibreOffice and others.
+namespace blocks.importer
+
+priv struct Named { name: str, base: str, mark: u32, code: bool, quote: bool }
+priv struct Lists { name: str, number: Vec<bool> }
+
+priv struct Open {
+    archive: zip.Archive
+    doc: Doc = Doc {}
+    looks: Vec<Named> = []
+    lists: Vec<Lists> = []
+    now: blocks.Block = blocks.Block {}
+    asked: u64 = 0
+}
+
+pub fn read_open(a: zip.Archive) -> Doc fails { Error } {
+    if text_of(part(a, "META-INF/manifest.xml")).contains("encryption-data") { fail .Encrypted }
+    let bytes = part(a, "content.xml")
+    if bytes.is_empty() { fail .Malformed { what: "the text is missing" } }
+    let o = Open { archive: a.clone() }
+    let t = xml_of(bytes)
+    o.styles(xml_of(part(a, "styles.xml")))
+    o.styles(t)
+    let body = t.find(0, "body")
+    let sheets = t.kid(body, "spreadsheet")
+    let slides = t.kid(body, "presentation")
+    if sheets != 0 {
+        let tables = t.all(sheets, "table")
+        for s in tables {
+            let from = o.doc.blocks.len()
+            o.table(t, s)
+            if tables.len() > 1 && o.doc.blocks.len() > from { o.doc.blocks.insert(from, blocks.Block.new(.H2, blocks.clean(t.attr(s, "table:name")))) catch { _ => {} } }
+        }
+    } else if slides != 0 {
+        let i: u64 = 0
+        for p in t.all(slides, "page") {
+            i += 1
+            let head = ""
+            for f in t.nodes[p].kids { if t.attr(f, "presentation:class") == "title" && head.is_empty() { head = t.words(f).trim().clone() } }
+            o.doc.blocks.push(blocks.Block.new(.H2, if head.is_empty() { "Slide $i" } else { blocks.clean(head) }))
+            for f in t.nodes[p].kids {
+                if t.attr(f, "presentation:class") == "title" { continue }
+                if t.nodes[f].name == "notes" {
+                    let old = std.mem.replace(mut o.doc.blocks, [])
+                    for x in t.nodes[f].kids { if t.attr(x, "presentation:class") == "notes" { o.walk(t, x, 0) } }
+                    let left: Vec<blocks.Block> = []
+                    let said = cell_of(o.doc.blocks, mut left)
+                    o.doc.blocks = move old
+                    if !said.text.trim().is_empty() { let b = blocks.Block.new(.Quote, "Notes: "); b.append(said); o.doc.blocks.push(move b) }
+                    continue
+                }
+                o.walk_one(t, f, 0)
+            }
+        }
+    } else { o.walk(t, t.kid(body, "text"), 0) }
+    let meta = xml_of(part(a, "meta.xml"))
+    let title = meta.find(0, "title")
+    if title != 0 { o.doc.title = meta.words(title).trim().clone() }
+    move o.doc
+}
+
+priv fn Open.styles(mut o: Open, t: Tree) {
+    for s in t.all(0, "style") {
+        let p = t.kid(s, "text-properties")
+        let name = blocks.lower(t.attr(s, "style:name"))
+        let mark: u32 = 0
+        let font = ""
+        if p != 0 {
+            let weight = t.attr(p, "fo:font-weight")
+            if weight == "bold" || weight == "700" || weight == "600" { mark |= blocks.BOLD }
+            if t.attr(p, "fo:font-style") == "italic" { mark |= blocks.ITALIC }
+            let line = t.attr(p, "style:text-line-through-style")
+            if !line.is_empty() && line != "none" { mark |= blocks.STRIKE }
+            font = blocks.lower(t.attr(p, "style:font-name"))
+        }
+        let code = name.contains("preformatted") || name.contains("source_20_text") || name.contains("code")
+        if code || font.contains("mono") { mark |= blocks.CODE }
+        o.looks.push(Named { name: t.attr(s, "style:name"), base: t.attr(s, "style:parent-style-name"), mark, code, quote: name.contains("quot") })
+    }
+    for l in t.all(0, "list-style") {
+        let number: Vec<bool> = []
+        for k in t.nodes[l].kids {
+            if t.nodes[k].name == "list-level-style-number" { number.push(!t.attr(k, "num-format").is_empty()) }
+            if t.nodes[k].name == "list-level-style-bullet" || t.nodes[k].name == "list-level-style-image" { number.push(false) }
+        }
+        o.lists.push(Lists { name: t.attr(l, "style:name"), number: move number })
+    }
+}
+
+/// The marks of a style and whether it is for code or quotes.
+priv fn Open.look(o: Open, name: str) -> (u32, bool, bool) {
+    let mark: u32 = 0
+    let code = false
+    let quote = false
+    let want = name.clone()
+    for _ in 0..8 {
+        if want.is_empty() { break }
+        let found = false
+        for l in o.looks { if l.name == want { mark |= l.mark; code = code || l.code; quote = quote || l.quote; want = l.base.clone(); found = true; break } }
+        if !found { break }
+    }
+    (mark, code, quote)
+}
+
+priv fn Open.walk(mut o: Open, t: Tree, n: u64, depth: u64) { for k in t.nodes[n].kids { o.walk_one(t, k, depth) } }
+
+priv fn Open.walk_one(mut o: Open, t: Tree, k: u64, depth: u64) {
+    match t.nodes[k].name {
+        "" => {}
+        "p" => o.paragraph(t, k, .Text, 0)
+        "h" => {
+            let level = std.num.max(whole(t.attr(k, "outline-level")), 1)
+            o.paragraph(t, k, if level == 1 { .H1 } else if level == 2 { .H2 } else { .H3 }, 0)
+        }
+        "list" => o.list(t, k, depth, "")
+        "table" => o.table(t, k)
+        "tracked-changes" => {}
+        "table-of-content" => {}
+        "sequence-decls" => {}
+        "forms" => {}
+        "frame" => { o.frame(t, k) }
+        "notes" => {}
+        _ => o.walk(t, k, depth)
+    }
+}
+
+priv fn Open.list(mut o: Open, t: Tree, n: u64, depth: u64, style: str) {
+    let name = if t.attr(n, "style-name").is_empty() { style.clone() } else { t.attr(n, "style-name") }
+    let number = false
+    for l in o.lists { if l.name == name && depth < l.number.len() { number = l.number[depth] } }
+    for item in t.nodes[n].kids {
+        if t.nodes[item].name != "list-item" && t.nodes[item].name != "list-header" { continue }
+        let first = true
+        for k in t.nodes[item].kids {
+            if t.nodes[k].name == "list" { o.list(t, k, depth + 1, name) } else if t.nodes[k].name == "p" && first {
+                o.paragraph(t, k, if number { .Number } else { .Bullet }, std.num.min(depth, 8))
+                first = false
+            } else { o.walk_one(t, k, depth) }
+        }
+    }
+}
+
+priv fn Open.paragraph(mut o: Open, t: Tree, n: u64, kind: blocks.Kind, depth: u64) {
+    let (mark, code, quote) = o.look(t.attr(n, "text:style-name"))
+    let own = blocks.Block { kind, depth }
+    if own.kind is .Text && code { own.kind = .Code; own.done = true } else if own.kind is .Text && quote { own.kind = .Quote }
+    let was = std.mem.replace(mut o.now, move own)
+    let start = o.doc.blocks.len()
+    let plain = o.now.kind is .Code || o.now.kind is .H1 || o.now.kind is .H2 || o.now.kind is .H3
+    o.inside(t, n, if plain { 0 } else { mark }, "")
+    let b = std.mem.replace(mut o.now, move was)
+    if b.kind is .Code { for i in 0..b.marks.len() { b.marks[i] = 0 } }
+    if !b.text.trim().is_empty() { o.doc.blocks.insert(start, move b) catch { _ => {} } }
+}
+
+priv fn Open.inside(mut o: Open, t: Tree, n: u64, mark: u32, url: str) {
+    for k in t.nodes[n].kids {
+        match t.nodes[k].name {
+            "" => {
+                let text = t.nodes[k].text.replace("\n", " ")
+                o.now.add(blocks.clean(text), mark, url)
+            }
+            "s" => { for _ in 0..std.num.clamp(whole(t.attr(k, "text:c")), 1, 200) { o.now.add(" ", mark, url) } }
+            "tab" => o.now.add(if o.now.kind is .Code { "    " } else { " " }, mark, url)
+            "line-break" => o.now.add("\n", 0, "")
+            "span" => { let (more, _, _) = o.look(t.attr(k, "text:style-name")); o.inside(t, k, mark | more, url) }
+            "a" => o.inside(t, k, mark, blocks.web_address(if t.attr(k, "xlink:href").contains(":") { t.attr(k, "xlink:href") } else { "" }))
+            "note" => {
+                o.asked += 1
+                let label = "[${o.asked}]"
+                o.now.add(label, 0, "")
+                let old = std.mem.replace(mut o.doc.blocks, [])
+                o.walk(t, t.kid(k, "note-body"), 0)
+                let left: Vec<blocks.Block> = []
+                let note = blocks.Block.new(.Text, "$label ")
+                note.append(cell_of(o.doc.blocks, mut left))
+                o.doc.blocks = move old
+                o.doc.notes.push(move note)
+            }
+            "annotation" => {}
+            "frame" => { o.frame(t, k) }
+            "soft-page-break" => {}
+            _ => o.inside(t, k, mark, url)
+        }
+    }
+}
+
+priv fn Open.frame(mut o: Open, t: Tree, n: u64) {
+    let box = t.kid(n, "text-box")
+    if box != 0 { o.walk(t, box, 0); return }
+    let table = t.kid(n, "table")
+    if table != 0 { o.table(t, table); return }
+    let about = t.kid(n, "desc")
+    if about == 0 { about = t.kid(n, "title") }
+    for k in t.nodes[n].kids {
+        if t.nodes[k].name != "image" { continue }
+        let href = unescape(t.attr(k, "xlink:href"))
+        let bytes = part(o.archive, if href.starts_with("./") { href[2..href.len()].clone() } else { href })
+        if bytes.is_empty() || blocks.size_of(bytes) is .None { continue }
+        let b = o.doc.picture(move bytes, if about == 0 { "" } else { t.words(about) })
+        o.doc.blocks.push(move b)
+        return
+    }
+}
+
+priv fn Open.table(mut o: Open, t: Tree, n: u64) {
+    let rows: Vec<Vec<blocks.Block>> = []
+    let left: Vec<blocks.Block> = []
+    let skipped: u64 = 0
+    for r in t.all(n, "table-row") {
+        let row: Vec<blocks.Block> = []
+        for c in t.nodes[r].kids {
+            let name = t.nodes[c].name
+            if name != "table-cell" && name != "covered-table-cell" { continue }
+            let old = std.mem.replace(mut o.doc.blocks, [])
+            o.walk(t, c, 0)
+            let inside = std.mem.replace(mut o.doc.blocks, move old)
+            let one = cell_of(inside, mut left)
+            let times = std.num.max(whole(t.attr(c, "number-columns-repeated")), 1)
+            // An empty cell can be repeated to the edge of the sheet.
+            for _ in 0..std.num.min(times, blocks.MOST_COLUMNS + 1) { if row.len() < blocks.MOST_COLUMNS * 2 { row.push(one.clone()) } }
+        }
+        let empty = true
+        for c in row { if !c.text.is_empty() { empty = false } }
+        let times = std.num.max(whole(t.attr(r, "number-rows-repeated")), 1)
+        if empty { skipped += std.num.min(times, MOST_ROWS); continue }
+        // Empty rows count only when something comes after them.
+        if !rows.is_empty() { for _ in 0..skipped { if rows.len() <= MOST_ROWS { rows.push([]) } } }
+        skipped = 0
+        for _ in 0..std.num.min(times, MOST_ROWS) { rows.push(row.clone()) }
+    }
+    o.doc.table(move rows)
+    for b in left { o.doc.blocks.push(b.clone()) }
+}

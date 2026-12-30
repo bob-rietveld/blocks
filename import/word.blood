@@ -1,0 +1,316 @@
+/// Word documents.
+namespace blocks.importer
+
+/// What a file in the container points at.
+pub struct Rel { pub id: str, pub kind: str, pub to: str, pub web: bool }
+
+/// The things the file `path` points at, with paths from the top of the container.
+pub fn rels_of(a: zip.Archive, path: str) -> Vec<Rel> {
+    let parts = path.split("/")
+    let last = (try parts.pop()).ok() ?? ""
+    parts.push("_rels")
+    parts.push("$last.rels")
+    let t = xml_of(part(a, std.text.join(parts, "/")))
+    let out: Vec<Rel> = []
+    for r in t.all(0, "Relationship") {
+        let web = t.attr(r, "TargetMode") == "External"
+        let to = t.attr(r, "Target")
+        out.push(Rel { id: t.attr(r, "Id"), kind: t.attr(r, "Type"), to: if web { to } else { beside(path, unescape(to)) }, web })
+    }
+    out
+}
+
+/// Where the thing called `id` is; empty when there is none.
+pub fn target(rels: [Rel], id: str) -> str {
+    if id.is_empty() { return "" }
+    for r in rels { if r.id == id { return r.to.clone() } }
+    ""
+}
+
+/// The file of the first thing of a kind, by the end of the kind's name.
+pub fn first_of(rels: [Rel], kind: str) -> str {
+    for r in rels { if r.kind.ends_with("/$kind") { return r.to.clone() } }
+    ""
+}
+
+priv struct Look { id: str, name: str = "", base: str = "", level: u64 = 0, num: str = "", at: u64 = 0, mark: u32 = 0 }
+priv struct Num { id: str, at: u64, bullet: bool, none: bool }
+
+priv struct Word {
+    archive: zip.Archive
+    doc: Doc = Doc {}
+    rels: Vec<Rel> = []
+    looks: Vec<Look> = []
+    nums: Vec<Num> = []
+    notes: Tree
+    ends: Tree
+    asked: u64 = 0
+    /// The address of the field that is being read, and how deep in fields the text is.
+    url: str = ""
+    order: str = ""
+    field: u64 = 0
+    noting: bool = false
+}
+
+/// Whether a switch such as `<w:b/>` is on.
+priv fn is_on(t: Tree, n: u64, name: str) -> bool {
+    let k = t.kid(n, name)
+    if k == 0 { return false }
+    let v = t.attr(k, "val")
+    !(v == "0" || v == "false" || v == "none" || v == "off")
+}
+
+priv fn mark_of(t: Tree, props: u64) -> u32 {
+    if props == 0 { return 0 }
+    let m: u32 = 0
+    if is_on(t, props, "b") { m |= blocks.BOLD }
+    if is_on(t, props, "i") { m |= blocks.ITALIC }
+    if is_on(t, props, "strike") || is_on(t, props, "dstrike") { m |= blocks.STRIKE }
+    m
+}
+
+pub fn read_word(a: zip.Archive) -> Doc fails { Error } {
+    let main = first_of(rels_of(a, ""), "officeDocument")
+    if main.is_empty() { main = "word/document.xml" }
+    let bytes = part(a, main)
+    if bytes.is_empty() { fail .Malformed { what: "the text is missing" } }
+    let rels = rels_of(a, main)
+    let w = Word { archive: a.clone(), notes: xml_of(part(a, first_of(rels, "footnotes"))), ends: xml_of(part(a, first_of(rels, "endnotes"))) }
+    let st = xml_of(part(a, first_of(rels, "styles")))
+    for s in st.all(0, "style") {
+        let p = st.kid(s, "pPr")
+        let num = if p == 0 { 0 } else { st.kid(p, "numPr") }
+        let level: u64 = if p != 0 && st.kid(p, "outlineLvl") != 0 { whole(st.attr(st.kid(p, "outlineLvl"), "val")) + 1 } else { 0 }
+        w.looks.push(Look {
+            id: st.attr(s, "styleId"), name: blocks.lower(st.attr(st.kid(s, "name"), "val")), base: st.attr(st.kid(s, "basedOn"), "val"), level
+            num: if num == 0 { "" } else { st.attr(st.kid(num, "numId"), "val") }, at: if num == 0 { 0 } else { whole(st.attr(st.kid(num, "ilvl"), "val")) }, mark: mark_of(st, st.kid(s, "rPr"))
+        })
+    }
+    let nt = xml_of(part(a, first_of(rels, "numbering")))
+    let kinds = nt.all(0, "abstractNum")
+    for n in nt.all(0, "num") {
+        let want = nt.attr(nt.kid(n, "abstractNumId"), "val")
+        for k in kinds {
+            if nt.attr(k, "abstractNumId") != want { continue }
+            for l in nt.all(k, "lvl") {
+                let f = nt.attr(nt.kid(l, "numFmt"), "val")
+                w.nums.push(Num { id: nt.attr(n, "numId"), at: whole(nt.attr(l, "ilvl")), bullet: f == "bullet", none: f == "none" })
+            }
+        }
+    }
+    w.rels = move rels
+    let t = xml_of(bytes)
+    w.walk(t, t.find(0, "body"))
+    let core = xml_of(part(a, "docProps/core.xml"))
+    let title = core.find(0, "title")
+    if title != 0 { w.doc.title = core.words(title).trim().clone() }
+    move w.doc
+}
+
+priv fn Word.walk(mut w: Word, t: Tree, n: u64) {
+    for k in t.nodes[n].kids {
+        match t.nodes[k].name {
+            "p" => w.paragraph(t, k)
+            "tbl" => w.table(t, k)
+            "del" => {}
+            "moveFrom" => {}
+            "Fallback" => {}
+            "sectPr" => {}
+            "sdt" => w.walk(t, t.kid(k, "sdtContent"))
+            "" => {}
+            _ => w.walk(t, k)
+        }
+    }
+}
+
+/// A style and those it is built on, nearest first.
+priv fn Word.chain(w: Word, id: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let want = id.clone()
+    while out.len() < 12 && !want.is_empty() {
+        let found = false
+        for i in 0..w.looks.len() { if w.looks[i].id == want { out.push(i); want = w.looks[i].base.clone(); found = true; break } }
+        if !found { break }
+    }
+    out
+}
+
+priv fn Word.paragraph(mut w: Word, t: Tree, n: u64) {
+    let props = t.kid(n, "pPr")
+    let b = blocks.Block {}
+    let level: u64 = 0
+    let num = ""
+    let at: u64 = 0
+    // Marks the whole style has say nothing in a heading; elsewhere they are kept.
+    let mark: u32 = 0
+    let direct = false
+    if props != 0 {
+        let np = t.kid(props, "numPr")
+        if np != 0 { num = t.attr(t.kid(np, "numId"), "val"); at = whole(t.attr(t.kid(np, "ilvl"), "val")); direct = true }
+        if t.kid(props, "outlineLvl") != 0 { level = whole(t.attr(t.kid(props, "outlineLvl"), "val")) + 1 }
+        for i in w.chain(t.attr(t.kid(props, "pStyle"), "val")) {
+            let look = w.looks[i].clone()
+            if !direct && num.is_empty() { num = look.num.clone(); at = look.at }
+            if level == 0 { level = look.level }
+            if level == 0 && look.name.starts_with("heading ") { level = whole(look.name[8..look.name.len()]) }
+            if level == 0 && look.name == "title" { level = 1 }
+            mark |= look.mark
+            if look.name.contains("quote") { b.kind = .Quote }
+            if look.name.contains("code") || look.name.contains("preformatted") || look.name.contains("plain text") { b.kind = .Code }
+            if look.name.starts_with("toc ") { return }
+        }
+    }
+    if level >= 1 && level <= 9 {
+        b.kind = if level == 1 { .H1 } else if level == 2 { .H2 } else { .H3 }
+        mark = 0
+    } else if !num.is_empty() && num != "0" {
+        for x in w.nums { if x.id == num && x.at == at && !x.none { b.kind = if x.bullet { .Bullet } else { .Number }; b.depth = std.num.min(at, 8) } }
+    }
+    let after: Vec<u64> = []
+    if b.kind is .Code { mark = 0 }
+    let start = w.doc.blocks.len()
+    w.runs(t, n, mark, "", mut b, mut after)
+    if b.kind is .Code { b.done = true; for i in 0..b.marks.len() { b.marks[i] = 0 } }
+    // Pictures in the paragraph were added while it was read; its text goes before them.
+    if !b.text.trim().is_empty() { w.doc.blocks.insert(start, move b) catch { _ => {} } }
+    // Boxes of text beside the paragraph.
+    for x in after { w.walk(t, x) }
+    if props != 0 && t.kid(props, "pBdr") != 0 && t.words(n).trim().is_empty() { w.doc.blocks.push(blocks.Block { kind: .Divider }) }
+}
+
+priv fn Word.runs(mut w: Word, t: Tree, n: u64, base: u32, url: str, mut b: blocks.Block, mut after: Vec<u64>) {
+    for k in t.nodes[n].kids {
+        match t.nodes[k].name {
+            "" => {}
+            "pPr" => {}
+            "del" => {}
+            "moveFrom" => {}
+            "Fallback" => {}
+            "r" => w.run(t, k, base, url, mut b, mut after)
+            "hyperlink" => {
+                let to = blocks.web_address(target(w.rels, t.attr(k, "id")))
+                w.runs(t, k, base, to, mut b, mut after)
+            }
+            "fldSimple" => w.runs(t, k, base, link_in(t.attr(k, "instr")), mut b, mut after)
+            "oMath" => b.add(blocks.clean(formula(t, k)), 0, "")
+            "oMathPara" => b.add(blocks.clean(formula(t, k)), 0, "")
+            "sdt" => w.runs(t, t.kid(k, "sdtContent"), base, url, mut b, mut after)
+            _ => w.runs(t, k, base, url, mut b, mut after)
+        }
+    }
+}
+
+/// The address in a field such as `HYPERLINK "https://…"`.
+pub fn link_in(order: str) -> str {
+    let trimmed = order.trim()
+    if !trimmed.starts_with("HYPERLINK") { return "" }
+    let parts = trimmed.split("\"")
+    if parts.len() < 2 || parts[0].contains("\\l") { return "" }
+    blocks.web_address(if parts[1].contains(":") { parts[1].clone() } else { "" })
+}
+
+priv fn Word.run(mut w: Word, t: Tree, n: u64, base: u32, url: str, mut b: blocks.Block, mut after: Vec<u64>) {
+    let props = t.kid(n, "rPr")
+    if props != 0 && is_on(t, props, "vanish") { return }
+    let mark = base | mark_of(t, props)
+    if props != 0 {
+        // A switch that is off undoes what the style says.
+        if t.kid(props, "b") != 0 && !is_on(t, props, "b") { mark &= ~blocks.BOLD }
+        if t.kid(props, "i") != 0 && !is_on(t, props, "i") { mark &= ~blocks.ITALIC }
+        let style = t.kid(props, "rStyle")
+        if style != 0 { for i in w.chain(t.attr(style, "val")) {
+            mark |= w.looks[i].mark
+            if w.looks[i].name.contains("code") || w.looks[i].name.contains("verbatim") { mark |= blocks.CODE }
+        } }
+    }
+    if !(b.kind is .Text) && !(b.kind is .Bullet) && !(b.kind is .Number) && !(b.kind is .Quote) { mark &= ~blocks.BOLD }
+    let to = if url.is_empty() { w.url.clone() } else { url.clone() }
+    for k in t.nodes[n].kids {
+        match t.nodes[k].name {
+            "t" => { if w.field == 0 { b.add(blocks.clean(t.words(k).replace("\n", " ")), mark, to) } }
+            "tab" => { if w.field == 0 { b.add(if b.kind is .Code { "    " } else { " " }, mark, to) } }
+            "noBreakHyphen" => b.add("-", mark, to)
+            "br" => { if t.attr(k, "type").is_empty() || t.attr(k, "type") == "textWrapping" { b.add("\n", 0, "") } }
+            "cr" => b.add("\n", 0, "")
+            "sym" => b.add("•", mark, to)
+            "instrText" => { if w.field > 0 { w.order.push(t.words(k)) } }
+            "fldChar" => match t.attr(k, "fldCharType") {
+                "begin" => { w.field += 1; w.order = "" }
+                "separate" => { if w.field > 0 { w.field -= 1 }; w.url = link_in(w.order); w.order = "" }
+                "end" => { w.url = ""; if !w.order.is_empty() && w.field > 0 { w.field -= 1; w.order = "" } }
+                _ => {}
+            }
+            "footnoteReference" => w.note(t.attr(k, "id"), true, mut b)
+            "endnoteReference" => w.note(t.attr(k, "id"), false, mut b)
+            "drawing" => w.art(t, k, mut after)
+            "pict" => w.art(t, k, mut after)
+            "object" => w.art(t, k, mut after)
+            "AlternateContent" => w.art(t, k, mut after)
+            _ => {}
+        }
+    }
+}
+
+priv fn Word.note(mut w: Word, id: str, foot: bool, mut b: blocks.Block) {
+    // A note that asks for a note, or for itself.
+    if w.noting { return }
+    w.noting = true
+    defer { w.noting = false }
+    w.asked += 1
+    let mark = "[${w.asked}]"
+    b.add(mark, 0, "")
+    let t = if foot { w.notes.clone() } else { w.ends.clone() }
+    for f in t.all(0, if foot { "footnote" } else { "endnote" }) {
+        if t.attr(f, "id") != id { continue }
+        let old = std.mem.replace(mut w.doc.blocks, [])
+        w.walk(t, f)
+        let text = blocks.Block.new(.Text, "$mark ")
+        let left: Vec<blocks.Block> = []
+        text.append(cell_of(w.doc.blocks, mut left))
+        w.doc.blocks = move old
+        w.doc.notes.push(move text)
+    }
+}
+
+/// The pictures and boxes of text in a drawing.
+priv fn Word.art(mut w: Word, t: Tree, n: u64, mut after: Vec<u64>) {
+    for k in t.nodes[n].kids {
+        let name = t.nodes[k].name
+        if name == "Fallback" { continue }
+        if name == "txbxContent" { after.push(k); continue }
+        let id = if name == "blip" { t.attr(k, "embed") } else if name == "imagedata" { t.attr(k, "id") } else { "" }
+        if !id.is_empty() {
+            let bytes = part(w.archive, target(w.rels, id))
+            let about = t.find(n, "docPr")
+            let caption = if about == 0 { "" } else { t.attr(about, "descr") }
+            if !bytes.is_empty() { let b = w.doc.picture(move bytes, caption); w.doc.blocks.push(move b) }
+        }
+        w.art(t, k, mut after)
+    }
+}
+
+priv fn Word.table(mut w: Word, t: Tree, n: u64) {
+    let rows: Vec<Vec<blocks.Block>> = []
+    let left: Vec<blocks.Block> = []
+    let trs = t.all(n, "tr")
+    // One cell around everything is a frame, not a table.
+    if trs.len() == 1 && t.all(trs[0], "tc").len() == 1 { w.walk(t, t.all(trs[0], "tc")[0]); return }
+    for r in trs {
+        let row: Vec<blocks.Block> = []
+        let rp = t.kid(r, "trPr")
+        if rp != 0 { for _ in 0..std.num.min(whole(t.attr(t.kid(rp, "gridBefore"), "val")), blocks.MOST_COLUMNS) { row.push(blocks.Block {}) } }
+        for c in t.all(r, "tc") {
+            let props = t.kid(c, "tcPr")
+            let merge = if props == 0 { 0 } else { t.kid(props, "vMerge") }
+            let old = std.mem.replace(mut w.doc.blocks, [])
+            if merge == 0 || t.attr(merge, "val") == "restart" { w.walk(t, c) }
+            let inside = std.mem.replace(mut w.doc.blocks, move old)
+            row.push(cell_of(inside, mut left))
+            let span = if props == 0 { 1 } else { whole(t.attr(t.kid(props, "gridSpan"), "val")) }
+            for _ in 1..std.num.clamp(span, 1, blocks.MOST_COLUMNS) { row.push(blocks.Block {}) }
+        }
+        rows.push(move row)
+    }
+    w.doc.table(move rows)
+    for b in left { w.doc.blocks.push(b.clone()) }
+}

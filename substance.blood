@@ -1,0 +1,465 @@
+/// Talks to Substance: signs in through the browser, and sends pages as private documents or as
+/// articles. It uses the same addresses as Substance's R package. Runs on a worker of its own;
+/// `desk.blood` is the side of the window.
+namespace blocks
+
+const SUBSTANCE: str = "https://api.substance.page"
+const SCOPES: str = "documents:read documents:write publish"
+const SUB_CHAIN: str = "Blocks: Substance sign-in"
+const SUB_ACCOUNT: str = "substance"
+/// How long the browser may take, in ms.
+const PATIENCE: i64 = 600_000
+
+/// A sign-in. It is kept in the macOS keychain and nowhere else.
+@derive(std.Json)
+pub struct Login {
+    pub server: str
+    pub client: str
+    pub access: str
+    pub refresh: str
+    /// When `access` stops working, in ms since 1970.
+    pub expires: i64
+    pub token_url: str
+    pub revoke_url: str
+}
+
+/// A page to send. An empty `doc` makes a new document.
+pub struct Parcel {
+    pub file: str
+    pub paper: Paper
+    /// The folder with the pages.
+    pub dir: str
+    pub doc: str
+    pub publish: bool
+    /// Whether changes that were made in Substance may be replaced.
+    pub overwrite: bool
+}
+
+pub enum Errand {
+    Connect { server: str }
+    Send { login: Login, parcel: Parcel }
+    Leave { login: Login }
+}
+
+pub enum Word {
+    /// The page to show in the browser.
+    Browse { url: str }
+    /// A new sign-in, or new keys of the one there is. The old ones don't work any more.
+    Login { login: Login }
+    Connected
+    Stopped
+    Failed { why: str }
+    SignedOut
+    /// The document was changed in Substance since the page was last sent.
+    Conflict
+    /// The document is gone, or belongs to somebody else.
+    Gone
+    MayNotPublish { why: str, place: str }
+    Sent { file: str, sent: Sent, note: str }
+}
+
+pub enum Trouble { Stopped, SignedOut, Said { why: str } }
+
+const NO_LINE: str = "Couldn't reach Substance. Check the internet connection."
+
+// --- Requests ---------------------------------------------------------------
+
+pub enum Load { None, Text { kind: str, text: str }, File { kind: str, path: str } }
+
+/// Settings for curl. They go to its standard input, so a key is never on a command line or on disk.
+pub fn fetch_config(url: str, token: str, load: Load) -> str {
+    let out = "url = ${curl_quote(url)}\n"
+    if !token.is_empty() { out.push("header = ${curl_quote("Authorization: Bearer $token")}\n") }
+    match load {
+        .None => {}
+        .Text { kind, text } => out.push("header = ${curl_quote("Content-Type: $kind")}\ndata-raw = ${curl_quote(text)}\n")
+        .File { kind, path } => out.push("header = ${curl_quote("Content-Type: $kind")}\ndata-binary = ${curl_quote("@$path")}\n")
+    }
+    out.push("header = \"Expect:\"\nuser-agent = \"Blocks (Mac app)\"\nwrite-out = \"\\nstatus: %{http_code}\"\n")
+    // Only a test may go without encryption.
+    out.push(if url.starts_with("http://127.0.0.1:") { "proto = \"=http\"\n" } else { "proto = \"=https\"\n" })
+    out.push("silent\nconnect-timeout = 20\nmax-time = 180\n")
+    out
+}
+
+pub struct Answer { pub status: u64, pub body: str }
+
+pub fn answer_of(all: str) -> Answer {
+    let mark = "\nstatus: "
+    if all.len() < mark.len() + 3 { return Answer { status: 0, body: "" } }
+    let at = all.len() - 3 - mark.len()
+    if !all.is_char_boundary(at) || !all[at..all.len()].starts_with(mark) { return Answer { status: 0, body: "" } }
+    Answer { status: std.num.parse_u64(all[(all.len() - 3)..all.len()]) catch { _ => 0 }, body: all[0..at].clone() }
+}
+
+priv fn fetch(url: str, token: str, load: Load) -> Answer needs { std.sys.Process } {
+    let none = Answer { status: 0, body: "" }
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.args = ["-q", "-K", "-"]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { _ => return none }
+    let sent = true
+    child.write_all(fetch_config(url, token, load)) catch { _ => { sent = false } }
+    child.close_stdin()
+    let all = std.bytes.Bytes.new()
+    while sent && all.len() < 20_000_000 {
+        let ended = false
+        let n = child.read_stdout_within(mut all, 200_000_000) catch { e => { ended = !(e.kind is .TimedOut); 1 } }
+        if n == 0 || ended { break }
+    }
+    child.abort()
+    answer_of(all.to_str() catch { _ => return none })
+}
+
+/// One text in an answer; empty when it isn't there.
+pub fn text_in(json: str, name: str) -> str {
+    let c = std.json.Cursor.new(json)
+    (c.opt_str(name) catch { _ => return "" }) ?? ""
+}
+
+priv fn number_in(json: str, name: str) -> i64 {
+    let c = std.json.Cursor.new(json)
+    (c.opt_i64(name) catch { _ => return 0 }) ?? 0
+}
+
+/// A text one level down, such as the address of the article.
+pub fn text_under(json: str, outer: str, name: str) -> str {
+    let c = std.json.Cursor.new(json)
+    let inner = c.opt_field(outer) catch { _ => return "" }
+    let .Some(d) = inner else { return "" }
+    (d.opt_str(name) catch { _ => return "" }) ?? ""
+}
+
+priv fn texts_in(json: str, name: str) -> Vec<str> {
+    let c = std.json.Cursor.new(json)
+    let list = c.field(name) catch { _ => return [] }
+    list.decode<Vec<str>>() catch { _ => [] }
+}
+
+/// The sentence for an answer that isn't a success.
+priv fn said(a: Answer) -> str {
+    if a.status == 0 { return NO_LINE.clone() }
+    let more = text_in(a.body, "error_description")
+    let why = if more.is_empty() { text_in(a.body, "error") } else { more }
+    if why.is_empty() { "Substance answered with error ${a.status}. Try again in a minute." } else { why }
+}
+
+pub fn form(parts: [(str, str)]) -> str {
+    let out = ""
+    for (name, value) in parts {
+        if !out.is_empty() { out.push("&") }
+        out.push("$name=")
+        std.enc.push_percent(mut out, value, .Component)
+    }
+    out
+}
+
+priv fn post_form(url: str, parts: [(str, str)]) -> Answer needs { std.sys.Process } {
+    fetch(url, "", .Text { kind: "application/x-www-form-urlencoded", text: form(parts) })
+}
+
+// --- Signing in ---------------------------------------------------------------
+
+priv fn random_name() -> str needs { std.sys.Random } fails { Trouble } {
+    let bytes = std.sys.Random.bytes(32) catch { _ => fail .Said { why: "This Mac gave no random numbers." } }
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+/// What goes ahead of the secret, so that only this app can use the code from the browser (RFC 7636).
+pub fn challenge_of(secret: str) -> str { std.enc.base64_str(std.crypto.sha256(secret), .UrlNoPad) }
+
+pub enum Back { Code { code: str }, Refused, Other }
+
+/// Reads the first line of a request from the browser. Only one with our own `state` counts.
+pub fn back_of(line: str, state: str, server: str) -> Back {
+    let words = line.split(" ")
+    if words.len() < 2 || words[0] != "GET" || !words[1].starts_with("/?") { return .Other }
+    let (code, seen, error, from) = ("", "", "", "")
+    let asked = words[1][2..words[1].len()].clone()
+    for part in asked.split("&") {
+        let at = part.find("=") catch { _ => continue }
+        let value = ""
+        std.enc.push_percent_decode_form(mut value, part[(at + 1)..part.len()]) catch { _ => return .Other }
+        match part[0..at] {
+            "code" => { code = move value }
+            "state" => { seen = move value }
+            "error" => { error = move value }
+            "iss" => { from = move value }
+            _ => {}
+        }
+    }
+    if seen != state || (!from.is_empty() && from != server) { return .Other }
+    if !error.is_empty() { return .Refused }
+    if code.is_empty() { .Other } else { .Code { code: move code } }
+}
+
+priv fn reply_page(status: str, words: str) -> str {
+    let page = "<!doctype html><meta charset=utf-8><title>Blocks</title><body style=\"font:17px -apple-system,sans-serif;color:#37352f;display:grid;place-items:center;height:90vh;margin:0\"><p>$words</p>"
+    "HTTP/1.1 $status\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${page.len()}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n$page"
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
+
+/// The first line of what the browser asks, or an empty one when it says nothing for a while.
+priv fn first_line(fd: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } {
+    let got = std.bytes.Bytes.new()
+    let until = now_ms() + 3000
+    while now_ms() < until && got.len() < 16000 {
+        let wait = false
+        let n = std.sys.Net.recv_upto(fd, mut got, 4096) catch { e => { if !(e.kind is .WouldBlock) { return "" }; wait = true; 1 } }
+        if n == 0 { break }
+        if wait { std.time.sleep(std.time.millis(10)); continue }
+        let bytes = got.view_of()
+        for i in 0..bytes.len { if i >= 3 && bytes[i] == '\n' && bytes[i - 1] == '\r' && bytes[i - 2] == '\n' {
+            let text = got.to_str() catch { _ => return "" }
+            return text[0..(text.find("\r") catch { _ => 0 })].clone()
+        } }
+    }
+    ""
+}
+
+/// Waits until the browser comes back with a code.
+priv fn wait_for_code(listener: std.os.Fd, state: str, server: str, stop: std.sync.Channel<u64>) -> str needs { std.sys.Net, std.sys.Clock } fails { Trouble } {
+    let until = now_ms() + PATIENCE
+    while now_ms() < until {
+        if stop.try_recv().ok() is .Some(_) { fail .Stopped }
+        let came: Option<std.os.Fd> = try std.sys.Net.accept_nonblocking(listener)
+        let .Some(fd) = move came else { std.time.sleep(std.time.millis(40)); continue }
+        let back = back_of(first_line(fd), state, server)
+        let page = match back {
+            .Code { .. } => reply_page("200 OK", "Blocks is connected to Substance. You can close this tab and go back to Blocks.")
+            .Refused => reply_page("200 OK", "Blocks wasn't connected. You can close this tab.")
+            .Other => reply_page("404 Not Found", "There is nothing here.")
+        }
+        std.sys.Net.set_nonblocking(fd, false) catch { _ => {} }
+        std.sys.Net.send(fd, std.bytes.of_str(page)) catch { _ => {} }
+        std.sys.Net.shutdown_write(fd) catch { _ => {} }
+        std.sys.Net.close_quiet(move fd)
+        match move back {
+            .Code { code } => return code
+            .Refused => fail .Said { why: "Blocks wasn't allowed to connect. Press Connect to try again." }
+            .Other => {}
+        }
+    }
+    fail .Said { why: "The browser took too long. Press Connect to try again." }
+}
+
+priv fn login_from(a: Answer, old: Login) -> Login needs { std.sys.Clock } fails { Trouble } {
+    let access = text_in(a.body, "access_token")
+    if a.status == 0 || a.status >= 500 || a.status == 429 { fail .Said { why: said(a) } }
+    if a.status != 200 || access.is_empty() { fail .SignedOut }
+    let next = old.clone()
+    next.access = move access
+    let refresh = text_in(a.body, "refresh_token")
+    if !refresh.is_empty() { next.refresh = move refresh }
+    let lasts = number_in(a.body, "expires_in")
+    next.expires = now_ms() + (if lasts > 0 { std.num.min(lasts, 86400) } else { 3600 }) * 1000
+    next
+}
+
+priv fn connect(server: str, news: std.sync.Channel<Word>, stop: std.sync.Channel<u64>) -> Login needs { std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock } fails { Trouble } {
+    let about = fetch("$server/.well-known/oauth-authorization-server", "", .None)
+    if about.status != 200 { fail .Said { why: said(about) } }
+    let (register, authorize, token_url, revoke_url) = (text_in(about.body, "registration_endpoint"), text_in(about.body, "authorization_endpoint"), text_in(about.body, "token_endpoint"), text_in(about.body, "revocation_endpoint"))
+    // Nothing secret goes to any other address than the one we asked.
+    for url in [register.clone(), authorize.clone(), token_url.clone(), revoke_url.clone()] { if !url.starts_with("$server/") { fail .Said { why: "Substance gave an address that isn't its own." } } }
+    let no_port: Trouble = .Said { why: "Couldn't wait for the browser on this Mac." }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { _ => fail no_port }
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true) catch { _ => fail no_port }
+    let port = std.sys.Net.local_port(listener) catch { _ => fail no_port }
+    let back = "http://localhost:$port/"
+    let made = fetch(register, "", .Text { kind: "application/json", text: "{\"client_name\":\"Blocks\",\"redirect_uris\":[${std.json.encode(back)}],\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\"}" })
+    let client = text_in(made.body, "client_id")
+    if client.is_empty() { fail .Said { why: said(made) } }
+    let secret = random_name()?
+    let state = random_name()?
+    let ask = form([("response_type", "code"), ("client_id", client.clone()), ("redirect_uri", back.clone()), ("scope", SCOPES.clone()), ("state", state.clone())
+        ("code_challenge", challenge_of(secret)), ("code_challenge_method", "S256"), ("resource", "$server/mcp")])
+    let _ = news.send(.Browse { url: "$authorize?$ask" })
+    let code = wait_for_code(listener, state, server, stop)?
+    let got = post_form(token_url, [("grant_type", "authorization_code"), ("code", move code), ("redirect_uri", move back), ("client_id", client.clone()), ("code_verifier", move secret), ("resource", "$server/mcp")])
+    let fresh = Login { server: server.clone(), client: move client, access: "", refresh: "", expires: 0, token_url: move token_url, revoke_url: move revoke_url }
+    login_from(got, fresh)?
+}
+
+/// A sign-in that still works for a while. The new keys go to the window at once, to be kept.
+priv fn renewed(login: Login, force: bool, news: std.sync.Channel<Word>) -> Login needs { std.sys.Process, std.sys.Clock } fails { Trouble } {
+    if !force && login.expires > now_ms() + 120_000 { return login.clone() }
+    if login.refresh.is_empty() { fail .SignedOut }
+    let a = post_form(login.token_url, [("grant_type", "refresh_token"), ("refresh_token", login.refresh.clone()), ("client_id", login.client.clone()), ("resource", "${login.server}/mcp")])
+    let next = login_from(a, login)?
+    let _ = news.send(.Login { login: next.clone() })
+    next
+}
+
+// --- Sending --------------------------------------------------------------------
+
+/// What Substance is asked before anything is sent.
+pub fn target_body(p: Parcel) -> str { "{\"documentId\":${if p.doc.is_empty() { "null" } else { std.json.encode(p.doc) }},\"publish\":${p.publish}}" }
+
+/// The end of the article's address comes from this name, when it is published for the first time.
+pub fn file_name(title: str) -> str {
+    let out = ""
+    for c in title.chars() {
+        if c == '/' || c == '\\' || c == '.' || c == ':' || c == '"' || c <= 32 { if !out.ends_with(" ") { out.push(" ") } }
+        else { std.text.push_scalar(mut out, c) }
+        if out.len() > 80 { break }
+    }
+    let name = out.trim()
+    if name.is_empty() { "untitled.qmd" } else { "$name.qmd" }
+}
+
+pub fn document_body(p: Parcel, ids: [str]) -> str {
+    let images = ""
+    let files = ""
+    for i in 0..ids.len {
+        if i > 0 { images.push(","); files.push(",") }
+        images.push("[${std.json.encode("images/${p.paper.pictures[i]}")},$i]")
+        files.push(std.json.encode(ids[i]))
+    }
+    "{\"fileName\":${std.json.encode(file_name(p.paper.title))},\"source\":${std.json.encode(p.paper.source)},\"texts\":[],\"images\":[$images],\"files\":[$files],\"chunks\":[],\"values\":[],\"variants\":[],\"data\":[],\"readersRun\":false,\"documentId\":${if p.doc.is_empty() { "null" } else { std.json.encode(p.doc) }},\"publish\":${p.publish},\"overwrite\":${p.overwrite}}"
+}
+
+/// The kind of a picture file by its name, or an empty text when Substance doesn't take it.
+pub fn picture_kind(name: str) -> str {
+    if name.ends_with(".png") { "image/png" } else if name.ends_with(".jpg") || name.ends_with(".jpeg") { "image/jpeg" }
+    else if name.ends_with(".gif") { "image/gif" } else if name.ends_with(".webp") { "image/webp" } else { "" }
+}
+
+/// Uploads one picture and answers its id. One of another kind, or a very large one, goes as a copy.
+priv fn upload(login: Login, dir: str, name: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Trouble } {
+    let path = "$dir/images/$name"
+    let kind = picture_kind(name)
+    let bytes = std.sys.Fs.read(path) catch { _ => fail .Said { why: "A picture on this page is missing on this Mac. Nothing was sent." } }
+    let copy = ""
+    if kind.is_empty() || bytes.len() > 9_500_000 {
+        copy = "$dir/images/.sending.jpg"
+        let size = size_of(bytes) ?? (2600, 2600)
+        let longest = std.num.min(std.num.max(size.0, size.1), 2600)
+        let cmd = std.sys.command("/usr/bin/sips")
+        cmd.args = ["-s", "format", "jpeg", "-s", "formatOptions", "85", "-Z", "$longest", path.clone(), "--out", copy.clone()]
+        let _done = std.sys.Process.run(cmd) catch { _ => fail .Said { why: "A picture on this page couldn't be made ready. Nothing was sent." } }
+    }
+    let a = if copy.is_empty() { fetch("${login.server}/r/upload", login.access, .File { kind: move kind, path: move path }) }
+        else { fetch("${login.server}/r/upload", login.access, .File { kind: "image/jpeg", path: copy.clone() }) }
+    if !copy.is_empty() { std.sys.Fs.remove(copy) catch { _ => {} } }
+    if a.status == 401 { fail .SignedOut }
+    let id = text_in(a.body, "id")
+    if a.status != 200 || id.is_empty() { fail .Said { why: said(a) } }
+    id
+}
+
+/// What identifies the text that was sent.
+pub fn print_of(p: Paper) -> str { std.enc.hex_str(std.crypto.sha256(p.source)) }
+
+priv fn send(first: Login, p: Parcel, news: std.sync.Channel<Word>) -> Word needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let login = renewed(first, false, news)?
+    let json: str = "application/json"
+    let at = "${login.server}/r/target"
+    let seen = fetch(at, login.access, .Text { kind: json.clone(), text: target_body(p) })
+    if seen.status == 401 {
+        login = renewed(login, true, news)?
+        seen = fetch(at, login.access, .Text { kind: json.clone(), text: target_body(p) })
+        if seen.status == 401 { fail .SignedOut }
+    }
+    if seen.status != 200 { fail .Said { why: said(seen) } }
+    match text_in(seen.body, "state") {
+        "missing" => return .Gone
+        "edited" => { if !p.overwrite { return .Conflict } }
+        "github" => fail .Said { why: "The text of this document comes from GitHub, so it can't be changed from here." }
+        _ => {}
+    }
+    let problem = text_under(seen.body, "problem", "problem")
+    if !problem.is_empty() {
+        // Nothing has been sent yet.
+        if problem.contains("may not publish") { return .MayNotPublish { why: "Substance doesn't let Blocks publish for you yet. Allow it in Substance's settings, under AI and then Permissions, and try again. Nothing was sent.", place: "settings#ai/permissions" } }
+        return .MayNotPublish { why: move problem, place: if problem.contains("#publishing") { "settings#publishing" } else { "settings" } }
+    }
+    let ids: Vec<str> = []
+    for name in p.paper.pictures { ids.push(upload(login, p.dir, name)?) }
+    let made = fetch("${login.server}/r/documents", login.access, .Text { kind: json.clone(), text: document_body(p, ids) })
+    if made.status == 401 { fail .SignedOut }
+    if made.status == 0 { fail .Said { why: "The connection was lost while sending. Look in Substance whether the page arrived before you send it again." } }
+    let doc = text_in(made.body, "documentId")
+    if made.status != 200 || doc.is_empty() {
+        // Somebody changed it after we asked.
+        let why = said(made)
+        if !p.overwrite && why.contains("was changed in Substance") { return .Conflict }
+        fail .Said { why: move why }
+    }
+    let sent = Sent { server: login.server.clone(), doc: move doc, url: text_in(made.body, "url"), article: text_under(made.body, "article", "url"), print: print_of(p.paper), article_print: "" }
+    let missed = text_in(made.body, "notPublished")
+    if p.publish && missed.is_empty() && !sent.article.is_empty() { sent.article_print = sent.print.clone() }
+    let note = if !missed.is_empty() { "The document was saved, but not published. $missed" } else { std.text.join(texts_in(made.body, "notes"), " ") }
+    .Sent { file: p.file.clone(), sent: move sent, note: move note }
+}
+
+priv fn run_errand(e: Errand, news: std.sync.Channel<Word>, stop: std.sync.Channel<u64>) -> Word needs { std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Fs } {
+    try {
+        match e {
+            .Connect { server } => {
+                while stop.try_recv().ok() is .Some(_) {}
+                let login = connect(server, news, stop)?
+                let _ = news.send(.Login { login: move login })
+                .Connected
+            }
+            .Send { login, parcel } => send(login, parcel, news)?
+            .Leave { login } => {
+                let _ = post_form(login.revoke_url, [("token", if login.refresh.is_empty() { login.access.clone() } else { login.refresh.clone() }), ("client_id", login.client.clone())])
+                .Stopped
+            }
+        }
+    } catch {
+        Trouble.Stopped => .Stopped
+        Trouble.SignedOut => .SignedOut
+        Trouble.Said { why } => .Failed { why: why.clone() }
+    }
+}
+
+priv fn errands(todo: std.sync.Channel<Errand>, news: std.sync.Channel<Word>, stop: std.sync.Channel<u64>) needs { std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Fs } {
+    while true {
+        let e = todo.recv() catch { _ => return }
+        let last = run_errand(e, news, stop)
+        let _ = news.send(move last)
+    }
+}
+
+/// Runs `body` with a worker that talks to Substance.
+@inline
+pub fn with_substance(body: |std.sync.Channel<Errand>, std.sync.Channel<Word>, std.sync.Channel<u64>| -> ()) needs { std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let todo = std.sync.Channel.unbounded<Errand>()
+    let news = std.sync.Channel.unbounded<Word>()
+    let stop = std.sync.Channel.unbounded<u64>()
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        tasks.push_linear(fork { errands(todo, news, stop) })
+        body(todo, news, stop)
+        std.sync.Channel.close(todo)
+        tasks.drain_with { move task => task.join_ok() }
+    }
+    std.sync.Channel.release(move todo)
+    std.sync.Channel.release(move news)
+    std.sync.Channel.release(move stop)
+}
+
+/// The address of the service. A test gives its own in `BLOCKS_SUBSTANCE_URL`.
+pub fn substance_server() -> str needs { std.sys.Env } {
+    let other = std.os.env("BLOCKS_SUBSTANCE_URL") catch { _ => "" }
+    if other.starts_with("http://127.0.0.1:") { other } else { SUBSTANCE.clone() }
+}
+
+/// The sign-in in the keychain.
+pub fn kept_login() -> Option<Login> needs { ui.desktop.CredentialHost } {
+    let raw = ui.desktop.CredentialHost.get(SUB_CHAIN, SUB_ACCOUNT) catch { _ => return .None }
+    let text = std.text.from_utf8(raw) catch { _ => return .None }
+    let login: Login = std.json.decode<Login>(text) catch { _ => return .None }
+    if login.server == SUBSTANCE { .Some(move login) } else { .None }
+}
+
+pub fn keep_login(login: Login) -> bool needs { ui.desktop.CredentialHost } {
+    let ok = true
+    ui.desktop.CredentialHost.set(SUB_CHAIN, SUB_ACCOUNT, std.json.encode(login)) catch { _ => { ok = false } }
+    ok
+}
+
+pub fn forget_login() needs { ui.desktop.CredentialHost } { ui.desktop.CredentialHost.delete(SUB_CHAIN, SUB_ACCOUNT) catch { _ => {} } }

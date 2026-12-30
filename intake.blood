@@ -1,0 +1,76 @@
+/// Making pages of documents.
+namespace blocks
+
+/// Keeps the pictures of a document that was read, and answers its blocks and how many pictures
+/// can't be shown. `beside` is the folder the document is in.
+pub fn keep_pictures(move doc: importer.Doc, dir: str, beside: str) -> (Vec<Block>, u64) needs { std.sys.Fs } {
+    let out: Vec<Block> = []
+    let lost: u64 = 0
+    for b in doc.blocks {
+        if !(b.kind is .Image) { out.push(b.clone()); continue }
+        let kept: Option<Block> = .None
+        if b.src.starts_with("#") {
+            let i = importer.whole(b.src[1..b.src.len()])
+            if i < doc.pictures.len() { kept = keep_picture(dir, doc.pictures[i], b.text) }
+        } else if !b.src.starts_with("/") && !b.src.contains("..") && !b.src.contains(":") && !b.src.is_empty() {
+            // Only files in the document's own folder or below.
+            if read_file("$beside/${b.src}") is .Some(bytes) { kept = keep_picture(dir, bytes, b.text) }
+        }
+        if kept is .Some(k) { out.push(k.clone()) } else {
+            lost += 1
+            let words = b.clone()
+            words.become(.Text)
+            if !words.text.trim().is_empty() { out.push(move words) }
+        }
+    }
+    (move out, lost)
+}
+
+priv fn split_path(path: str) -> (str, str) {
+    let parts = path.split("/")
+    let name = (try parts.pop()).ok() ?? ""
+    (std.text.join(parts, "/"), move name)
+}
+
+/// Makes a page of the document at `path`. Answers what to tell about it.
+pub fn State.import_file(mut s: State, path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let (folder, name) = split_path(path)
+    let .Some(bytes) = read_file(path) else { return "Couldn't open $name" }
+    let doc = importer.read(bytes, name) catch { e => return "Couldn't import $name: ${e.words()}" }
+    let title = doc.title.clone()
+    let (blocks, lost) = keep_pictures(move doc, s.dir, folder)
+    if blocks.is_empty() { return "There is no text in $name" }
+    blocks.insert(0, Block.new(.Title, title)) catch { _ => {} }
+    s.add_page_of(move blocks)
+    if lost == 0 { "Imported $name" } else if lost == 1 { "Imported $name, but one picture can't be shown" } else { "Imported $name, but $lost pictures can't be shown" }
+}
+
+/// Asks for documents and makes a page of each. The last one is shown.
+pub fn State.pick_docs(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Ruler, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let files = ask_files("Import documents", importer.ENDINGS, true)
+    if !files.is_empty() && s.can_leave() {
+        let said: Vec<str> = []
+        let bad = ""
+        for f in files { let one = s.import_file(f); if !one.starts_with("Imported") { bad = one.clone() }; said.push(one) }
+        s.note = if !bad.is_empty() { bad } else if said.len() == 1 { said[0].clone() } else { "Imported ${said.len()} documents" }
+    }
+    s.layout()
+    cmds.focus(page_id())
+}
+
+/// `--to-markdown FILE [FOLDER]`: writes a document as Markdown, and its pictures into `FOLDER/images`.
+pub fn convert(words: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let (folder, name) = split_path(words[1])
+    let .Some(bytes) = read_file(words[1]) else { std.sys.Stdio.eprintln("Couldn't open $name"); return 1 }
+    let doc = importer.read(bytes, name) catch { e => { std.sys.Stdio.eprintln("Couldn't read $name: ${e.words()}"); return 1 } }
+    let blocks: Vec<Block> = [Block.new(.Title, doc.title)]
+    if words.len > 2 {
+        let (rest, lost) = keep_pictures(move doc, words[2], if folder.is_empty() { "." } else { folder })
+        for b in rest { blocks.push(b.clone()) }
+        if lost > 0 { std.sys.Stdio.eprintln("$lost pictures left out") }
+    } else {
+        for b in doc.blocks { blocks.push(b.clone()) }
+    }
+    std.sys.Stdio.write_out("${to_md(blocks)}\n") catch { _ => return 1 }
+    0
+}
