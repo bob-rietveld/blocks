@@ -35,7 +35,7 @@ A table is one block: its text has `table.CELL` between cells and `table.ROW_END
 Blocks sends pages to Substance (https://substance.page), whose code is in the GitHub repository bob-rietveld/substance.
 It uses the addresses made for the R package substancer: `/r/target`, `/r/upload` and `/r/documents` on
 https://api.substance.page (`convex/fromR.ts` there), after an OAuth sign-in in the browser with a code that comes back to a
-port on this Mac. Nothing in Substance had to change.
+port on this Mac. This is the old way, for a Substance without the addresses under "Keeping up with documents".
 
 - `qmd.blood` writes a page as Quarto Markdown. Substance looks for `@`, `$`, backticks and braces before it looks at
   escapes, so those are written by number, such as `&#64;`. `blocks --to-quarto PAGE.json` shows what is sent. Check changes
@@ -49,7 +49,35 @@ port on this Mac. Nothing in Substance had to change.
 `BLOCKS_SUBSTANCE_URL=http://127.0.0.1:PORT` replaces Substance with a local stand-in. Then the keychain is left alone and
 curl plays the browser. Never test against a real account without asking its owner.
 
-Not there yet: bringing documents from Substance back into Blocks.
+### Keeping up with documents
+
+Blocks reads and changes the documents of Substance themselves, through `/blocks/documents`, `version`, `read`, `file`,
+`save` and `publish` (`convex/fromBlocks.ts` in Substance). When those answer 404 without an `error`, Substance is too old
+and pages go the old way.
+
+- `node.blood` turns Substance's JSON of a block into `Block`s and back. What Blocks doesn't know is kept word for word
+  (`Kind.Other`), and reading and writing a block gives the same JSON, or it would be sent as a change.
+- `sync.blood` compares and merges, without a window: `changes_of` is what to send, `merged` brings in what came, `adopt`
+  takes over what Substance made of a save. A `Base` is the document as Substance last gave it, kept in `substance/` beside
+  the pages.
+- `syncdesk.blood` decides when: `beat` runs about once a second, `flush` saves, `send_rest` saves before a page closes or
+  the app quits. One chore goes at a time. `clean` is the last edit that is in Substance.
+- A block changed on both sides gets `clash` 1 (ours), and 2 (theirs) right after it; 3 is ours where theirs was deleted.
+  Blocks with a clash are never sent.
+- Every block needs an `id`: `tidy` gives them out. Without one a save would add the block again.
+- Opening a page may never change it. Compare the stand-in's log: no `save` after a `read`.
+
+To test, answer the `/blocks` addresses from a small local server and set `BLOCKS_SUBSTANCE_URL`.
+
+## The other blocks
+
+- `things.blood` has what is neither text nor R: equations, diagrams, notes, tabs, columns, controls and references, and
+  how each is numbered and laid out. `forms.blood` is the panel with their settings.
+- `drawer.blood` draws equations and diagrams in a hidden web view, started as `blocks --draw-engine FOLDER`, with MathJax
+  and mermaid. Both are fetched once at a fixed version, and used only when their SHA-256 is the one written there. The
+  pictures are kept, so that a page shows at once the next time.
+- Values of R in the text and of controls run by themselves only after an edit here. Code that came from Substance waits
+  until the person runs it.
 
 ## R
 

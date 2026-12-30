@@ -1,6 +1,6 @@
 Package {
     name: "blocks"
-    version: "0.5.0"
+    version: "0.6.0"
     entry: "blocks.main"
     ffi: Ffi {
         // For the hidden web view that runs R; see engine.blood.

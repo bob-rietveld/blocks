@@ -34,11 +34,40 @@ pub const CELL_PAD: f32 = 10.0
 const CELL_PAD_Y: f32 = 7.0
 
 @derive(Copy, Eq, Show)
-pub struct Line { pub block: u64, pub start: u64, pub end: u64, pub x: f32, pub y: f32, pub h: f32, pub cell: u64 = 0 }
+pub struct Line {
+    pub block: u64, pub start: u64, pub end: u64, pub x: f32, pub y: f32, pub h: f32, pub cell: u64 = 0
+    /// How much higher than usual the line is, for what stands in it.
+    pub up: f32 = 0.0
+}
 
 /// One block's space on the page. `x` is where its text starts.
 @derive(Copy, Eq, Show)
-pub struct Spot { pub x: f32, pub y: f32, pub h: f32, pub first: u64, pub lines: u64, pub number: u64 }
+pub struct Spot {
+    pub x: f32, pub y: f32, pub h: f32, pub first: u64, pub lines: u64, pub number: u64
+    pub at: Room = Room {}
+}
+
+/// The room a block gets. `edge` is the left side of the column it is in, and the mouse is in that
+/// column between `from` and `until`.
+@derive(Copy, Eq, Show)
+pub struct Room { pub left: f32 = 0.0, pub wide: f32 = 0.0, pub edge: f32 = 0.0, pub from: f32 = -100000.0, pub until: f32 = 100000.0, pub set: bool = false }
+
+@derive(Copy, Eq)
+pub enum Shape { Fill, Word, Icon }
+
+/// Something drawn that isn't the block's own text: a panel, a label or a symbol.
+@derive(Eq)
+pub struct Deco {
+    pub block: u64, pub shape: Shape, pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub text: str = "", pub size: f32 = 13.0, pub face: u8 = 0
+    pub tint: Tint = .Ink, pub round: f32 = 0.0, pub edge: Option<Tint> = .None
+}
+
+/// Something in the page that can be clicked.
+@derive(Copy, Eq)
+pub enum Hit { Fold, Tab, Slide, Option { at: u64 }, Flip, Go, Settings, Mine, Theirs, Both, Drop }
+
+@derive(Copy, Eq)
+pub struct Knob { pub block: u64, pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub act: Hit }
 
 /// Where a table's cells are: the edges of its columns and rows, and each cell's first line.
 @derive(Eq)
@@ -59,6 +88,10 @@ pub struct Layout {
     pub shots: Vec<Shot> = []
     /// What R blocks gave, each under its code.
     pub under: Vec<Under> = []
+    /// What is drawn behind the text and over it, and what can be clicked.
+    pub back: Vec<Deco> = []
+    pub front: Vec<Deco> = []
+    pub knobs: Vec<Knob> = []
 }
 
 @derive(Copy)
@@ -70,6 +103,14 @@ pub fn Kind.look(k: Kind) -> Look {
         .H1 => Look { size: 27.0, face: ui.FACE_SEMIBOLD, line_h: 35.0, above: 26.0 }
         .H2 => Look { size: 21.0, face: ui.FACE_SEMIBOLD, line_h: 29.0, above: 20.0 }
         .H3 => Look { size: 17.5, face: ui.FACE_SEMIBOLD, line_h: 26.0, above: 14.0 }
+        .H4 => Look { size: 16.0, face: ui.FACE_SEMIBOLD, line_h: 25.0, above: 12.0 }
+        .H5 => Look { size: 15.5, face: ui.FACE_SEMIBOLD, line_h: 25.0, above: 10.0 }
+        .H6 => Look { size: 14.0, face: ui.FACE_SEMIBOLD, line_h: 23.0, above: 10.0 }
+        .Caption => Look { size: 13.5, face: ui.FACE_REGULAR, line_h: 21.0, above: 4.0 }
+        .Math => Look { size: 13.0, face: ui.FACE_MONO, line_h: 20.0, above: 8.0 + CODE_PAD }
+        .Diagram => Look { size: 13.0, face: ui.FACE_MONO, line_h: 20.0, above: 8.0 + CODE_PAD }
+        .Refs => Look { size: 13.0, face: ui.FACE_MONO, line_h: 20.0, above: 8.0 + CODE_PAD }
+        .Dash => Look { size: 13.0, face: ui.FACE_MONO, line_h: 20.0, above: 8.0 + CODE_PAD }
         .R => Look { size: 13.0, face: ui.FACE_MONO, line_h: 20.0, above: 8.0 + CODE_PAD + R_HEAD }
         .Code => Look { size: 13.0, face: ui.FACE_MONO, line_h: 20.0, above: 8.0 + CODE_PAD }
         .Divider => Look { size: 15.5, face: ui.FACE_REGULAR, line_h: 21.0, above: 4.0 }
@@ -90,6 +131,26 @@ pub fn font_of(kind: Kind, mark: u32) -> ui.Font {
     ui.Font.sized(look.size, face)
 }
 
+/// The font of a block's text; an opening of a page is larger than its kind says.
+pub fn Block.font(b: Block, mark: u32) -> ui.Font {
+    let f = font_of(b.kind, mark)
+    if b.kind is .Part && b.is_opening() { ui.Font.sized(f.size_pt + 4.0, f.face) } else { f }
+}
+
+priv fn Block.is_opening(b: Block) -> bool { b.attr("kind") == "opening" }
+
+/// How wide a thing in the text is. One without a picture is words with some room around them.
+pub fn art_width(b: Block, mark: u32) -> f32 needs { Ruler } {
+    let a = b.art(mark)
+    if !a.src.is_empty() { return a.w + 2.0 }
+    Ruler.width(if a.text.is_empty() { "?" } else { a.text.clone() }, art_font(b, mark, a)) + (if a.small { 2.0 } else { 8.0 })
+}
+
+pub fn art_font(b: Block, mark: u32, a: Art) -> ui.Font {
+    let f = b.font(mark & (BOLD | ITALIC))
+    if a.small { ui.Font.sized(f.size_pt * 0.7, f.face) } else { f }
+}
+
 /// The end of the run of one style that starts at `from`.
 pub fn run_end(b: Block, from: u64, to: u64) -> u64 {
     let i = from
@@ -102,19 +163,22 @@ pub fn span_width(b: Block, from: u64, to: u64) -> f32 needs { Ruler } {
     let i = from
     while i < to {
         let end = run_end(b, i, to)
-        w += Ruler.width(b.text[i..end].clone(), font_of(b.kind, b.marks[i]))
+        w += if b.is_object(i) { art_width(b, b.marks[i]) } else { Ruler.width(b.text[i..end].clone(), b.font(b.marks[i])) }
         i = end
     }
     w
 }
 
 /// Breaks a block's text into lines at most `room` wide.
-pub fn wrap(b: Block, from: u64, to: u64, room: f32) -> Vec<(u64, u64)> needs { Ruler } {
+pub fn wrap(b: Block, from: u64, to: u64, room: f32) -> Vec<(u64, u64)> needs { Ruler } { wrap_after(b, from, to, room, 0.0) }
+
+/// Like `wrap`, with something `lead` wide ahead of the first line.
+priv fn wrap_after(b: Block, from: u64, to: u64, room: f32, lead: f32) -> Vec<(u64, u64)> needs { Ruler } {
     let out: Vec<(u64, u64)> = []
     let text = b.text[0..to]
     let start = from
     let i = from
-    let used: f32 = 0.0
+    let used = lead
     while i < text.len() {
         if text.byte(i) == '\n' {
             out.push((start, i))
@@ -153,57 +217,445 @@ pub fn Layout.after(blocks: [Block], page_w: f32, old: [Under]) -> Layout needs 
     let w = std.num.max(std.num.min(COLUMN, page_w - GUTTER * 2.0), 120.0)
     let l = Layout { page_w, w, x: std.num.max((page_w - w) / 2.0, GUTTER) }
     let nums = numbers(blocks)
-    let y = BAR + 36.0
-    for i in 0..blocks.len {
-        let b = blocks[i]
-        let look = b.kind.look()
-        let pad = if b.kind.is_list() { STEP * (b.depth + 1).to_f32() } else if b.kind is .Quote { 18.0 } else if b.kind.is_code() { CODE_PAD } else { 0.0 }
-        let room = l.w - pad - (if b.kind.is_code() { CODE_PAD } else { 0.0 })
-        if i > 0 { y += look.above }
-        let first = l.lines.len()
-        let top = y
-        if b.kind is .Table { y = l.lay_table(b, i, y) }
-        else {
-            if b.kind is .Image {
-                let shot = l.shot_of(b, i, y)
-                y += shot.h + 6.0
-                l.shots.push(shot)
-            }
-            for (start, end) in wrap(b, 0, b.text.len(), room) {
-                l.lines.push(Line { block: i, start, end, x: l.x + pad, y, h: look.line_h })
-                y += look.line_h
-            }
-        }
-        let told = b.gave is .Some(g) && !(g.text.is_empty() && g.plots.is_empty())
-        if told && b.gave is .Some(g) {
-            y += CODE_PAD + 8.0
-            let u = lay_outcome(g, l.w, std.num.max(l.w, page_w - l.x - 24.0), old)
-            u.block = i
-            u.top = y
-            y += u.h
-            l.under.push(move u)
-        }
-        l.spots.push(Spot { x: l.x + pad, y: top, h: y - top, first, lines: l.lines.len() - first, number: nums[i] })
-        if told { y += 10.0 } else if b.kind.is_code() { y += CODE_PAD + 6.0 }
-        if b.kind is .Title { y += 12.0 }
-        if b.kind is .Table { y += 8.0 }
-    }
-    l.h = y
+    l.h = l.lay_range(blocks, nums, old, 0, blocks.len, Room { left: l.x, wide: w, edge: l.x }, BAR + 36.0)
     l
 }
 
+/// The space between columns, which has room for the handles.
+const GAP: f32 = 50.0
+
+/// Lays out blocks `from..to` from height `top` on, and answers where they end.
+priv fn Layout.lay_range(mut l: Layout, blocks: [Block], nums: [u64], old: [Under], from: u64, to: u64, f: Room, top: f32) -> f32 needs { Ruler } {
+    let y = top
+    let i = from
+    while i < to {
+        if !f.set && blocks[i].col is .Some(c) {
+            let end = i
+            while end < to && blocks[end].col is .Some(d) && d.list == c.list { end += 1 }
+            y = l.lay_columns(blocks, nums, old, i, end, f, y)
+            i = end
+            continue
+        }
+        if blocks[i].hid { l.lay_hidden(i, f, y); i += 1; continue }
+        let end = std.num.min(nest_end(blocks, i), to)
+        if i > 0 && blocks[i].depth == 0 { y = l.lay_choice(blocks, i, f, y) }
+        y = l.lay_nest(blocks, nums, old, i, end, f, y)
+        i = end
+    }
+    y
+}
+
+/// Something folded takes no room, but its text still has a place.
+priv fn Layout.lay_hidden(mut l: Layout, i: u64, f: Room, y: f32) {
+    l.spots.push(Spot { x: f.left, y, h: -3.0, first: l.lines.len(), lines: 1, number: 0, at: f })
+    l.lines.push(Line { block: i, start: 0, end: 0, x: f.left, y, h: 0.0 })
+}
+
+priv fn Layout.lay_columns(mut l: Layout, blocks: [Block], nums: [u64], old: [Under], from: u64, to: u64, f: Room, top: f32) -> f32 needs { Ruler } {
+    let parts: Vec<(u64, u64, f32)> = []
+    let sum: f32 = 0.0
+    let i = from
+    while i < to {
+        let end = i
+        while end < to && blocks[end].col == blocks[i].col { end += 1 }
+        let share: f32 = 1.0
+        if blocks[i].col is .Some(c) { share = std.num.clamp((std.num.parse_f64(c.width) catch { _ => 1.0 }).to_f32(), 0.1, 20.0) }
+        sum += share
+        parts.push((i, end, share))
+        i = end
+    }
+    let n = parts.len()
+    let room = std.num.max(f.wide - GAP * (n - 1).to_f32(), 40.0 * n.to_f32())
+    let low = top
+    let x = f.left
+    for k in 0..n {
+        let (a, z, share) = parts[k]
+        let wide = room * share / sum
+        let g = Room { left: x, wide, edge: x, from: if k == 0 { -100000.0 } else { x - GAP }, until: if k + 1 == n { 100000.0 } else { x + wide }, set: true }
+        low = std.num.max(low, l.lay_range(blocks, nums, old, a, z, g, top))
+        x += wide + GAP
+    }
+    low + 4.0
+}
+
+/// Over a block that waits for a choice: what happened to it, and the buttons.
+priv fn Layout.lay_choice(mut l: Layout, blocks: [Block], i: u64, f: Room, y: f32) -> f32 needs { Ruler } {
+    let c = blocks[i].clash
+    if c == 0 { return y }
+    let (say, acts): (str, Vec<(str, Hit)>) = match c {
+        1 => ("Changed on this Mac", [("Keep mine", .Mine), ("Keep both", .Both)])
+        2 => ("Changed in Substance", [("Use this one", .Theirs)])
+        _ => ("Changed here, but deleted in Substance", [("Keep it", .Mine), ("Delete", .Drop)])
+    }
+    let top = y + 10.0
+    let tint: Tint = if c == 2 { .Rgb { r: 225, g: 238, b: 252 } } else { .Rgb { r: 253, g: 236, b: 228 } }
+    l.back.push(Deco { block: i, shape: .Fill, x: f.left - 10.0, y: top, w: f.wide + 20.0, h: 28.0, tint, round: 6.0 })
+    l.front.push(Deco { block: i, shape: .Word, x: f.left, y: top, w: f.wide, h: 28.0, text: say.clone(), size: 12.5, face: ui.FACE_SEMIBOLD, tint: .Soft })
+    let x = f.left + f.wide
+    for back in 0..acts.len() { let (name, act) = acts[acts.len() - 1 - back]; x = l.button(i, name, x, top + 4.0, act) - 6.0 }
+    top + 28.0
+}
+
+/// A small button that ends at `right`. Answers where it starts.
+priv fn Layout.button(mut l: Layout, block: u64, name: str, right: f32, y: f32, act: Hit) -> f32 needs { Ruler } {
+    let font = ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+    let w = Ruler.width(name.clone(), font)
+    let x = right - w - 16.0
+    l.front.push(Deco { block, shape: .Fill, x, y, w: w + 16.0, h: 20.0, tint: .Rgb { r: 255, g: 255, b: 255 }, round: 5.0, edge: .Some(.Line) })
+    l.front.push(Deco { block, shape: .Word, x: x + 8.0, y, w, h: 20.0, text: name.clone(), size: 12.0, face: ui.FACE_SEMIBOLD })
+    l.knobs.push(Knob { block, x, y, w: w + 16.0, h: 20.0, act })
+    x
+}
+
+/// The room that is left with `by` less at the left.
+priv fn Room.within(f: Room, by: f32) -> Room {
+    let g = f
+    g.left = f.left + by
+    g.wide = std.num.max(f.wide - by, 40.0)
+    g
+}
+
+/// A block and what is nested under it.
+priv fn Layout.lay_nest(mut l: Layout, blocks: [Block], nums: [u64], old: [Under], i: u64, end: u64, f: Room, top: f32) -> f32 needs { Ruler } {
+    let b = blocks[i]
+    let part = if b.kind is .Part { b.attr("kind") } else { "" }
+    match part {
+        "" => {}
+        "tab" => {
+            let y = l.lay_tabs(blocks, i, f, top + 10.0)
+            let low = l.lay_block(blocks, nums, old, i, f, y)
+            return l.lay_range(blocks, nums, old, i + 1, end, f, low) + 10.0
+        }
+        "button" => return l.lay_range(blocks, nums, old, i + 1, end, f, l.lay_block(blocks, nums, old, i, f.within(16.0), top + 14.0) + 10.0)
+        "beside" => {
+            let right = b.attr("look") != "left"
+            let half = (f.wide - 24.0) * 0.45
+            let rest = f.wide - 24.0 - half
+            let px = if right { f.left + rest + 24.0 } else { f.left }
+            let y = top + 12.0
+            let shot = l.shot_in(b, i, px, half, y)
+            l.shots.push(shot)
+            // The caption is under the picture, and beside them goes the text.
+            let low = l.lay_block(blocks, nums, old, i, Room { left: px, wide: half, edge: f.edge, from: f.from, until: f.until, set: f.set }, y + shot.h)
+            let text = l.lay_range(blocks, nums, old, i + 1, end, Room { left: if right { f.left } else { f.left + half + 24.0 }, wide: rest, edge: f.edge, from: f.from, until: f.until, set: f.set }, top + 4.0)
+            return std.num.max(low, text) + 8.0
+        }
+        _ => {
+            let pad: f32 = 16.0
+            let y = top + 10.0
+            let at = l.back.len()
+            let (back, edge, symbol, name) = part_look(b, part)
+            let head = y + 10.0
+            if !name.is_empty() {
+                l.front.push(Deco { block: i, shape: .Icon, x: f.left + pad - 3.0, y: head, w: 20.0, h: 20.0, text: symbol.clone(), size: 13.0, tint: edge })
+                l.front.push(Deco { block: i, shape: .Word, x: f.left + pad + 20.0, y: head, w: f.wide - pad * 2.0 - 40.0, h: 20.0, text: name.clone(), size: 13.0, face: ui.FACE_SEMIBOLD, tint: edge })
+                if b.folds() { l.arrow(i, f.left + f.wide - 30.0, head, b.folded) }
+                if part == "frame" || (part == "background" && !b.attr("url").is_empty()) { let _ = l.button(i, "Open", f.left + f.wide - pad, head, .Go) }
+                head += 20.0
+            }
+            if !b.src.is_empty() { let shot = l.shot_in(b, i, f.left + pad, f.wide - pad * 2.0, head + 6.0); l.shots.push(shot); head += shot.h + 8.0 }
+            let g = f.within(pad)
+            g.wide = std.num.max(f.wide - pad * 2.0, 40.0)
+            let low = l.lay_block(blocks, nums, old, i, g, head - 4.0)
+            low = l.lay_range(blocks, nums, old, i + 1, end, g, low) + 12.0
+            l.back.insert(at, Deco { block: i, shape: .Fill, x: f.left, y, w: f.wide, h: low - y, tint: back, round: 8.0 }) catch { _ => {} }
+            return low
+        }
+    }
+    let low = l.lay_block(blocks, nums, old, i, f, top)
+    if end == i + 1 { return low }
+    let by = if b.kind is .Quote { 18.0 } else { STEP }
+    l.lay_range(blocks, nums, old, i + 1, end, f.within(by), low)
+}
+
+/// The colours, symbol and name of a part.
+priv fn part_look(b: Block, part: str) -> (Tint, Tint, str, str) {
+    let title = b.attr("title")
+    let look = b.attr("look")
+    let plain: Tint = .Rgb { r: 246, g: 246, b: 245 }
+    match part {
+        "note" => {
+            let (back, edge, symbol, name): (Tint, Tint, str, str) = match look {
+                "good" => (.Rgb { r: 230, g: 244, b: 234 }, .Rgb { r: 36, g: 122, b: 70 }, "lightbulb", "Tip")
+                "important" => (.Rgb { r: 240, g: 233, b: 250 }, .Rgb { r: 110, g: 64, b: 170 }, "exclamationmark.bubble", "Important")
+                "caution" => (.Rgb { r: 254, g: 243, b: 219 }, .Rgb { r: 160, g: 100, b: 10 }, "exclamationmark.triangle", "Caution")
+                "warning" => (.Rgb { r: 253, g: 232, b: 230 }, .Rgb { r: 185, g: 45, b: 38 }, "exclamationmark.octagon", "Warning")
+                _ => (.Rgb { r: 230, g: 240, b: 250 }, .Rgb { r: 30, g: 100, b: 170 }, "info.circle", "Note")
+            }
+            let name = if !title.is_empty() { move title } else if b.folds() { name.clone() } else { "" }
+            (back, edge, symbol.clone(), move name)
+        }
+        "frame" => (plain, .Soft, "macwindow", if b.attr("url").is_empty() { "Page in a frame" } else { b.attr("url") })
+        "opening" => (match look { "soft" => .Rgb { r: 240, g: 239, b: 236 }, "colour" => .Rgb { r: 222, g: 234, b: 249 }, "dark" => .Rgb { r: 38, g: 40, b: 46 }, _ => plain }, .Soft, "", "")
+        "speaker" => (plain, .Soft, "person.wave.2", "Speaker notes")
+        "footer" => (plain, .Soft, "rectangle.bottomthird.inset.filled", "Slide footer")
+        "background" => (plain, .Soft, "photo.on.rectangle", "Slide background")
+        _ => (plain, .Soft, "square.dashed", part.clone())
+    }
+}
+
+/// Whether a block's text is light, on a dark ground.
+pub fn Block.is_dark(b: Block) -> bool { b.kind is .Part && (b.attr("kind") == "button" && b.attr("look") != "outline" || b.attr("kind") == "opening" && b.attr("look") == "dark") }
+
+priv fn Layout.arrow(mut l: Layout, block: u64, x: f32, y: f32, folded: bool) {
+    l.front.push(Deco { block, shape: .Icon, x, y, w: 20.0, h: 20.0, text: if folded { "chevron.right" } else { "chevron.down" }, size: 10.5, tint: .Soft })
+    l.knobs.push(Knob { block, x, y, w: 20.0, h: 20.0, act: .Fold })
+}
+
+/// The names of the tabs that block `i` is one of.
+priv fn Layout.lay_tabs(mut l: Layout, blocks: [Block], i: u64, f: Room, y: f32) -> f32 needs { Ruler } {
+    let x = f.left
+    let top = y
+    for t in tab_set(blocks, i) {
+        let on = t == i
+        let name = if blocks[t].text.is_empty() { "Tab" } else { blocks[t].text.replace(OBJECT, "").clone() }
+        let font = ui.Font.sized(13.5, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+        let w = std.num.min(Ruler.width(name.clone(), font), 240.0)
+        if x > f.left && x + w > f.left + f.wide { x = f.left; top += 30.0 }
+        l.front.push(Deco { block: i, shape: .Word, x: x + 2.0, y: top, w, h: 28.0, text: name, size: 13.5, face: font.face, tint: if on { .Ink } else { .Soft } })
+        if on { l.front.push(Deco { block: i, shape: .Fill, x, y: top + 27.0, w: w + 4.0, h: 2.0, tint: .Rgb { r: 35, g: 131, b: 226 } }) }
+        l.knobs.push(Knob { block: t, x: x - 4.0, y: top, w: w + 12.0, h: 29.0, act: .Tab })
+        x += w + 22.0
+    }
+    l.back.push(Deco { block: i, shape: .Fill, x: f.left, y: top + 28.0, w: f.wide, h: 1.0, tint: .Line })
+    top + 30.0
+}
+
+/// One block without what is nested under it.
+priv fn Layout.lay_block(mut l: Layout, blocks: [Block], nums: [u64], old: [Under], i: u64, f: Room, start: f32) -> f32 needs { Ruler } {
+    let b = blocks[i]
+    let y = start
+    let look = b.kind.look()
+    let part = if b.kind is .Part { b.attr("kind") } else { "" }
+    let first = l.lines.len()
+    if part == "tab" && b.shut {
+        l.spots.push(Spot { x: f.left, y: y - 30.0, h: 30.0, first, lines: 1, number: 0, at: f })
+        l.lines.push(Line { block: i, start: 0, end: b.text.len(), x: f.left, y: y - 28.0, h: 0.0 })
+        return y
+    }
+    if b.kind.is_bare() && !(b.kind is .Divider) || b.shut { return l.lay_card(b, i, f, y) }
+    let folds = b.folds() && !(b.kind is .Part)
+    let pad = if b.kind.is_list() || folds { STEP } else if b.kind is .Quote { 18.0 } else if b.kind.is_code() { CODE_PAD } else { 0.0 }
+    let left = f.left + pad
+    let room = std.num.max(f.wide - pad - (if b.kind.is_code() { CODE_PAD } else { 0.0 }), 20.0)
+    if i > 0 { y += look.above }
+    let top = y
+    if b.kind is .Table { y = l.lay_table(b, i, f, y) }
+    else {
+        if b.kind is .Image {
+            let shot = l.shot_in(b, i, f.left, f.wide, y)
+            y += shot.h + 6.0
+            l.shots.push(shot)
+        }
+        let side = b.attr("textAlignment")
+        let lead: f32 = 0.0
+        if b.kind is .Caption && !b.lead.is_empty() {
+            let font = ui.Font.sized(look.size, ui.FACE_SEMIBOLD)
+            lead = Ruler.width(b.lead.clone(), font)
+            l.front.push(Deco { block: i, shape: .Word, x: left, y, w: lead, h: look.line_h, text: b.lead.clone(), size: look.size, face: font.face })
+        }
+        let big = if part == "opening" { 6.0 } else { 0.0 }
+        for (from, to) in wrap_after(b, 0, b.text.len(), room, lead) {
+            let (up, down) = rise(b, from, to)
+            let x = left + (if from == 0 { lead } else { 0.0 })
+            if side == "center" { x += (room - span_width(b, from, to)) / 2.0 }
+            if side == "right" { x += room - span_width(b, from, to) }
+            let h = look.line_h + up + down + big
+            l.lines.push(Line { block: i, start: from, end: to, x, y, h, up })
+            y += h
+        }
+    }
+    if folds { l.arrow(i, f.left + 1.0, top + (look.line_h - 20.0) / 2.0, b.folded) }
+    if part == "button" {
+        let last = l.lines[l.lines.len() - 1]
+        let wide: f32 = 40.0
+        for k in first..l.lines.len() { wide = std.num.max(wide, span_width(b, l.lines[k].start, l.lines[k].end)) }
+        let full = !(b.attr("look") == "outline")
+        l.back.push(Deco { block: i, shape: .Fill, x: f.left - 16.0, y: top - 5.0, w: wide + 32.0, h: last.y + last.h - top + 10.0, tint: if full { .Rgb { r: 35, g: 110, b: 200 } } else { .Rgb { r: 255, g: 255, b: 255 } }, round: 8.0, edge: if full { .None } else { .Some(.Soft) } })
+    }
+    let ground = wash_of(b.attr("backgroundColor"))
+    if ground is .Some(t) { l.back.push(Deco { block: i, shape: .Fill, x: f.left - 4.0, y: top, w: f.wide + 8.0, h: y - top, tint: t, round: 4.0 }) }
+    let told = b.gave is .Some(g) && !(g.text.is_empty() && g.plots.is_empty())
+    if told && b.gave is .Some(g) {
+        y += CODE_PAD + 8.0
+        let u = lay_outcome(g, f.wide, if f.set { f.wide } else { std.num.max(f.wide, l.page_w - f.left - 24.0) }, old)
+        u.block = i
+        u.top = y
+        u.left = f.left
+        y += u.h
+        l.under.push(move u)
+    }
+    if b.kind is .R && !b.lead.is_empty() {
+        if !told { y += CODE_PAD }
+        y = l.label(b.lead, i, f.left, f.wide, y + 6.0, 13.5, .Ink)
+        told = true
+    }
+    if (b.kind is .Math || b.kind is .Diagram) && !(b.src.is_empty() && b.lead.is_empty()) {
+        // While its source is being changed, what it makes is under it.
+        y += CODE_PAD + 8.0
+        if !b.src.is_empty() { let shot = l.shot_in(b, i, f.left, f.wide, y); l.shots.push(shot); y += shot.h }
+        else { y = l.label(b.lead, i, f.left, f.wide, y, 12.5, .Red) }
+        told = true
+    }
+    if b.kind is .Refs && !b.lead.is_empty() { y = l.label(b.lead, i, f.left, f.wide, y + CODE_PAD + 8.0, 13.5, .Soft); told = true }
+    l.spots.push(Spot { x: left, y: top, h: y - top, first, lines: l.lines.len() - first, number: nums[i], at: f })
+    if told { y += 10.0 } else if b.kind.is_code() { y += CODE_PAD + 6.0 }
+    if b.kind is .Title { y += 12.0 }
+    if b.kind is .Table { y += 8.0 }
+    y
+}
+
+/// Words of their own, in as many lines as they need. Answers where they end.
+priv fn Layout.label(mut l: Layout, text: str, block: u64, x: f32, wide: f32, top: f32, size: f32, tint: Tint) -> f32 needs { Ruler } {
+    let y = top
+    let per = Ruler.width("abcdefghijklmnopqrstuvwxyz ", ui.Font.sized(size, 0)) / 27.0
+    for one in text.lines() {
+        for piece in lines_of_words(one, std.num.max((wide / per).to_u64(), 12)) {
+            l.front.push(Deco { block, shape: .Word, x, y, w: wide, h: size * 1.55, text: piece.clone(), size, tint })
+            y += size * 1.55
+        }
+    }
+    y
+}
+
+/// A block that shows as a whole: a control, a file, something of Substance's own, or what its source makes.
+priv fn Layout.lay_card(mut l: Layout, b: Block, i: u64, f: Room, start: f32) -> f32 needs { Ruler } {
+    let first = l.lines.len()
+    let top = start + 10.0
+    let y = top
+    let grey: Tint = .Rgb { r: 246, g: 246, b: 245 }
+    match b.kind {
+        .Control => y = l.lay_control(b, i, f, top)
+        .Refs => {
+            y = l.label("References", i, f.left, f.wide, y, 15.5, .Ink)
+            y = l.label(if b.lead.is_empty() { "No works are cited yet. Click to add them as BibTeX, and cite one with [@key]." } else { b.lead.clone() }, i, f.left, f.wide, y, 13.5, .Soft)
+        }
+        .Math => { if !b.lead.is_empty() { l.front.push(Deco { block: i, shape: .Word, x: f.left + f.wide - 40.0, y: y + l.shot_in(b, i, f.left, f.wide, y).h / 2.0 - 11.0, w: 40.0, h: 22.0, text: b.lead.clone(), size: 15.0 }) }; let s = l.shot_in(b, i, f.left, f.wide, y); let shot = Shot { block: i, x: f.left + (f.wide - s.w) / 2.0, y, w: s.w, h: s.h }; l.shots.push(shot); y += s.h + 4.0 }
+        .Diagram => { let s = l.shot_in(b, i, f.left, f.wide, y); let shot = Shot { block: i, x: f.left + (f.wide - s.w) / 2.0, y, w: s.w, h: s.h }; l.shots.push(shot); y += s.h + 4.0 }
+        _ => {
+            let (symbol, name, more, act): (str, str, str, str) = match b.kind {
+                .Media => (match b.src { "video" => "play.rectangle", "audio" => "waveform", _ => "paperclip" }, b.media_name(), b.attr("caption"), "Open")
+                .App => ("slider.horizontal.below.rectangle", "Shiny app", "Runs in Substance", "Open in Substance")
+                .Dash => ("rectangle.3.group", "Dashboard", "${b.text.lines().len()} lines. Click to edit the source.", "Open in Substance")
+                _ => ("square.dashed", "A block that only Substance can show", "It stays as it is", "Open in Substance")
+            }
+            l.back.push(Deco { block: i, shape: .Fill, x: f.left, y: top, w: f.wide, h: 52.0, tint: grey, round: 8.0, edge: .Some(.Line) })
+            l.front.push(Deco { block: i, shape: .Icon, x: f.left + 14.0, y: top + 15.0, w: 22.0, h: 22.0, text: symbol.clone(), size: 16.0, tint: .Soft })
+            let room = f.wide - 60.0 - (if act == "Open" { 60.0 } else { 140.0 })
+            l.front.push(Deco { block: i, shape: .Word, x: f.left + 46.0, y: top + (if more.is_empty() { 16.0 } else { 7.0 }), w: room, h: 20.0, text: name.clone(), size: 13.5, face: ui.FACE_SEMIBOLD })
+            if !more.is_empty() { l.front.push(Deco { block: i, shape: .Word, x: f.left + 46.0, y: top + 26.0, w: room, h: 18.0, text: more.clone(), size: 12.5, tint: .Soft }) }
+            let _ = l.button(i, act, f.left + f.wide - 14.0, top + 16.0, .Go)
+            y = top + 54.0
+        }
+    }
+    l.spots.push(Spot { x: f.left, y: top, h: y - top, first, lines: 1, number: 0, at: f })
+    l.lines.push(Line { block: i, start: 0, end: b.text.len(), x: f.left, y: top, h: y - top })
+    y + 6.0
+}
+
+/// The name of a control and what sets its value, on one line.
+priv fn Layout.lay_control(mut l: Layout, b: Block, i: u64, f: Room, top: f32) -> f32 needs { Ruler } {
+    let label = if b.attr("label").is_empty() { b.control_name() } else { b.attr("label") }
+    let bold = ui.Font.sized(13.5, ui.FACE_SEMIBOLD)
+    let plain = ui.Font.sized(13.5, ui.FACE_REGULAR)
+    l.back.push(Deco { block: i, shape: .Fill, x: f.left, y: top, w: f.wide, h: 40.0, tint: .Rgb { r: 246, g: 246, b: 245 }, round: 8.0 })
+    let wide = std.num.min(Ruler.width(label.clone(), bold), f.wide * 0.4)
+    l.front.push(Deco { block: i, shape: .Word, x: f.left + 14.0, y: top + 10.0, w: wide, h: 20.0, text: move label, size: 13.5, face: bold.face })
+    let x = f.left + 14.0 + wide + 18.0
+    let right = f.left + f.wide - 40.0
+    l.front.push(Deco { block: i, shape: .Icon, x: right + 10.0, y: top + 10.0, w: 20.0, h: 20.0, text: "slider.horizontal.3", size: 12.0, tint: .Faint })
+    l.knobs.push(Knob { block: i, x: right + 6.0, y: top + 6.0, w: 28.0, h: 28.0, act: .Settings })
+    let value = b.control_value()
+    let blue: Tint = .Rgb { r: 35, g: 131, b: 226 }
+    match b.attr("kind") {
+        "switch" => {
+            let on = value == "true"
+            l.front.push(Deco { block: i, shape: .Fill, x, y: top + 11.0, w: 32.0, h: 18.0, tint: if on { blue } else { .Faint }, round: 9.0 })
+            l.front.push(Deco { block: i, shape: .Fill, x: if on { x + 16.0 } else { x + 2.0 }, y: top + 13.0, w: 14.0, h: 14.0, tint: .Rgb { r: 255, g: 255, b: 255 }, round: 7.0 })
+            l.knobs.push(Knob { block: i, x: x - 4.0, y: top + 6.0, w: 40.0, h: 28.0, act: .Flip })
+        }
+        "choice" => {
+            let (px, py) = (x, top + 9.0)
+            let all = b.options()
+            for k in 0..all.len() {
+                let on = all[k] == value
+                let w = Ruler.width(all[k].clone(), plain)
+                if px > x && px + w + 16.0 > right { px = x; py += 28.0 }
+                l.front.push(Deco { block: i, shape: .Fill, x: px, y: py, w: w + 16.0, h: 22.0, tint: if on { blue } else { .Rgb { r: 255, g: 255, b: 255 } }, round: 6.0, edge: .Some(.Line) })
+                l.front.push(Deco { block: i, shape: .Word, x: px + 8.0, y: py + 1.0, w, h: 20.0, text: all[k].clone(), size: 13.5, tint: if on { .Rgb { r: 255, g: 255, b: 255 } } else { .Ink } })
+                l.knobs.push(Knob { block: i, x: px, y: py, w: w + 16.0, h: 22.0, act: .Option { at: k } })
+                px += w + 22.0
+            }
+            let n = l.back.len() - 1
+            l.back[n].h = py + 31.0 - top
+            return py + 31.0
+        }
+        _ => {
+            let room = std.num.max(Ruler.width(short_number(b.num("max", 100.0)), bold), Ruler.width(value.clone(), bold)) + 6.0
+            let track = std.num.max(right - room - 14.0 - x, 20.0)
+            let (low, high) = (b.num("min", 10.0), b.num("max", 100.0))
+            let now = std.num.parse_f64(value) catch { _ => low }
+            let part = if high > low { std.num.clamp(((now - low) / (high - low)).to_f32(), 0.0, 1.0) } else { 0.0 }
+            l.front.push(Deco { block: i, shape: .Fill, x, y: top + 18.0, w: track, h: 4.0, tint: .Line, round: 2.0 })
+            l.front.push(Deco { block: i, shape: .Fill, x, y: top + 18.0, w: track * part, h: 4.0, tint: blue, round: 2.0 })
+            l.front.push(Deco { block: i, shape: .Fill, x: x + track * part - 7.0, y: top + 13.0, w: 14.0, h: 14.0, tint: .Rgb { r: 255, g: 255, b: 255 }, round: 7.0, edge: .Some(blue) })
+            l.front.push(Deco { block: i, shape: .Word, x: x + track + 14.0, y: top + 10.0, w: room, h: 20.0, text: value.clone(), size: 13.5, face: bold.face })
+            l.knobs.push(Knob { block: i, x, y: top + 6.0, w: track, h: 28.0, act: .Slide })
+        }
+    }
+    top + 40.0
+}
+
+/// The value of a slider when the mouse is at `x`.
+pub fn Knob.value_at(k: Knob, b: Block, x: f32) -> str {
+    let (low, high) = (b.num("min", 10.0), b.num("max", 100.0))
+    let part = std.num.clamp(((x - k.x) / k.w).to_f64(), 0.0, 1.0)
+    let moved = b.clone()
+    moved.set_attr("value", "${low + (high - low) * part}")
+    moved.control_value()
+}
+
+pub fn Layout.knob_at(l: Layout, x: f32, y: f32) -> Option<Knob> {
+    for k in l.knobs { if x >= k.x && x < k.x + k.w && y >= k.y && y < k.y + k.h { return .Some(k) } }
+    .None
+}
+
+/// How far things in a line go above and below an ordinary one.
+priv fn rise(b: Block, from: u64, to: u64) -> (f32, f32) {
+    if b.arts.is_empty() { return (0.0, 0.0) }
+    let look = b.kind.look()
+    let (up, down): (f32, f32) = (0.0, 0.0)
+    for i in from..to {
+        if !b.is_object(i) { continue }
+        let a = b.art(b.marks[i])
+        up = std.num.max(up, a.h - a.deep - look.size * 1.15)
+        down = std.num.max(down, a.deep - look.size * 0.5)
+    }
+    (up, down)
+}
+
+/// The names of colours that Substance has, behind text and as text.
+pub fn wash_of(name: str) -> Option<Tint> {
+    match name { "gray" => tint_of("#ebeced"), "brown" => tint_of("#e9e5e3"), "red" => tint_of("#fbe4e4"), "orange" => tint_of("#f6e9d9"), "yellow" => tint_of("#fbf3db"), "green" => tint_of("#ddedea"), "blue" => tint_of("#ddebf1"), "purple" => tint_of("#eae4f2"), "pink" => tint_of("#f4dfeb"), _ => tint_of(name) }
+}
+
+pub fn ink_of(name: str) -> Option<Tint> {
+    match name { "gray" => tint_of("#9b9a97"), "brown" => tint_of("#64473a"), "red" => tint_of("#e03e3e"), "orange" => tint_of("#d9730d"), "yellow" => tint_of("#b98900"), "green" => tint_of("#4d6461"), "blue" => tint_of("#0b6e99"), "purple" => tint_of("#6940a5"), "pink" => tint_of("#ad1a72"), _ => tint_of(name) }
+}
+
 /// A picture as large as it is, but no wider than its share of the column.
-priv fn Layout.shot_of(l: Layout, b: Block, block: u64, y: f32) -> Shot {
-    if b.px_w == 0 || b.px_h == 0 { return Shot { block, x: l.x, y, w: l.w, h: 80.0 } }
+priv fn Layout.shot_in(l: Layout, b: Block, block: u64, x: f32, room: f32, y: f32) -> Shot {
+    let _ = l
+    if b.px_w == 0 || b.px_h == 0 { return Shot { block, x, y, w: room, h: 80.0 } }
     let (pw, ph) = (b.px_w.to_f32(), b.px_h.to_f32())
-    let w = std.num.min(l.w * b.wide.to_f32() / 100.0, pw)
+    let w = std.num.min(room * b.wide.to_f32() / 100.0, pw)
     let h = w * ph / pw
-    if h > 900.0 { Shot { block, x: l.x, y, w: 900.0 * pw / ph, h: 900.0 } } else { Shot { block, x: l.x, y, w: std.num.max(w, 8.0), h: std.num.max(h, 8.0) } }
+    if h > 900.0 { Shot { block, x, y, w: 900.0 * pw / ph, h: 900.0 } } else { Shot { block, x, y, w: std.num.max(w, 8.0), h: std.num.max(h, 8.0) } }
 }
 
 /// Places a table's cells and answers where it ends. Columns are as wide as their text when that
 /// fits; otherwise the wide ones give up room.
-priv fn Layout.lay_table(mut l: Layout, b: Block, block: u64, top: f32) -> f32 needs { Ruler } {
+priv fn Layout.lay_table(mut l: Layout, b: Block, block: u64, f: Room, top: f32) -> f32 needs { Ruler } {
     let cells = b.cells()
     let cols: u64 = 1
     for c in cells { cols = std.num.max(cols, c.col + 1) }
@@ -222,9 +674,9 @@ priv fn Layout.lay_table(mut l: Layout, b: Block, block: u64, top: f32) -> f32 n
     let total: f32 = 0.0
     for i in 0..cols { want[i] = std.num.clamp(want[i], least, 360.0); total += want[i] }
     // A wide table may go on past the text, up to the window's edge.
-    let most = std.num.max(l.w, l.page_w - l.x - 24.0)
-    let room = if total <= l.w { l.w } else { std.num.min(total, most) }
-    if total <= l.w { for i in 0..cols { want[i] = want[i] + (l.w - total) / cols.to_f32() } }
+    let most = if f.set { f.wide } else { std.num.max(f.wide, l.page_w - f.left - 24.0) }
+    let room = if total <= f.wide { f.wide } else { std.num.min(total, most) }
+    if total <= f.wide { for i in 0..cols { want[i] = want[i] + (f.wide - total) / cols.to_f32() } }
     else if total > room {
         // Takes the same height off the tall ones: finds the widest a column may be.
         let (low, high): (f32, f32) = (0.0, 360.0)
@@ -236,8 +688,8 @@ priv fn Layout.lay_table(mut l: Layout, b: Block, block: u64, top: f32) -> f32 n
         }
         for i in 0..cols { want[i] = std.num.max(std.num.min(want[i], low), 24.0) }
     }
-    let g = Grid { block, cols, xs: [l.x], ys: [top], firsts: [] }
-    let x = l.x
+    let g = Grid { block, cols, xs: [f.left], ys: [top], firsts: [] }
+    let x = f.left
     for w in want { x += w; g.xs.push(x) }
     let look = b.kind.look()
     let y = top
@@ -266,7 +718,7 @@ pub fn Layout.grid_of(l: Layout, block: u64) -> Option<Grid> {
 /// Where the button is that runs the R code of a block.
 pub fn Layout.run_box(l: Layout, block: u64) -> Shot {
     let spot = l.spots[block]
-    Shot { block, x: l.x + l.w - 70.0, y: spot.y - 12.0 - R_HEAD + 6.0, w: 62.0, h: 20.0 }
+    Shot { block, x: spot.at.left + spot.at.wide - 70.0, y: spot.y - 12.0 - R_HEAD + 6.0, w: 62.0, h: 20.0 }
 }
 
 pub fn Layout.shot_at(l: Layout, block: u64) -> Option<Shot> {
@@ -312,9 +764,11 @@ pub fn Layout.place_on(l: Layout, blocks: [Block], at: u64, x: f32) -> Pos needs
     let i = line.start
     while i < line.end {
         let end = run_end(b, i, line.end)
-        let font = font_of(b.kind, b.marks[i])
-        let wide = Ruler.width(b.text[i..end].clone(), font)
+        let font = b.font(b.marks[i])
+        let thing = b.is_object(i)
+        let wide = if thing { art_width(b, b.marks[i]) } else { Ruler.width(b.text[i..end].clone(), font) }
         if left + wide < x { left += wide; i = end; continue }
+        if thing { return Pos { block: line.block, at: if x < left + wide / 2.0 { i } else { l.inside(line, blocks, end) } } }
         let j = i
         let before: f32 = 0.0
         while j < end {
@@ -339,15 +793,28 @@ priv fn Layout.inside(l: Layout, line: Line, blocks: [Block], at: u64) -> u64 {
     at
 }
 
-/// The block at height `y`, or the nearest one.
-pub fn Layout.block_at(l: Layout, y: f32) -> u64 {
-    for i in 0..l.spots.len() { if y < l.spots[i].y + l.spots[i].h + 3.0 { return i } }
-    l.spots.len() - 1
+/// The block at a point, or the nearest one.
+pub fn Layout.block_at(l: Layout, x: f32, y: f32) -> u64 {
+    // The last block of the column that `x` is in, for a column that is shorter than the ones beside it.
+    let last: Option<u64> = .None
+    let best: u64 = 0
+    for i in 0..l.spots.len() {
+        let s = l.spots[i]
+        if s.h < 0.0 { continue }
+        if s.at.set {
+            if x < s.at.from || x >= s.at.until { continue }
+            if last is .Some(k) && s.y + 3.0 < l.spots[k].y { last = .None }
+        } else if last is .Some(k) && y < s.y - 3.0 { return k }
+        if y < s.y + s.h + 3.0 { return i }
+        best = i
+        last = if s.at.set { .Some(i) } else { .None }
+    }
+    best
 }
 
 /// The place in the text nearest to a point on the page.
 pub fn Layout.hit(l: Layout, blocks: [Block], x: f32, y: f32) -> Pos needs { Ruler } {
-    let s = l.spots[l.block_at(y)]
+    let s = l.spots[l.block_at(x, y)]
     let at = s.first
     if l.grid_of(l.lines[at].block) is .Some(g) {
         let (row, col): (u64, u64) = (0, 0)
@@ -366,8 +833,32 @@ pub fn Layout.hit(l: Layout, blocks: [Block], x: f32, y: f32) -> Pos needs { Rul
 pub fn Layout.vertical(l: Layout, blocks: [Block], p: Pos, x: f32, down: bool) -> Pos needs { Ruler } {
     let at = l.line_of(p)
     if !down && at == 0 { return Pos {} }
+    let near = l.near_line(at, x, down)
+    if near is .Some(n) { return l.place_on(blocks, n, x) }
     if down && (at + 1 >= l.lines.len() || l.next_line(at, x, true) == at) { return Pos { block: blocks.len - 1, at: blocks[blocks.len - 1].text.len() } }
     l.place_on(blocks, l.next_line(at, x, down), x)
+}
+
+priv fn Spot.is_plain(s: Spot) -> bool { !s.at.set && s.h >= 0.0 }
+
+/// The nearest line under or over line `at` at `x`, where blocks are beside each other or folded.
+/// None where the next line is simply the next one.
+priv fn Layout.near_line(l: Layout, at: u64, x: f32, down: bool) -> Option<u64> {
+    let line = l.lines[at]
+    let next = if down { at + 1 } else { at - 1 }
+    if next >= l.lines.len() || l.lines[next].block == line.block { return .None }
+    let odd = l.lines[next].h == 0.0 || (if down { l.lines[next].y < line.y + line.h - 1.0 } else { l.lines[next].y + l.lines[next].h > line.y + 1.0 })
+    if l.spots[line.block].is_plain() && l.spots[l.lines[next].block].is_plain() && !odd { return .None }
+    let best: Option<u64> = .None
+    let least: f32 = 1000000.0
+    for i in 0..l.lines.len() {
+        let o = l.lines[i]
+        let s = l.spots[o.block]
+        if o.block == line.block || o.h == 0.0 || s.h < 0.0 || (s.at.set && (x < s.at.from || x >= s.at.until)) { continue }
+        let far = if down { o.y - (line.y + line.h) } else { line.y - (o.y + o.h) }
+        if far > -1.0 && far < least { least = far; best = .Some(i) }
+    }
+    best
 }
 
 /// The line under or over line `at`. In a table that is in the same column.

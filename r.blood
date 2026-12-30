@@ -61,10 +61,10 @@ pub fn cut_output(text: str) -> str {
 
 /// Starts the helper with a first `Run` or `Warm` and serves it until it ends. Answers the last number it was
 /// given, why it ended, which is empty when it was asked to, and what the next helper starts with.
-priv fn serve_r(first: RAsk, before: u64, me: str, dir: str, calls: std.sync.Channel<RAsk>, news: std.sync.Channel<RNews>) -> (u64, str, Option<RAsk>) needs { std.sys.Process } {
+priv fn serve_r(flag: str, first: RAsk, before: u64, me: str, dir: str, calls: std.sync.Channel<RAsk>, news: std.sync.Channel<RNews>) -> (u64, str, Option<RAsk>) needs { std.sys.Process } {
     let (last, waiting): (u64, u64) = if first is .Run { call } { (call.id, 1) } else { (before, 0) }
     let cmd = std.sys.command(me)
-    cmd.args = ["--r-engine", dir.clone()]
+    cmd.args = [flag.clone(), dir.clone()]
     let how = std.sys.SpawnOptions.piped()
     how.stderr = .Null
     let child = std.sys.spawn_io(cmd, how) catch { _ => return (last, "R couldn't start.", .None) }
@@ -114,13 +114,13 @@ pub fn r_line(a: RAsk) -> str {
     }
 }
 
-priv fn r_worker(me: str, dir: str, calls: std.sync.Channel<RAsk>, news: std.sync.Channel<RNews>) needs { std.sys.Process } {
+pub fn r_worker(flag: str, me: str, dir: str, calls: std.sync.Channel<RAsk>, news: std.sync.Channel<RNews>) needs { std.sys.Process } {
     let last: u64 = 0
     while true {
         let a = calls.recv() catch { _ => return }
         let next: Option<RAsk> = if a is .Restart { .None } else { .Some(move a) }
         while next is .Some(first) {
-            let (to, why, again) = serve_r(first, last, me, dir, calls, news)
+            let (to, why, again) = serve_r(flag, first, last, me, dir, calls, news)
             last = to
             if again is .None { let _ = news.send(.Ended { last, why: move why }) }
             next = move again
@@ -157,7 +157,7 @@ pub fn with_r(body: |std.sync.Channel<RAsk>, std.sync.Channel<RNews>| -> ()) nee
     let me = std.sys.Process.self_path() catch { _ => "" }
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-        tasks.push_linear(fork { r_worker(me, dir, calls, news) })
+        tasks.push_linear(fork { r_worker("--r-engine", me, dir, calls, news) })
         body(calls, news)
         std.sync.Channel.close(calls)
         tasks.drain_with { move task => task.join_ok() }

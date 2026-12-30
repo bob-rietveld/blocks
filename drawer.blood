@@ -1,0 +1,193 @@
+/// Pictures of equations and diagrams. MathJax and Mermaid draw them, in the same hidden helper that
+/// runs R (see `engine.blood`), started once more as `blocks --draw-engine FOLDER`.
+namespace blocks
+
+/// The two programs, by the path the page asks for: where they come from, and what they have to be.
+pub fn drawing_program(path: str) -> Option<(str, str)> {
+    match path {
+        "draw/mathjax.js" => .Some(("https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg-full.js", "pDVP+U/YaK6gzG6qp5pX/aBYhkb8Ru43AKNJ7goRy+Y="))
+        "draw/mermaid.js" => .Some(("https://cdn.jsdelivr.net/npm/mermaid@13.0.0/dist/mermaid.min.js", "v4VTMtkJyKXsmUwXPgEhEN6gCf8fxdVizXNqdtSXG8U="))
+        _ => .None
+    }
+}
+
+/// Whether a program is the one that was meant, so nobody can put another in its place.
+pub fn is_meant(path: str, body: [u8]) -> bool {
+    let .Some((_, print)) = drawing_program(path) else { return true }
+    std.enc.base64_str(std.crypto.sha256(body), .Standard) == print
+}
+
+pub const DRAW_PAGE: str = r##"<!doctype html><meta charset=utf-8><title>Drawing</title><body><script>
+window.MathJax = { startup: { typeset: false }, svg: { fontCache: 'none' }, options: { enableMenu: false } };
+const say = (news) => fetch('say', { method: 'POST', body: JSON.stringify(news) });
+const rest = (ms) => new Promise((done) => setTimeout(done, ms));
+const loads = {};
+const load = (src) => loads[src] ??= new Promise((done, fail) => {
+  const s = document.createElement('script');
+  s.src = src;
+  s.onload = done;
+  s.onerror = () => { delete loads[src]; fail(new Error("The program that draws this couldn't be downloaded. Check the internet connection.")); };
+  document.head.append(s);
+});
+const INK = '#37352f', SCALE = 2;
+
+async function picture(svg, w, h) {
+  svg.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+  svg.setAttribute('width', w);
+  svg.setAttribute('height', h);
+  svg.style.color = INK;
+  const image = new Image();
+  image.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(new XMLSerializer().serializeToString(svg));
+  await image.decode();
+  const scale = Math.min(SCALE, 4000 / w, 4000 / h);
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.ceil(w * scale));
+  canvas.height = Math.max(1, Math.ceil(h * scale));
+  canvas.getContext('2d').drawImage(image, 0, 0, w * scale, h * scale);
+  const address = canvas.toDataURL('image/png');
+  return address.slice(address.indexOf(',') + 1);
+}
+
+async function equation(text, display) {
+  await load('draw/mathjax.js');
+  await MathJax.startup.promise;
+  const em = display ? 18 : 16.5;
+  // A number of one's own would make the picture as wide as the page.
+  const tex = text.replace(/\\tag\*?\{([^{}]*)\}/g, '\\qquad\\text{($1)}').replace(/\\label\{[^{}]*\}/g, '');
+  MathJax.texReset();
+  const box = await MathJax.tex2svgPromise(tex, { display, em, ex: em / 2, containerWidth: 100000 });
+  const bad = box.querySelector('[data-mjx-error]');
+  if (bad) throw new Error(bad.getAttribute('data-mjx-error'));
+  const svg = box.querySelector('svg');
+  const [, y, w, h] = svg.getAttribute('viewBox').split(/\s+/).map(Number);
+  const k = em / 1000;
+  return { svg, w: Math.max(w * k, 1), h: Math.max(h * k, 1), deep: Math.max((y + h) * k, 0) };
+}
+
+let count = 0;
+async function diagram(text) {
+  await load('draw/mermaid.js');
+  if (!count) mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', htmlLabels: false, flowchart: { htmlLabels: false }, fontFamily: 'Helvetica Neue, Helvetica, Arial, sans-serif' });
+  const name = 'd' + ++count;
+  try {
+    const { svg } = await mermaid.render(name, text);
+    const el = new DOMParser().parseFromString(svg, 'image/svg+xml').documentElement;
+    const [, , w, h] = el.getAttribute('viewBox').split(/\s+/).map(Number);
+    return { svg: el, w, h, deep: 0 };
+  } finally { document.getElementById(name)?.remove(); document.getElementById('d' + name)?.remove(); }
+}
+
+async function run({ id, page, code }) {
+  const out = { id, state: 'done', text: '', plots: [], error: '' };
+  try {
+    const { svg, w, h, deep } = page === 'mermaid' ? await diagram(code) : await equation(code, page === 'math');
+    out.plots.push(await picture(svg, w, h));
+    out.text = [w, h, deep].map((n) => n.toFixed(2)).join(' ');
+  } catch (e) { out.error = String((e && e.message) || e).split('\n').slice(0, 3).join('\n'); }
+  await say(out);
+}
+
+let chain = Promise.resolve();
+(async () => {
+  for (;;) {
+    try {
+      const answer = await fetch('next');
+      if (answer.status !== 200) continue;
+      const job = await answer.json();
+      chain = chain.then(() => run(job));
+    } catch { await rest(300); }
+  }
+})();
+</script>
+"##
+
+/// A picture that was made, to find again the next time the app starts.
+@derive(std.Json)
+priv struct Made { key: str, src: str, w: str, h: str, deep: str }
+
+pub struct Drawing {
+    pub made: Map<str, Drawn> = Map.new()
+    /// What the helper is asked for, by the number of the request.
+    pub asked: Map<u64, str> = Map.new()
+    pub next: u64 = 1
+    /// The block that shows its source.
+    pub at: u64 = 0
+}
+
+priv fn number_of(text: str) -> f32 { (std.num.parse_f64(text) catch { _ => 0.0 }).to_f32() }
+
+pub fn State.load_drawn(mut s: State) needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${s.dir}/images/drawn.json") catch { _ => return }
+    for m in std.json.decode<Vec<Made>>(text) catch { _ => return } {
+        if !is_picture_name(m.src) || !(std.sys.Fs.exists("${s.dir}/images/${m.src}") catch { _ => false }) { continue }
+        s.draw.made.insert(m.key.clone(), Drawn { src: m.src.clone(), w: number_of(m.w), h: number_of(m.h), deep: number_of(m.deep) })
+    }
+}
+
+priv fn State.save_drawn(s: State) needs { std.sys.Fs } {
+    let out: Vec<Made> = []
+    for k in s.draw.made.keys_view() {
+        if s.draw.made.lookup(k) is .Some(d) { if !d.src.is_empty() { out.push(Made { key: k.clone(), src: d.src.clone(), w: "${d.w}", h: "${d.h}", deep: "${d.deep}" }) } }
+    }
+    std.sys.Fs.write_atomic("${s.dir}/images/drawn.json", std.json.encode(out)) catch { _ => {} }
+}
+
+/// Asks for pictures that aren't there yet.
+pub fn State.wish(mut s: State, wishes: [Wish]) -> Vec<RAsk> {
+    let out: Vec<RAsk> = []
+    let waiting: Set<str> = Set.new()
+    for k in s.draw.asked.keys_view() { if s.draw.asked.lookup(k) is .Some(key) { let _ = waiting.insert(key.clone()) } }
+    for w in wishes {
+        let key = w.key()
+        if !waiting.insert(key.clone()) { continue }
+        s.draw.asked.insert(s.draw.next, move key)
+        out.push(.Run { call: RCall { id: s.draw.next, page: w.kind.clone(), code: w.text.clone() } })
+        s.draw.next += 1
+    }
+    out
+}
+
+/// Takes in a picture. Answers whether the page looks different now.
+pub fn State.take_drawn(mut s: State, move n: RNews) -> bool needs { std.sys.Fs } {
+    match move n {
+        .Doing { .. } => false
+        .Ended { .. } => {
+            let any = s.draw.asked.len() > 0
+            let keys: Vec<str> = []
+            for k in s.draw.asked.keys_view() { if s.draw.asked.lookup(k) is .Some(key) { keys.push(key.clone()) } }
+            for k in keys { s.draw.made.insert(k.clone(), Drawn { why: "This couldn't be drawn." }) }
+            s.draw.asked = Map.new()
+            any
+        }
+        .Done { id, text, plots, .. } => {
+            let .Some(key) = s.draw.asked.remove(id) else { return false }
+            let d = Drawn { why: if text.starts_with("! Error: ") { text[9..text.len()].clone() } else { "" } }
+            let size = text.split(" ")
+            if d.why.is_empty() && plots.len() == 1 && size.len() == 3 {
+                if keep_file(s.dir, plots[0], "draw-") is .Some(file) { d.src = file.src.clone(); d.w = number_of(size[0]); d.h = number_of(size[1]); d.deep = number_of(size[2]) }
+            }
+            if d.src.is_empty() && d.why.is_empty() { d.why = "This couldn't be drawn." }
+            s.draw.made.insert(key.clone(), move d)
+            if s.draw.asked.len() == 0 { s.save_drawn() }
+            true
+        }
+    }
+}
+
+/// Runs `body` with a worker that draws.
+@inline
+pub fn with_drawer(body: |std.sync.Channel<RAsk>, std.sync.Channel<RNews>| -> ()) needs { std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+    let calls = std.sync.Channel.unbounded<RAsk>()
+    let news = std.sync.Channel.unbounded<RNews>()
+    let dir = r_folder()
+    let me = std.sys.Process.self_path() catch { _ => "" }
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        tasks.push_linear(fork { r_worker("--draw-engine", me, dir, calls, news) })
+        body(calls, news)
+        std.sync.Channel.close(calls)
+        tasks.drain_with { move task => task.join_ok() }
+    }
+    std.sync.Channel.release(move calls)
+    std.sync.Channel.release(move news)
+}

@@ -31,6 +31,7 @@ pub struct PlotAt { pub src: str, pub x: f32, pub y: f32, pub w: f32, pub h: f32
 /// The output of the block `block`. Places in it count from the left of the text and from `top`.
 @derive(Eq)
 pub struct Under {
+    pub left: f32 = 0.0
     pub block: u64 = 0
     pub top: f32 = 0.0
     pub h: f32 = 0.0
@@ -276,7 +277,7 @@ priv fn Under.lay_rows(mut u: Under, t: RTable, top: f32, w: f32, most: f32) -> 
 }
 
 /// `text` in lines of about `per` bytes, broken between words.
-priv fn lines_of_words(text: str, per: u64) -> Vec<str> {
+pub fn lines_of_words(text: str, per: u64) -> Vec<str> {
     let out: Vec<str> = []
     let line = ""
     for word in text.split(" ") {

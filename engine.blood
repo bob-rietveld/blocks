@@ -66,6 +66,7 @@ priv fn show_page(address: str) needs { WebKit, std.mem.Arena } {
 pub fn source_of(path: str) -> Option<(str, str)> {
     for c in path.chars() { if !(c < 128 && is_alnum(c.to_u8()) || c == '.' || c == '_' || c == '-' || c == '/' || c == '+' || c == '~') { return .None } }
     if path.contains("..") || path.contains("//") || path.ends_with("/") { return .None }
+    if drawing_program(path) is .Some(p) { return .Some((p.0.clone(), path.clone())) }
     if path.starts_with("webr/") { return .Some(("https://webr.r-wasm.org/v$WEBR/${path[5..path.len()]}", "webr-$WEBR/${path[5..path.len()]}")) }
     if path.starts_with("repo/bin/emscripten/contrib/") { return .Some(("https://repo.r-wasm.org/${path[5..path.len()]}", path.clone())) }
     .None
@@ -169,6 +170,7 @@ priv fn supply(dir: str, path: str, serial: u64) -> Served needs { std.sys.Fs, s
         if status != 200 && !there { return plain(if status == 404 || status == 403 { "404 Not Found" } else { "502 Bad Gateway" }) }
     }
     let body = std.sys.Fs.read(file) catch { _ => return plain("500 Internal Server Error") }
+    if !is_meant(path, body) { std.sys.Fs.remove(file) catch { _ => {} }; return plain("502 Bad Gateway") }
     Served { status: "200 OK", kind: kind_of(path), body: move body, web: !there }
 }
 
@@ -209,8 +211,9 @@ priv fn read_request(fd: std.os.Fd) -> Option<(str, Vec<u8>)> needs { std.sys.Ne
     .Some((move first, got.slice_mut(head, head + size).to_vec()))
 }
 
-/// What the server works with. `pack` names the packages of the session it is to save, if that is its task.
-priv struct Place { dir: str, secret: str, me: str, pack: Vec<str> }
+/// What the server works with. `pack` names the packages of the session it is to save, if that is its task. With `draws` it draws and doesn't
+/// run R; see `drawer.blood`.
+priv struct Place { dir: str, secret: str, me: str, pack: Vec<str>, draws: bool }
 
 /// Answers requests one after another. A few of these run side by side. `session` is the saved session, or an
 /// empty file when there is none. It stays open, so that it is the same one until the end when a newer one
@@ -228,7 +231,7 @@ priv fn answer_all(listener: std.os.Fd, session: std.os.Fd, k: Place, jobs: std.
                 let path = parts[1][(k.secret.len() + 2)..parts[1].len()].clone()
                 bare = parts[0] == "HEAD"
                 r = match path {
-                    "" => Served { status: "200 OK", kind: "text/html; charset=utf-8", body: std.bytes.of_str(R_PAGE) }
+                    "" => Served { status: "200 OK", kind: "text/html; charset=utf-8", body: std.bytes.of_str(if k.draws { DRAW_PAGE } else { R_PAGE }) }
                     "setup.R" => Served { status: "200 OK", kind: "text/plain; charset=utf-8", body: std.bytes.of_str(R_SETUP) }
                     "next" => match jobs.recv_timeout(15_000_000_000) {
                         .Ok(line) => Served { status: "200 OK", kind: "application/json", body: std.bytes.of_str(line) }
@@ -316,7 +319,7 @@ priv fn give_up(dir: str) needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
 
 /// Runs the helper. It ends when its standard input does. With names of packages, it saves a session with
 /// those instead, and ends when that is done.
-pub fn run_engine(dir: str, pack: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks, WebKit } {
+pub fn run_engine(dir: str, pack: Vec<str>, draws: bool) -> u8 needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks, WebKit } {
     let bytes = std.sys.Random.bytes(24) catch { _ => return 1 }
     let packs = !pack.is_empty()
     if packs { std.sys.Fs.make_dir_all(dir) catch { _ => return 1 } }
@@ -326,7 +329,7 @@ pub fn run_engine(dir: str, pack: Vec<str>) -> u8 needs { std.os.Libc, std.sys.N
     if packs { std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { _ => return 0 } }
     let there = std.sys.Fs.exists("$dir/session") catch { _ => false }
     let session = std.sys.Fs.open(if packs { "$dir/session.new" } else if there { "$dir/session" } else { "/dev/null" }, if packs { .ReadWriteCreateTrunc } else { .Read }) catch { _ => return 1 }
-    let k = Place { dir: dir.clone(), secret: std.enc.base64_str(bytes, .UrlNoPad), me: std.sys.Process.self_path() catch { _ => "" }, pack: pack.clone() }
+    let k = Place { dir: dir.clone(), secret: std.enc.base64_str(bytes, .UrlNoPad), me: std.sys.Process.self_path() catch { _ => "" }, pack: pack.clone(), draws }
     defer std.sys.Fs.close_quiet(move session)
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { _ => return 1 }
     defer std.sys.Net.close_quiet(move listener)

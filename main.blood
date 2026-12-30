@@ -3,10 +3,13 @@ namespace blocks
 
 /// Hands what the window wants done to the worker, and takes in its answers.
 priv fn turn(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, calls: std.sync.Channel<Call>, news: std.sync.Channel<News>, stop: std.sync.Channel<u64>,
-    todo: std.sync.Channel<Errand>, words: std.sync.Channel<Word>, halt: std.sync.Channel<u64>, runs: std.sync.Channel<RAsk>, given: std.sync.Channel<RNews>)
+    todo: std.sync.Channel<Errand>, words: std.sync.Channel<Word>, halt: std.sync.Channel<u64>, runs: std.sync.Channel<RAsk>, given: std.sync.Channel<RNews>, wants: std.sync.Channel<RAsk>, drawn: std.sync.Channel<RNews>)
     needs { Ruler, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, ui.desktop.CredentialHost, ui.desktop.Host } {
     if msg is .Listen {
         while given.try_recv().ok() is .Some(n) { s.take_r(move n, mut cmds) }
+        let new = false
+        while drawn.try_recv().ok() is .Some(n) { if s.take_drawn(move n) { new = true } }
+        if new { s.laid = 0 }
         while words.try_recv().ok() is .Some(w) { s.take_word(move w, mut cmds) }
         let any = false
         while news.try_recv().ok() is .Some(n) { s.hear(move n, mut cmds); any = true }
@@ -36,7 +39,13 @@ priv fn turn(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, calls: std.syn
             .SaveKey { key } => { let ok = save_key(key); s.hear(.KeySaved { ok }, mut cmds); cmds.send(.Listen) }
         }
     }
+    s.do_chores(todo)
     s.layout()
+    if !s.wishes.is_empty() {
+        let list = std.mem.replace(mut s.wishes, [])
+        for a in s.wish(list) { let _ = wants.send(a.clone()) }
+        cmds.send(.Listen)
+    }
     s.load_pictures()
 }
 
@@ -46,8 +55,9 @@ priv fn turn(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, calls: std.syn
 pub fn main() -> u8 {
     provide { ui.WindowHost, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
         let words = std.os.args()
-        if words.len() >= 2 && words[0] == "--r-engine" { provide { WebKit } { std.os.exit(run_engine(words[1], [])) } }
-        if words.len() >= 3 && words[0] == "--r-pack" { provide { WebKit } { std.os.exit(run_engine(words[1], [words[i].clone() for i in 2..words.len()])) } }
+        if words.len() >= 2 && words[0] == "--r-engine" { provide { WebKit } { std.os.exit(run_engine(words[1], [], false)) } }
+        if words.len() >= 3 && words[0] == "--r-pack" { provide { WebKit } { std.os.exit(run_engine(words[1], [words[i].clone() for i in 2..words.len()], false)) } }
+        if words.len() >= 2 && words[0] == "--draw-engine" { provide { WebKit } { std.os.exit(run_engine(words[1], [], true)) } }
         if words.len() >= 2 && words[0] == "--to-markdown" { std.os.exit(convert(words)) }
         if words.len() >= 2 && words[0] == "--to-quarto" { std.os.exit(show_quarto(words[1])) }
         let script: Vec<str> = if words.len() > 4 && words[0] == "--headless-render" { [words[i].clone() for i in 4..words.len()] } else { [] }
@@ -59,17 +69,19 @@ pub fn main() -> u8 {
         let window = sh.host_handle()
         provide { WindowRuler(window) } {
             with_r { runs, given =>
+            with_drawer { wants, drawn =>
             with_substance { todo, words, halt =>
                 with_claude { calls, news, stop =>
                     let s = State.start(folder(), window)
                     s.drop_old_plots()
+                    s.load_drawn()
                     for face in 0..18 {
                         s.ascents.push(if sh.font_metrics(100.0, face.to_u8()) is .Some(m) { m.ascent / 100.0 } else { 0.95 })
                     }
                     s.layout()
                     let w = ui.Scene.open<Msg>(4096, 1120.0, 780.0)
                     ui.dispatch_with(mut w, mut s, .Refocus, draw) { mut s, move m, move c =>
-                        turn(mut s, move m, mut c, calls, news, stop, todo, words, halt, runs, given)
+                        turn(mut s, move m, mut c, calls, news, stop, todo, words, halt, runs, given, wants, drawn)
                         move c
                     }
                     // No display sends ticks to a test script, so each event is followed by some.
@@ -81,7 +93,7 @@ pub fn main() -> u8 {
                             if tick { std.time.sleep(std.time.millis(16)) }
                             let now = ui.engine.HostEvent { kind: ev.kind, mods: ev.mods, a: ev.a, b: ev.b, t_ns: ui.WindowHost.now_ns() }
                             let _ = sh.route_event_with(now, mut w, mut s, draw) { mut s, move m, move c =>
-                                turn(mut s, move m, mut c, calls, news, stop, todo, words, halt, runs, given)
+                                turn(mut s, move m, mut c, calls, news, stop, todo, words, halt, runs, given, wants, drawn)
                                 move c
                             }
                             let kind = w.step_host_with(s, mut sh, draw)
@@ -90,21 +102,25 @@ pub fn main() -> u8 {
                     }
                     if script.is_empty() {
                         sh.run_with(mut w, mut s, 16, draw) { mut s, move m, move c =>
-                            turn(mut s, move m, mut c, calls, news, stop, todo, words, halt, runs, given)
+                            turn(mut s, move m, mut c, calls, news, stop, todo, words, halt, runs, given, wants, drawn)
                             move c
                         }
                     }
                     s.save()
                     sh.close()
                     // A page that is on its way comes back with where it went, which has to be written down.
+                    // The last words typed still go, too.
                     for _ in 0..200 {
-                        if !(s.desk.step is .Sending) { break }
+                        s.send_rest()
+                        s.do_chores(todo)
+                        if !(s.desk.step is .Sending) && !s.sync.busy { break }
                         std.time.sleep(std.time.millis(50))
                         while words.try_recv().ok() is .Some(w) { let c: ui.Cmds<Msg> = ui.Cmds.new(); s.take_word(move w, mut c) }
                     }
                     // Leave at once, even when a request is still running.
                     std.os.exit(0)
                 }
+            }
             }
             }
         }

@@ -12,9 +12,24 @@ A small Mac app for writing in blocks, with Claude built in. It is the companion
 - **R:** type `/r` or ```` ```{r} ```` for a block of R code, and press Cmd+Enter to run it. Tables, plots and text show under the code. `library(tidyverse)` and other packages load by themselves.
 - **Claude:** press Cmd+J to ask for text or changes. You need your own Claude API key, which is kept in the Mac's keychain.
 - **Import:** Word, Excel, PowerPoint, OpenDocument, RTF, EPUB, PDF, web pages, CSV and Markdown.
-- **Substance:** save a page as a private document, or publish it as an article. Publishing always asks first.
+- **More blocks:** equations, diagrams, notes, tabs, columns, sliders and other controls, references, footnotes and dashboards, the way Substance has them.
+- **Substance:** open your documents, change them on your Mac, and publish them as articles. Publishing always asks first.
 
 Pages are saved on your Mac, in `~/Library/Application Support/Blocks`.
+
+## Substance
+
+![A document from Substance open in Blocks](docs/document.png)
+
+Choose "Open from Substance" in the sidebar for a list of your documents. A page of your own becomes a private document when you send it from the Substance panel. From then on the page and the document stay the same:
+
+- Blocks saves to Substance by itself, about three seconds after you stop typing. It sends only the blocks you changed.
+- Every 30 seconds it asks whether the open document changed in Substance, and brings the changes in. You don't see each other type.
+- Without internet you can keep writing. The changes go when there is a connection again and the page is open.
+- When the same block changed in both places, you see both and choose: keep yours, use the other one, or keep both. Nothing is overwritten in silence.
+- Shiny apps show as a card that opens them in Substance. They stay as they are when you save.
+
+This needs a Substance that has the addresses for it ([bob-rietveld/substance#252](https://github.com/bob-rietveld/substance/pull/252)). With an older one, Blocks still sends pages and publishes them, but can't open documents.
 
 ## R
 
@@ -43,6 +58,6 @@ The build is signed for local use only.
 ## Not there yet
 
 - Files with data for R, and interactive charts.
-- Bringing documents from Substance back into Blocks.
+- Running Shiny apps.
 
 [AGENTS.md](AGENTS.md) explains how the code is laid out and tested. The logo is drawn in `docs/logo.svg`, and `icon.icns` is made from it.

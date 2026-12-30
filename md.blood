@@ -543,6 +543,20 @@ pub fn to_md(blocks: [Block]) -> str {
                 continue
             }
             .Text => { if b.text.is_empty() { out.push("&nbsp;"); continue } }
+            .H4 => out.push("#### ")
+            .H5 => out.push("##### ")
+            .H6 => out.push("###### ")
+            .Toggle => out.push("- ")
+            .Math => { out.push("$$\n${b.text}\n$$"); continue }
+            .Diagram => { out.push("```mermaid\n${b.text}\n```"); continue }
+            .Dash => { out.push("````quarto-dashboard\n${b.text}\n````"); continue }
+            .Refs => { out.push("```bibtex\n${b.text}\n```"); continue }
+            .Caption => {}
+            .Part => { let t = b.attr("title"); if !t.is_empty() { out.push("**$t** ") }; if b.attr("kind") == "button" { out.push("[${b.text}](${b.attr("url")})"); continue } }
+            .Media => { out.push("[${b.media_name()}](${b.attr("url")})"); continue }
+            .Control => { out.push("`${b.control_code()}`"); continue }
+            .App => { out.push("*Shiny app*"); continue }
+            .Other => { out.push("*Something that only shows in Substance*"); continue }
         }
         write_inline(b, mut out)
     }
@@ -572,9 +586,10 @@ pub fn write_inline(b: Block, mut out: str) { write_inline_as(b, false, mut out)
 pub fn write_inline_as(b: Block, quarto: bool, mut out: str) {
     let i: u64 = 0
     while i < b.text.len() {
-        let link = b.marks[i] / LINK
+        if b.is_object(i) { out.push(object_source(b.extra(b.marks[i]))); i += 3; continue }
+        let link = link_of(b.marks[i])
         let end = i
-        while end < b.text.len() && b.marks[end] / LINK == link { end += 1 }
+        while end < b.text.len() && link_of(b.marks[end]) == link && !b.is_object(end) { end += 1 }
         let url = b.url_of(b.marks[i])
         let part = b.part(i, end)
         for j in 0..part.marks.len() { part.marks[j] = part.marks[j] & STYLE }

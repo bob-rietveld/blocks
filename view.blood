@@ -51,7 +51,8 @@ priv fn draw_line(s: State, l: Layout, mut v: ui.View<Msg>, at: u64) needs { Rul
     let b = s.ed.blocks[line.block]
     let y = line.y - s.scroll
     let look = b.kind.look()
-    let base = y + (line.h - look.size * 1.2) / 2.0 + ascent(s, look.face) * look.size
+    let size = b.font(0).size_pt
+    let base = y + line.up + (look.line_h + (if size > look.size { 6.0 } else { 0.0 }) - size * 1.2) / 2.0 + ascent(s, look.face) * size
     let (from, to) = s.ed.range()
     let own_end = at + 1 >= l.lines.len() || l.lines[at + 1].block != line.block || l.lines[at + 1].start > line.end
     let ai = !(s.ai.phase is .Off)
@@ -66,21 +67,85 @@ priv fn draw_line(s: State, l: Layout, mut v: ui.View<Msg>, at: u64) needs { Rul
             slab(mut v, "sel", at, x0, y, w, line.h, ui.Style { bg: .Some(ui.Color.srgb(190, 220, 250, 1.0)) })
         }
     }
-    let color = if b.kind is .Todo && b.done { faint() } else { ink() }
+    let own = ink_of(b.attr("textColor"))
+    let color = if b.kind is .Todo && b.done { faint() } else if b.is_dark() { paper() } else if own is .Some(t) { tint_color(t) } else { ink() }
     let i = line.start
     let x = line.x
     while i < line.end {
         let end = run_end(b, i, line.end)
         let mark = b.marks[i]
-        let font = font_of(b.kind, mark)
+        if b.is_object(i) {
+            x += draw_thing(s, mut v, b, at, i, x, base, line, color)
+            i = end
+            continue
+        }
+        let font = b.font(mark)
         let text = b.text[i..end]
+        let (own_ink, own_back) = colors_of(b, mark)
         let w = Ruler.width(text.clone(), font)
+        if own_back is .Some(t) { slab(mut v, "wash", at * 100000 + i, x, y + 2.0, w, line.h - 4.0, ui.Style { bg: .Some(tint_color(t)) }) }
         if (mark & CODE) != 0 { slab(mut v, "chip", at * 1000 + i, x - 2.0, y + 3.0, w + 4.0, line.h - 6.0, ui.Style { bg: .Some(ink().with_alpha(0.08)), radius: 4.0 }) }
-        words(mut v, "run", at * 100000 + i, x, base - ascent(s, font.face) * font.size_pt, w, text, font, if (mark & CODE) != 0 { ui.Color.srgb(196, 60, 50, 1.0) } else if mark >= LINK { ui.Color.srgb(24, 102, 184, 1.0) } else { color })
-        if mark >= LINK { slab(mut v, "under", at * 100000 + i, x, base + 2.5, w, 1.0, ui.Style { bg: .Some(ui.Color.srgb(24, 102, 184, 0.35)) }) }
+        words(mut v, "run", at * 100000 + i, x, base - ascent(s, font.face) * font.size_pt, w, text, font, if (mark & CODE) != 0 { ui.Color.srgb(196, 60, 50, 1.0) } else if link_of(mark) > 0 { ui.Color.srgb(24, 102, 184, 1.0) } else if own_ink is .Some(t) { tint_color(t) } else { color })
+        if (mark & UNDERLINE) != 0 { slab(mut v, "line", at * 100000 + i, x, base + 2.0, w, 1.0, ui.Style { bg: .Some(color) }) }
+        if link_of(mark) > 0 { slab(mut v, "under", at * 100000 + i, x, base + 2.5, w, 1.0, ui.Style { bg: .Some(ui.Color.srgb(24, 102, 184, 0.35)) }) }
         if (mark & STRIKE) != 0 || (b.kind is .Todo && b.done) { slab(mut v, "cut", at * 100000 + i, x, y + line.h / 2.0 + 1.0, w, 1.0, ui.Style { bg: .Some(color) }) }
         x += w
         i = end
+    }
+}
+
+/// The colours of text and of what is behind it, when it has its own.
+priv fn colors_of(b: Block, mark: u32) -> (Option<Tint>, Option<Tint>) {
+    let more = b.extra(mark)
+    let (front, back): (Option<Tint>, Option<Tint>) = (.None, .None)
+    if !more.starts_with("[") { return (front, back) }
+    let list = std.json.Value.parse(more) catch { _ => return (front, back) }
+    let i: u64 = 0
+    while list.at_view(i) is .Some(m) {
+        let one = thing_of(m.encode())
+        if one.kind == "textColor" { front = ink_of(attr_in(one.attrs, "stringValue")) }
+        if one.kind == "backgroundColor" { back = wash_of(attr_in(one.attrs, "stringValue")) }
+        i += 1
+    }
+    (front, back)
+}
+
+/// Draws what stands in the text and isn't text. Answers how wide it is.
+priv fn draw_thing(s: State, mut v: ui.View<Msg>, b: Block, at: u64, i: u64, x: f32, base: f32, line: Line, color: ui.Color) -> f32 needs { Ruler } {
+    let mark = b.marks[i]
+    let a = b.art(mark)
+    let w = art_width(b, mark)
+    if !a.src.is_empty() {
+        draw_shot(s, mut v, 2_000_000 + at * 1000 + i, a.src, Shot { block: line.block, x: x + 1.0, y: base + a.deep - a.h, w: a.w, h: a.h })
+        return w
+    }
+    let font = art_font(b, mark, a)
+    let text = if a.text.is_empty() { "?" } else { a.text.clone() }
+    let bad = text == "R error" || text.ends_with("?)") || text == "?"
+    if a.small { words(mut v, "note", at * 100000 + i, x + 1.0, base - ascent(s, font.face) * font.size_pt - 5.0, w, text, font, blue()); return w }
+    slab(mut v, "thing", at * 100000 + i, x + 1.0, line.y - s.scroll + 3.0, w - 2.0, line.h - 6.0, ui.Style { bg: .Some(ui.Color.srgb(35, 131, 226, 0.09)), radius: 4.0 })
+    words(mut v, "thingt", at * 100000 + i, x + 4.0, base - ascent(s, font.face) * font.size_pt, w - 8.0, text, font, if bad { ui.Color.srgb(190, 50, 42, 1.0) } else { color })
+    w
+}
+
+/// Draws a panel, a label or a symbol.
+priv fn draw_deco(s: State, mut v: ui.View<Msg>, name: str, ix: u64, d: Deco) {
+    let y = d.y - s.scroll
+    if y + d.h < 0.0 || y > s.page_h { return }
+    match d.shape {
+        .Fill => {
+            // A long panel is drawn only as far as it is in sight.
+            let low = std.num.min(y + d.h, s.page_h + 40.0)
+            let top = std.num.max(y, -20.0)
+            let look = ui.Style { bg: .Some(tint_color(d.tint)), radius: if top > y { 0.0 } else { d.round } }
+            if d.edge is .Some(t) { look.border = .Some(tint_color(t)); look.border_w = 1.0 }
+            slab(mut v, name, ix, d.x, top, d.w, low - top, look)
+        }
+        .Word => {
+            let font = ui.Font.sized(d.size, d.face)
+            words(mut v, name, ix, d.x, y + (d.h - d.size * 1.2) / 2.0, d.w, clip(mut v, d.text, font, d.w + 1.0), font, tint_color(d.tint))
+        }
+        .Icon => mark_icon(mut v, name, ix, d.x + d.w / 2.0 - 11.0, y + d.h / 2.0 - 11.0, d.text, d.size, tint_color(d.tint))
     }
 }
 
@@ -96,6 +161,15 @@ priv fn hint_of(s: State, block: u64) -> str {
         .Todo => "To-do"
         .Quote => "Quote"
         .R => "R code, such as library(tidyverse)"
+        .H4 => "Heading 4"
+        .H5 => "Heading 5"
+        .H6 => "Heading 6"
+        .Toggle => "Toggle"
+        .Math => "LaTeX, such as E = mc^2"
+        .Diagram => "Mermaid, such as flowchart LR"
+        .Refs => "BibTeX of the works you cite"
+        .Caption => "What the figure or table shows"
+        .Part => match b.attr("kind") { "tab" => "Name of the tab", "button" => "Button", "beside" => "Write a caption", "frame" => "Write a caption", "opening" => "What this is about", "note" => "Note", _ => "" }
         .Image => if s.ed.caret.block == block { "Write a caption" } else { "" }
         .Text => if s.ed.caret.block == block && s.ai.phase is .Off { "Type / for blocks, or ⌘J to ask Claude" } else { "" }
         _ => ""
@@ -169,15 +243,16 @@ priv fn draw_r(s: State, l: Layout, mut v: ui.View<Msg>, i: u64) needs { Ruler }
     let last = l.lines[spot.first + spot.lines - 1]
     let y = spot.y - s.scroll
     let top = y - 12.0 - R_HEAD
-    slab(mut v, "code", i, l.x, top, l.w, last.y + last.h - spot.y + 24.0 + R_HEAD, ui.Style { bg: .Some(shade(0.045)), radius: 6.0 })
+    let (x0, w0) = (spot.at.left, spot.at.wide)
+    slab(mut v, "code", i, x0, top, w0, last.y + last.h - spot.y + 24.0 + R_HEAD, ui.Style { bg: .Some(shade(0.045)), radius: 6.0 })
     let small = ui.Font.sized(12.0, MEDIUM)
     if top > -20.0 && top < s.page_h {
-        words(mut v, "rname", i, l.x + CODE_PAD, top + 7.0, 14.0, "R", small, blue())
+        words(mut v, "rname", i, x0 + CODE_PAD, top + 7.0, 14.0, "R", small, blue())
         let status = s.r_status(b)
         if !status.is_empty() {
             let plain = ui.Font.sized(12.0, REGULAR)
-            let short = clip(mut v, status, plain, l.w - 130.0)
-            words(mut v, "rsay", i, l.x + CODE_PAD + 18.0, top + 7.0, Ruler.width(short.clone(), plain), short, plain, soft())
+            let short = clip(mut v, status, plain, w0 - 130.0)
+            words(mut v, "rsay", i, x0 + CODE_PAD + 18.0, top + 7.0, Ruler.width(short.clone(), plain), short, plain, soft())
         }
         let r = l.run_box(i)
         let over = s.over_run is .Some(k) && k == i
@@ -192,19 +267,19 @@ priv fn draw_r(s: State, l: Layout, mut v: ui.View<Msg>, i: u64) needs { Ruler }
         let old = b.gave is .Some(g) && g.code != b.text
         for k in 0..u.bars.len() {
             let r = u.bars[k]
-            if base + r.y + r.h > 0.0 && base + r.y < s.page_h { slab(mut v, "outbar", i * 100000 + k, l.x + r.x, base + r.y, r.w, r.h, ui.Style { bg: .Some(tint_color(r.tint)) }) }
+            if base + r.y + r.h > 0.0 && base + r.y < s.page_h { slab(mut v, "outbar", i * 100000 + k, x0 + r.x, base + r.y, r.w, r.h, ui.Style { bg: .Some(tint_color(r.tint)) }) }
         }
         for k in 0..u.bits.len() {
             let t = u.bits[k]
             if base + t.y + t.h < 0.0 || base + t.y > s.page_h { continue }
             let font = ui.Font.sized(t.size, t.face)
             let color = tint_color(t.tint)
-            words(mut v, "outword", i * 100000 + k, l.x + t.x, base + t.y + (t.h - t.size * 1.2) / 2.0, t.w, t.text, font, if old { color.with_alpha(0.5) } else { color })
+            words(mut v, "outword", i * 100000 + k, x0 + t.x, base + t.y + (t.h - t.size * 1.2) / 2.0, t.w, t.text, font, if old { color.with_alpha(0.5) } else { color })
         }
         for k in 0..u.plots.len() {
             let p = u.plots[k]
-            draw_shot(s, mut v, 1_000_000 + i * 1000 + k, p.src, Shot { block: i, x: l.x + p.x, y: base + p.y, w: p.w, h: p.h })
-            if old { slab(mut v, "outveil", i * 1000 + k, l.x + p.x, base + p.y, p.w, p.h, ui.Style { bg: .Some(paper().with_alpha(0.5)) }) }
+            draw_shot(s, mut v, 1_000_000 + i * 1000 + k, p.src, Shot { block: i, x: x0 + p.x, y: base + p.y, w: p.w, h: p.h })
+            if old { slab(mut v, "outveil", i * 1000 + k, x0 + p.x, base + p.y, p.w, p.h, ui.Style { bg: .Some(paper().with_alpha(0.5)) }) }
         }
     }
 }
@@ -215,10 +290,15 @@ priv fn draw_block(s: State, l: Layout, mut v: ui.View<Msg>, i: u64) needs { Rul
     let y = p.y - s.scroll
     let first = l.lines[p.first]
     let (from, to) = s.ed.range()
+    if p.h < 0.0 { return }
+    if b.kind.is_code() && !(b.kind is .Code || b.kind is .R) && !b.shut {
+        let last = l.lines[p.first + p.lines - 1]
+        slab(mut v, "code", i, p.at.left, y - 12.0, p.at.wide, last.y + last.h - p.y + 24.0, ui.Style { bg: .Some(shade(0.045)), radius: 6.0 })
+    }
     match b.kind {
-        .Code => slab(mut v, "code", i, l.x, y - 12.0, l.w, p.h + 24.0, ui.Style { bg: .Some(shade(0.045)), radius: 6.0 })
+        .Code => slab(mut v, "code", i, p.at.left, y - 12.0, p.at.wide, p.h + 24.0, ui.Style { bg: .Some(shade(0.045)), radius: 6.0 })
         .R => draw_r(s, l, mut v, i)
-        .Quote => slab(mut v, "bar", i, l.x, y, 3.0, p.h, ui.Style { bg: .Some(ink()) })
+        .Quote => slab(mut v, "bar", i, p.at.left, y, 3.0, p.h, ui.Style { bg: .Some(ink()) })
         .Bullet => {
             let dot = b.depth % 3
             let look = ui.Style { bg: .Some(if dot == 1 { paper() } else { ink() }), border: .Some(ink()), border_w: if dot == 1 { 1.2 } else { 0.0 }, radius: if dot == 2 { 0.0 } else { 3.0 } }
@@ -237,16 +317,22 @@ priv fn draw_block(s: State, l: Layout, mut v: ui.View<Msg>, i: u64) needs { Rul
         }
         .Divider => {
             let picked = from != to && from.block <= i && to.block >= i
-            slab(mut v, "rule", i, l.x, y + 10.0, l.w, if picked { 3.0 } else { 1.0 }, ui.Style { bg: .Some(if picked { blue() } else { shade(0.18) }) })
+            slab(mut v, "rule", i, p.at.left, y + 10.0, p.at.wide, if picked { 3.0 } else { 1.0 }, ui.Style { bg: .Some(if picked { blue() } else { shade(0.18) }) })
         }
         _ => {}
     }
     if b.kind is .Table { draw_grid(s, l, mut v, i) }
-    if b.kind is .Image { draw_picture(s, l, mut v, i) }
+    if l.shot_at(i) is .Some(_) { draw_picture(s, l, mut v, i) }
+    if b.kind.is_bare() && !(b.kind is .Divider) || (b.shut && !b.is_tab()) {
+        let chosen = from.block <= i && to.block >= i && s.ai.phase is .Off && s.focused
+        if chosen { slab(mut v, "chosen", i, p.at.left - 2.0, y - 2.0, p.at.wide + 4.0, p.h + 2.0, ui.Style { border: .Some(blue().with_alpha(0.6)), border_w: 1.5, radius: 9.0 }) }
+        return
+    }
+    if b.is_tab() && b.shut { return }
     let hint = hint_of(s, i)
     if !hint.is_empty() {
-        let font = font_of(b.kind, 0)
-        words(mut v, "hint", i, p.x, y + (first.h - font.size_pt * 1.2) / 2.0, 400.0, hint, font, faint().with_alpha(0.8))
+        let font = b.font(0)
+        words(mut v, "hint", i, first.x, first.y - s.scroll + first.up + (b.kind.look().line_h - font.size_pt * 1.2) / 2.0, 400.0, hint, font, faint().with_alpha(0.8))
     }
     for at in p.first..(p.first + p.lines) {
         let ly = l.lines[at].y - s.scroll
@@ -258,6 +344,7 @@ priv fn draw_caret(s: State, l: Layout, mut v: ui.View<Msg>) needs { Ruler } {
     if !(s.ai.phase is .Off) || !s.focused || s.key_open || s.link_open || s.ed.selecting() { return }
     let c = s.ed.caret
     let line = l.lines[l.line_of(c)]
+    if line.h == 0.0 || s.form.is_some() || (s.ed.blocks[c.block].kind.is_bare() && !(s.ed.blocks[c.block].kind is .Divider)) || s.ed.blocks[c.block].shut { return }
     let look = s.ed.blocks[c.block].kind.look()
     let x = l.x_of(s.ed.blocks, c)
     let y = line.y - s.scroll
@@ -279,21 +366,25 @@ priv fn draw_page(s: State, l: Layout, mut v: ui.View<Msg>, h: f32) needs { Rule
         let z = l.lines[l.line_of(s.ai.to)]
         slab(mut v, "new", 0, l.x - 12.0, a.y - s.scroll - 4.0, l.w + 24.0, z.y + z.h - a.y + 8.0, ui.Style { bg: .Some(ui.Color.over_srgb(paper(), clay(), 0.08)), radius: 6.0 })
     }
+    for i in 0..l.back.len() { draw_deco(s, mut v, "back", i, l.back[i]) }
     for i in 0..l.spots.len() {
         let p = l.spots[i]
-        if p.y + p.h + 30.0 < s.scroll || p.y - 60.0 > s.scroll + h { continue }
+        // The picture of a block can start above its text.
+        let first = if l.shot_at(i) is .Some(shot) { std.num.min(p.y, shot.y) } else { p.y }
+        if p.y + p.h + 30.0 < s.scroll || first - 60.0 > s.scroll + h { continue }
         draw_block(s, l, mut v, i)
     }
+    for i in 0..l.front.len() { draw_deco(s, mut v, "front", i, l.front[i]) }
     draw_caret(s, l, mut v)
     if s.hover is .Some(i) && i > 0 && i < l.spots.len() && s.ai.phase is .Off && s.drag is .None {
         let (top, tall) = l.grip(i)
         let y = top - s.scroll + (tall - 22.0) / 2.0
-        mark_icon(mut v, "plus", 0, l.x - 49.0, y, "plus", 14.0, faint())
-        mark_icon(mut v, "grip", 0, l.x - 25.0, y, "circle.grid.2x2.fill", 11.0, faint())
+        mark_icon(mut v, "plus", 0, l.spots[i].at.edge - 49.0, y, "plus", 14.0, faint())
+        mark_icon(mut v, "grip", 0, l.spots[i].at.edge - 25.0, y, "circle.grid.2x2.fill", 11.0, faint())
     }
     if s.drag is .Move { dest, moved } && moved {
         let y = if dest < l.spots.len() { l.spots[dest].y - 4.0 } else { l.h + 2.0 }
-        slab(mut v, "drop", 0, l.x, y - s.scroll, l.w, 3.0, ui.Style { bg: .Some(blue().with_alpha(0.6)), radius: 1.5 })
+        slab(mut v, "drop", 0, if dest < l.spots.len() { l.spots[dest].at.left } else { l.x }, y - s.scroll, if dest < l.spots.len() { l.spots[dest].at.wide } else { l.w }, 3.0, ui.Style { bg: .Some(blue().with_alpha(0.6)), radius: 1.5 })
     }
 }
 
@@ -333,7 +424,7 @@ priv fn draw_menu(s: State, l: Layout, mut v: ui.View<Msg>, h: f32) needs { Rule
     let (x, top, tall): (f32, f32, f32) = match s.menu {
         .None => return
         .Slash(from) => { let line = l.lines[l.line_of(from)]; (l.x_of(s.ed.blocks, from), line.y - s.scroll, line.h) }
-        .Handle(block) => { let (top, tall) = l.grip(std.num.min(block, l.spots.len() - 1)); (l.x - 30.0, top - s.scroll, tall) }
+        .Handle(block) => { let (top, tall) = l.grip(std.num.min(block, l.spots.len() - 1)); (l.spots[std.num.min(block, l.spots.len() - 1)].at.edge - 30.0, top - s.scroll, tall) }
     }
     let items = s.items()
     if items.is_empty() { return }
@@ -364,7 +455,7 @@ priv fn tool(mut v: ui.View<Msg>, name: str, symbol: str, label: str, on: bool, 
 
 /// The bar that floats over selected text.
 priv fn draw_tools(s: State, l: Layout, mut v: ui.View<Msg>) needs { Ruler } {
-    if !s.ed.selecting() || !(s.ai.phase is .Off) || !(s.drag is .None) || !(s.menu is .None) || s.key_open || s.link_open { return }
+    if !s.ed.selecting() || !(s.ai.phase is .Off) || !(s.drag is .None) || !(s.menu is .None) || s.key_open || s.link_open || s.form.is_some() { return }
     let (from, to) = s.ed.range()
     if to.block == 0 { return }
     let line = l.lines[l.line_of(from)]
@@ -462,6 +553,102 @@ priv fn draw_link(s: State, l: Layout, mut v: ui.View<Msg>) needs { Ruler } {
             }
         }
         v.key(.Escape, ui.Mods {}, .LinkClose)
+    }
+}
+
+/// The panel for the settings of a block, or for something in the text.
+priv fn draw_form(s: State, l: Layout, mut v: ui.View<Msg>, h: f32) needs { Ruler } {
+    let .Some(f) = s.form else { return }
+    if f.block >= l.spots.len() { return }
+    let spot = l.spots[f.block]
+    let p = Pos { block: f.block, at: f.at ?? 0 }
+    let line = l.lines[l.line_of(p)]
+    let wide: f32 = 420.0
+    let tall = 56.0 + 60.0 * f.rows.len().to_f32() + 32.0
+    let left = if f.at.is_some() { l.x_of(s.ed.blocks, p) - 8.0 } else { spot.at.left }
+    let x = std.num.max(std.num.min(left, s.page_w - wide - 10.0), 8.0)
+    let under = (if f.at.is_some() { line.y + line.h } else { std.num.min(spot.y + spot.h, spot.y + 60.0) }) - s.scroll + 6.0
+    let y = std.num.max(std.num.min(under, h - tall - 10.0), BAR + 4.0)
+    v.stack("form", spot_box(x, y, wide, tall)) { mut v =>
+        let look = card(mut v)
+        v.col("card", ui.Box { w: .Fixed(wide), h: .Fixed(tall), gap: 6.0, style: look }) { mut v =>
+            let head = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(ink()) })
+            let small = v.style(ui.Style { font: ui.Font.sized(12.0, REGULAR), color: .Some(soft()) })
+            v.row("title", ui.Box { h: .Fixed(24.0), align: .Center, pad: ui.Insets.xy(7.0, 0.0) }) { mut v => v.text("t", f.title, head) }
+            let first = true
+            for i in 0..f.rows.len() {
+                let r = f.rows[i]
+                v.col_at("row", i, ui.Box { h: .Fixed(54.0), gap: 2.0, pad: ui.Insets.xy(7.0, 0.0) }) { mut v =>
+                    v.text("l", r.label, small)
+                    if r.among.is_empty() {
+                        let field = v.style(ui.Style { overlay: true, blocks_input: false, font: ui.Font.sized(13.5, REGULAR), color: if r.value.is_empty() { .None } else { .Some(ink()) }, caret_ink: .Some(clay()), pad: ui.Insets.xy(8.0, 6.0), bg: .Some(shade(0.035)), radius: 6.0, border_w: 0.0 })
+                        v.field("f", "", r.value, ui.FieldSpec { h: .Fixed(32.0), style: field }) { move t => .FormText { at: i, text: move t } }
+                        v.on_key(.Enter, ui.Mods {}, .FormSave)
+                        v.on_key(.Escape, ui.Mods {}, .FormClose)
+                    } else {
+                        v.row("among", ui.Box { h: .Fixed(32.0), gap: 5.0, align: .Center }) { mut v =>
+                            for k in 0..r.among.len() {
+                                let (value, label) = r.among[k]
+                                let on = value == r.value
+                                let pill = v.style(ui.Style { overlay: true, blocks_input: false, radius: 6.0, pad: ui.Insets.xy(9.0, 0.0), bg: .Some(if on { blue() } else { shade(0.06) }) })
+                                v.row_at("o", k, ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: pill }) { mut v =>
+                                    let st = v.style(ui.Style { font: ui.Font.sized(12.5, MEDIUM), color: .Some(if on { paper() } else { ink() }) })
+                                    v.text("n", label, st)
+                                }
+                                v.on_click(.FormPick { at: i, text: value.clone() })
+                                v.describe_click_label(label)
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = first
+            v.row("foot", ui.Box { h: .Fixed(32.0), align: .Center, gap: 7.0, pad: ui.Insets.xy(7.0, 0.0) }) { mut v =>
+                push(mut v, "save", "Done", true, .FormSave)
+                push(mut v, "close", "Cancel", false, .FormClose)
+            }
+        }
+        v.key(.Escape, ui.Mods {}, .FormClose)
+    }
+}
+
+/// The list of documents in Substance.
+priv fn draw_docs(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
+    if !s.sync.picking { return }
+    let w: f32 = 520.0
+    let h = std.num.min(vh - 80.0, 520.0)
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0, 0, 0, 0.3)) })
+    v.stack("docs", ui.Box { w: .Fill, h: .Fill, style: scrim, pad: ui.Insets { left: (vw - w) / 2.0, top: (vh - h) / 2.5 } }) { mut v =>
+        let look = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(paper()), radius: 12.0, shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.25, pad: ui.Insets.all(18.0) })
+        v.col("panel", ui.Box { w: .Fixed(w), h: .Fixed(h), gap: 9.0, style: look }) { mut v =>
+            let big = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD), color: .Some(ink()) })
+            let body = v.style(ui.Style { font: ui.Font.sized(13.0, REGULAR), color: .Some(soft()) })
+            v.row("top", ui.Box { w: .Fill, h: .Fixed(26.0), align: .Center }) { mut v =>
+                v.text("title", "Documents in Substance", big)
+                v.space()
+                push(mut v, "close", "Close", false, .DocsClose)
+            }
+            let field = v.style(ui.Style { overlay: true, blocks_input: false, font: ui.Font.sized(14.0, REGULAR), color: if s.sync.words.is_empty() { .None } else { .Some(ink()) }, caret_ink: .Some(clay()), pad: ui.Insets.xy(10.0, 8.0), bg: .Some(shade(0.035)), radius: 7.0, border_w: 0.0 })
+            v.field("find", "Search", s.sync.words, ui.FieldSpec { h: .Fixed(36.0), style: field }) { move t => .DocsText { text: move t } }
+            v.on_key(.Escape, ui.Mods {}, .DocsClose)
+            let found = s.found_docs()
+            if found.len() > 0 { v.on_key(.Enter, ui.Mods {}, .DocsPick { id: found[0].id.clone() }) }
+            if !s.sync.docs_say.is_empty() { v.text("say", s.sync.docs_say, body) }
+            if s.desk.connected && s.sync.docs_say.is_empty() && found.is_empty() { v.text("none", "No document has these words in its name.", body) }
+            if !s.sync.docs_say.is_empty() && !s.desk.connected {
+                v.row("join", ui.Box { h: .Fixed(32.0), align: .Center }) { mut v => push(mut v, "connect", "Connect to Substance…", true, .Desk { press: .Join }) }
+            }
+            v.scroll("list", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
+                for i in 0..found.len() {
+                    let d = found[i]
+                    let here = false
+                    for p in s.pages { if p.doc == d.id { here = true } }
+                    let side = if here { "On this Mac" } else if !d.may_edit { "Read only" } else { clip(mut v, d.folder, ui.Font.sized(12.0, REGULAR), 130.0) }
+                    let name = clip(mut v, if d.title.is_empty() { "Untitled" } else { d.title.clone() }, ui.Font.sized(13.5, REGULAR), w - 230.0)
+                    row(mut v, i, if here { "checkmark.icloud" } else { "doc.text" }, name, side, false, soft(), .DocsPick { id: d.id.clone() })
+                }
+            }
+        }
     }
 }
 
@@ -601,7 +788,9 @@ priv fn draw_desk(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
             v.row("foot", ui.Box { align: .Center, gap: 8.0, h: .Fixed(30.0) }) { mut v =>
                 match d.step {
                     .Ready => {
-                        if !d.connected { push(mut v, "connect", "Connect", true, .Desk { press: .Connect }) }
+                        if s.synced() && d.connected {
+                            if !public || s.sent.article_print != page_print(s.ed.blocks) { push(mut v, "publish", if public { "Update the article…" } else { "Publish…" }, true, .Desk { press: .Publish }) }
+                        } else if !d.connected { push(mut v, "connect", "Connect", true, .Desk { press: .Connect }) }
                         else {
                             let sent = has && s.sent.print == d.print
                             if !sent { push(mut v, "save", if !has { "Save as a private document" } else if public { "Update only the document" } else { "Send changes" }, !public, .Desk { press: .Save }) }
@@ -620,6 +809,7 @@ priv fn draw_desk(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
                     }
                     .Conflict => {
                         push(mut v, "replace", "Replace it", true, .Desk { press: .Replace })
+                        if s.sync.waiting.is_some() { push(mut v, "theirs", "Use the one in Substance", false, .Desk { press: .Theirs }) }
                         push(mut v, "see", "Look in Substance", false, .Desk { press: .See })
                         push(mut v, "close", "Cancel", false, .Desk { press: .Close })
                     }
@@ -667,12 +857,13 @@ priv fn draw_side(s: State, mut v: ui.View<Msg>) {
         let strong = v.style(ui.Style { font: ui.Font.sized(13.5, MEDIUM), color: .Some(ink()) })
         side_row(mut v, "new", 0, "square.and.pencil", "New page", "⌘N", false, plain, .NewPage)
         side_row(mut v, "import", 0, "square.and.arrow.down", "Import", "⌘O", false, plain, .Import)
+        side_row(mut v, "docs", 0, "icloud", "Open from Substance", "", false, plain, .DocsOpen)
         v.spacer("gap", .Fill, .Fixed(10.0))
         v.scroll("list", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
             for i in 0..s.pages.len() {
                 let title = if i == s.open { title_of(s.ed.blocks) } else { s.pages[i].title.clone() }
                 let short = clip(mut v, title, ui.Font.sized(13.5, MEDIUM), SIDE - 74.0)
-                side_row(mut v, "page", i, "doc.text", short, "", i == s.open, if i == s.open { strong } else { plain }, .Open { at: i })
+                side_row(mut v, "page", i, if s.pages[i].doc.is_empty() { "doc.text" } else { "icloud" }, short, "", i == s.open, if i == s.open { strong } else { plain }, .Open { at: i })
             }
         }
         side_row(mut v, "key", 0, "key", "Claude API key", "", false, plain, .KeyOpen)
@@ -711,7 +902,8 @@ priv fn draw_bar(s: State, mut v: ui.View<Msg>, w: f32) {
         v.space()
         let n = s.ed.word_count()
         let busy = s.ed.rev != s.saved && s.note != "Couldn't save"
-        v.text("note", if busy { "Editing…" } else { s.note.clone() }, small)
+        let now = s.standing_now()
+        v.text("note", if !now.is_empty() { move now } else if busy { "Editing…" } else { s.note.clone() }, small)
         v.text("count", "$n ${if n == 1 { "word" } else { "words" }}", small)
         ui.kit.button(mut v, "desk", "Substance", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Light, .Desk { press: .Open })
         ui.kit.button(mut v, "copy", "Copy as Markdown", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Light, .CopyAll)
@@ -732,6 +924,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) needs { Ruler } {
         }
         draw_key(s, mut v, vw, h)
         draw_desk(s, mut v, vw, h)
+        draw_docs(s, mut v, vw, h)
     }
 }
 
@@ -745,5 +938,6 @@ priv fn draw_main(s: State, l: Layout, mut v: ui.View<Msg>, w: f32, h: f32) need
     draw_tools(s, l, mut v)
     draw_table_tools(s, l, mut v)
     draw_link(s, l, mut v)
+    draw_form(s, l, mut v, h)
     draw_ai(s, l, mut v, h)
 }

@@ -2,7 +2,27 @@
 namespace blocks
 
 @derive(Copy, Eq, Show, std.Json)
-pub enum Kind { Title, Text, H1, H2, H3, Bullet, Number, Todo, Quote, Code, Divider, Table, Image, R }
+pub enum Kind {
+    Title, Text, H1, H2, H3, Bullet, Number, Todo, Quote, Code, Divider, Table, Image, R
+    H4, H5, H6
+    /// A line that opens and closes what is nested under it.
+    Toggle
+    /// LaTeX on its own line, and a Mermaid diagram.
+    Math, Diagram
+    /// A slider, choice or switch that sets an R variable.
+    Control
+    /// One of Substance's layout parts: a note, tab, button, picture beside text, frame, opening and
+    /// what slides have. Which one is in the attribute `kind`.
+    Part
+    /// The numbered caption of a figure or table, and the works that are cited, as BibTeX.
+    Caption, Refs
+    /// A video, sound or file.
+    Media
+    /// A Quarto dashboard and a Shiny app: their source.
+    Dash, App
+    /// Something this version doesn't know. It is kept as it is.
+    Other
+}
 
 pub const BOLD: u32 = 1
 pub const ITALIC: u32 = 2
@@ -10,17 +30,37 @@ pub const CODE: u32 = 4
 pub const STRIKE: u32 = 8
 /// The part of a mark that is style. The rest is `LINK` times the place of a link in the block's
 /// `urls`, counted from one.
-pub const STYLE: u32 = 15
-pub const LINK: u32 = 16
+pub const UNDERLINE: u32 = 16
+pub const STYLE: u32 = 31
+pub const LINK: u32 = 32
+/// Above the link comes the place in the block's `extras`, counted from one too.
+pub const EXTRA: u32 = 131072
+const LINKS: u32 = 131040
+
+/// Stands in the text for something that isn't text, such as an equation. Its mark says what it is.
+pub const OBJECT: str = "\u{FFFC}"
 
 /// The most blocks can be indented.
-const DEEPEST: u64 = 6
+const DEEPEST: u64 = 24
 /// Steps kept for undo.
 const MOST_UNDO: u64 = 200
 
 /// A plot that R drew: its file in the `images` folder, and its size on the page.
 @derive(Eq, Show, std.Json)
-pub struct Plot { pub src: str, pub w: u64, pub h: u64 }
+pub struct Plot {
+    pub src: str, pub w: u64, pub h: u64
+    /// Its id in Substance, once it is there.
+    @std.Json(omit_empty) pub id: str = ""
+}
+
+/// The column a block is in: the ids of the set of columns and of its own, and how wide it is
+/// beside the others.
+@derive(Eq, Show, std.Json)
+pub struct Col { pub list: str, pub id: str, pub width: str = "1" }
+
+/// How something in a sentence shows: words, or a picture that goes `deep` below the line.
+@derive(Eq, Show)
+pub struct Art { pub text: str = "", pub src: str = "", pub w: f32 = 0.0, pub h: f32 = 0.0, pub deep: f32 = 0.0, pub small: bool = false }
 
 /// What a block of R code gave, and the code that gave it.
 @derive(Eq, Show, std.Json)
@@ -31,6 +71,9 @@ pub struct Outcome {
     pub text: str = ""
     pub plots: Vec<Plot> = []
     pub failed: bool = false
+    /// Whether it ran here, and when. What came from Substance has its own word on that.
+    pub ours: bool = false
+    @std.Json(omit_empty) pub at: str = ""
 }
 
 @derive(Eq, Show)
@@ -50,6 +93,23 @@ pub struct Block {
     /// Of R code: what it gave, and its number while it waits or runs, which isn't saved.
     pub gave: Option<Outcome> = .None
     pub job: u64 = 0
+    /// The block's id in Substance, and there its settings as JSON; see `node.blood`.
+    pub id: str = ""
+    pub attrs: str = ""
+    /// What marks point at besides links: the JSON of something in the text, or of a list of marks.
+    pub extras: Vec<str> = []
+    pub col: Option<Col> = .None
+    /// Whether what is nested under it is hidden, or for a tab whether another one shows.
+    pub folded: bool = false
+    /// 1 for a block that was also changed in Substance, 2 for how it is there, and 3 for one that
+    /// was deleted there. The person chooses.
+    pub clash: u64 = 0
+    /// How things look now, which isn't saved: the extras, words ahead of the text, whether it is
+    /// in something folded, and whether its picture shows instead of its source.
+    pub arts: Vec<Art> = []
+    pub lead: str = ""
+    pub hid: bool = false
+    pub shut: bool = false
 }
 
 pub fn Outcome.shows(g: Outcome, name: str) -> bool {
@@ -66,42 +126,110 @@ pub fn Pos.before(a: Pos, b: Pos) -> bool { a.block < b.block || (a.block == b.b
 pub fn Kind.is_list(k: Kind) -> bool { k is .Bullet || k is .Number || k is .Todo }
 
 /// Whether the block's text can be bold, italic and so on.
-pub fn Kind.is_rich(k: Kind) -> bool { !(k.is_code() || k is .Title || k is .Divider) }
+pub fn Kind.is_rich(k: Kind) -> bool { !(k.is_code() || k is .Title || k.is_bare()) }
 
-pub fn Kind.is_code(k: Kind) -> bool { k is .Code || k is .R }
+pub fn Kind.is_code(k: Kind) -> bool { k is .Code || k is .R || k is .Math || k is .Diagram || k is .Dash || k is .Refs }
+
+/// Whether the block has no text of its own.
+pub fn Kind.is_bare(k: Kind) -> bool { k is .Divider || k is .Control || k is .App || k is .Media || k is .Other }
+
+pub fn Kind.is_heading(k: Kind) -> bool { k is .H1 || k is .H2 || k is .H3 || k is .H4 || k is .H5 || k is .H6 }
+
+/// Whether blocks nested under it are in it.
+pub fn Kind.holds(k: Kind) -> bool { k is .Toggle || k is .Part }
 
 /// Whether the block is more than its text, so that other text can't be joined to it.
-pub fn Kind.is_solid(k: Kind) -> bool { k is .Table || k is .Image || k is .Divider }
+pub fn Kind.is_solid(k: Kind) -> bool { k is .Table || k is .Image || k.is_bare() }
 
 pub fn Block.new(kind: Kind, text: str) -> Block {
     Block { kind, text: text.clone(), marks: Vec.filled(text.len(), 0u32) }
 }
 
-/// The part of `b` between two offsets, with the same kind. Only all of a block has what its code gave.
+/// The part of `b` between two offsets, with the same kind. Only all of a block has what its code gave,
+/// and only the start of one is still that block.
 pub fn Block.part(b: Block, from: u64, to: u64) -> Block {
-    Block { kind: b.kind, depth: b.depth, done: b.done, text: b.text[from..to].clone(), marks: b.marks.slice(from, to), urls: b.urls.clone(), src: b.src.clone(), px_w: b.px_w, px_h: b.px_h, wide: b.wide, gave: if from == 0 && to == b.text.len() { b.gave.clone() } else { .None } }
+    Block { kind: b.kind, depth: b.depth, done: b.done, text: b.text[from..to].clone(), marks: b.marks.slice(from, to), urls: b.urls.clone(), src: b.src.clone(), px_w: b.px_w, px_h: b.px_h, wide: b.wide, gave: if from == 0 && to == b.text.len() { b.gave.clone() } else { .None }
+        id: if from == 0 { b.id.clone() } else { "" }, attrs: b.attrs.clone(), extras: b.extras.clone(), col: b.col.clone(), arts: b.arts.clone(), folded: b.folded && from == 0, clash: b.clash }
 }
 
 pub fn Block.append(mut b: Block, other: Block) {
     b.text.push(other.text)
     let plain = !b.kind.is_rich()
+    let (last, extra): (u32, u32) = (0, 0)
     for m in other.marks {
-        let link = if m < LINK { 0u32 } else { b.link_to(other.urls[(m / LINK - 1).to_u64()]) }
-        b.marks.push(if plain { 0u32 } else { (m & STYLE) | link })
+        // The bytes of one thing keep one place; each other thing gets its own.
+        if extra_of(m) != last { last = extra_of(m); extra = b.extra_to(other.extra(m)); if extra > 0 && extra_of(extra).to_u64() == b.arts.len() + 1 { b.arts.push(other.art(m)) } }
+        let link = if link_of(m) == 0 { 0u32 } else { b.link_to(other.url_of(m)) }
+        b.marks.push(if plain { extra } else { (m & STYLE) | link | extra })
     }
+}
+
+/// The places in `urls` and in `extras` that a mark points at, counted from one.
+pub fn link_of(m: u32) -> u32 { (m & LINKS) / LINK }
+pub fn extra_of(m: u32) -> u32 { m / EXTRA }
+
+/// The mark for text with something extra. Things that stand in the text get a place each.
+pub fn Block.extra_to(mut b: Block, json: str) -> u32 {
+    if json.is_empty() { return 0 }
+    if json.starts_with("[") { for i in 0..b.extras.len() { if b.extras[i] == json { return (i + 1).to_u32() * EXTRA } } }
+    if b.extras.len() >= 32000 { return 0 }
+    b.extras.push(json.clone())
+    b.extras.len().to_u32() * EXTRA
+}
+
+pub fn Block.extra(b: Block, mark: u32) -> str {
+    let i = extra_of(mark).to_u64()
+    if i == 0 || i > b.extras.len() { "" } else { b.extras[i - 1].clone() }
+}
+
+pub fn Block.art(b: Block, mark: u32) -> Art {
+    let i = extra_of(mark).to_u64()
+    if i == 0 || i > b.arts.len() { Art {} } else { b.arts[i - 1].clone() }
+}
+
+/// Whether something that isn't text stands at `at`.
+pub fn Block.is_object(b: Block, at: u64) -> bool { at + 3 <= b.text.len() && b.text.byte(at) == 0xEF && b.text.byte(at + 1) == 0xBF && b.text.byte(at + 2) == 0xBC && extra_of(b.marks[at]) > 0 }
+
+/// The mark of the letter at `at`; none for something that isn't text.
+priv fn Block.letter_mark(b: Block, at: u64) -> u32 { if b.is_object(b.text.floor_char_boundary(at)) { 0 } else { b.marks[at] } }
+
+/// Adds something that isn't text at the end.
+pub fn Block.add_object(mut b: Block, json: str) {
+    let mark = b.extra_to(json)
+    b.text.push(OBJECT)
+    for _ in 0..3 { b.marks.push(mark) }
+}
+
+/// Writes what stands in the text as the source it has, for places that only hold text.
+pub fn Block.unpack(mut b: Block) {
+    if !b.text.contains(OBJECT) { return }
+    let out = b.part(0, 0)
+    let i: u64 = 0
+    while i < b.text.len() {
+        if b.is_object(i) { out.add(object_source(b.extra(b.marks[i])), 0, ""); i += 3; continue }
+        let end = i + 1
+        while end < b.text.len() && !b.is_object(end) { end += 1 }
+        out.append(b.part(i, end))
+        i = end
+    }
+    b.text = out.text.clone()
+    b.marks = out.marks.clone()
+    b.urls = out.urls.clone()
+    b.extras = out.extras.clone()
 }
 
 /// The mark for text that links to `url`.
 pub fn Block.link_to(mut b: Block, url: str) -> u32 {
     if url.is_empty() { return 0 }
     for i in 0..b.urls.len() { if b.urls[i] == url { return (i + 1).to_u32() * LINK } }
+    if b.urls.len() >= 4094 { return 0 }
     b.urls.push(url.clone())
     b.urls.len().to_u32() * LINK
 }
 
 /// Where the text with this mark links to; empty when it doesn't.
 pub fn Block.url_of(b: Block, mark: u32) -> str {
-    let i = (mark / LINK).to_u64()
+    let i = link_of(mark).to_u64()
     if i == 0 || i > b.urls.len() { "" } else { b.urls[i - 1].clone() }
 }
 
@@ -131,14 +259,15 @@ pub fn Block.cut(mut b: Block, from: u64, to: u64) {
 
 /// Gives the block another kind and drops what that kind can't hold.
 pub fn Block.become(mut b: Block, kind: Kind) {
+    if b.kind != kind { b.attrs = if b.kind.is_heading() && kind.is_heading() { b.attrs.clone() } else if kind.is_rich() { look_attrs(b.attrs) } else { "" } }
+    if !kind.is_rich() { b.unpack() }
     b.kind = kind
-    if !kind.is_list() { b.depth = 0 }
     if !(kind is .Todo) { b.done = false }
-    if kind is .Divider { b.text = ""; b.marks = [] }
+    if kind.is_bare() { b.text = ""; b.marks = [] }
     if !(kind is .Image) { b.src = "" }
     if !(kind is .R) { b.gave = .None; b.job = 0 }
     if !(kind is .Table) && b.text.contains("\x1f") || b.text.contains("\x1e") && !(kind is .Table) { b.flatten() }
-    if !kind.is_rich() { for i in 0..b.marks.len() { b.marks[i] = 0 } }
+    if !kind.is_rich() { for i in 0..b.marks.len() { b.marks[i] = 0 }; b.extras = []; b.arts = [] }
 }
 
 pub struct Snap { pub blocks: Vec<Block>, pub caret: Pos, pub anchor: Pos }
@@ -160,6 +289,9 @@ pub struct Editor {
     pub run: Run = .None
     /// Counts edits, so the window knows when to lay out and save.
     pub rev: u64 = 0
+    /// Starts the ids of new blocks, and how many there were. Without it they get none.
+    pub seed: str = ""
+    pub born: u64 = 0
 }
 
 pub fn Editor.new(move blocks: Vec<Block>) -> Editor {
@@ -180,14 +312,18 @@ pub fn Editor.take_out(mut e: Editor, at: u64) -> Block { e.blocks.remove(at) ca
 pub fn Editor.tidy(mut e: Editor) {
     if e.blocks.is_empty() { e.blocks.push(Block.new(.Title, "")) }
     e.blocks[0].become(.Title)
+    e.blocks[0].id = ""
     let most: u64 = 0
+    let seen: Set<str> = Set.new()
     for i in 1..e.blocks.len() {
         if e.blocks[i].kind is .Title { e.blocks[i].kind = .H1 }
-        if e.blocks[i].kind.is_list() {
-            e.blocks[i].depth = std.num.min(e.blocks[i].depth, std.num.min(most, DEEPEST))
-            most = e.blocks[i].depth + 1
-        } else { e.blocks[i].depth = 0; most = 0 }
+        e.blocks[i].depth = std.num.min(e.blocks[i].depth, std.num.min(most, DEEPEST))
+        most = e.blocks[i].depth + 1
+        // A copy is a block of its own. Both sides of a clash have the same id.
+        if !e.blocks[i].id.is_empty() && e.blocks[i].clash != 2 && !seen.insert(e.blocks[i].id.clone()) { e.blocks[i].id = "" }
+        if e.blocks[i].id.is_empty() && !e.seed.is_empty() { e.born += 1; e.blocks[i].id = "${e.seed}-${e.born}" }
     }
+    e.tidy_columns()
     e.caret = e.clamp(e.caret)
     e.anchor = e.clamp(e.anchor)
 }
@@ -369,16 +505,42 @@ pub fn Editor.drop_range(mut e: Editor, from: Pos, to: Pos) {
     e.tidy()
 }
 
+/// Sets of columns are whole: their blocks stand together, and there are two columns at least.
+priv fn Editor.tidy_columns(mut e: Editor) {
+    // What is put between the blocks of a column is in it.
+    for i in 2..e.blocks.len() {
+        if e.blocks[i].col is .Some(_) { continue }
+        let before = e.blocks[i - 1].col.clone()
+        let .Some(c) = before else { continue }
+        for k in (i + 1)..e.blocks.len() { if e.blocks[k].col is .Some(d) { if d.list == c.list { e.blocks[i].col = .Some(c.clone()) }; break } }
+    }
+    let seen: Set<str> = Set.new()
+    let i: u64 = 1
+    while i < e.blocks.len() {
+        let .Some(c) = e.blocks[i].col.clone() else { i += 1; continue }
+        let end = i
+        let columns: Vec<str> = []
+        while end < e.blocks.len() && e.blocks[end].col is .Some(d) && d.list == c.list {
+            let again = columns.contains(d.id)
+            if again && columns[columns.len() - 1] != d.id { break }
+            if !again { columns.push(d.id.clone()) }
+            end += 1
+        }
+        if columns.len() < 2 || !seen.insert(c.list.clone()) { for k in i..end { e.blocks[k].col = .None } }
+        i = end
+    }
+}
+
 /// The style new text gets at the caret. Inside a link it is part of the link; at its ends it isn't.
 pub fn Editor.mark_here(e: Editor) -> u32 {
     if e.pending is .Some(m) { return m }
     let (from, _) = e.range()
     let b = e.blocks[from.block]
-    let after = if from.at < b.marks.len() { b.marks[from.at] } else { 0u32 }
+    let after = if from.at < b.marks.len() { b.letter_mark(from.at) } else { 0u32 }
     if e.selecting() && from.at < b.marks.len() { return after }
     if from.at == 0 { return after & STYLE }
-    let before = b.marks[from.at - 1]
-    if before / LINK == after / LINK { before } else { before & STYLE }
+    let before = b.letter_mark(from.at - 1)
+    (before & STYLE) | (if link_of(before) == link_of(after) { before & LINKS } else { 0u32 }) | (if extra_of(before) == extra_of(after) { extra_of(before) * EXTRA } else { 0u32 })
 }
 
 /// Types `text` at the caret, in place of the selection.
@@ -390,8 +552,8 @@ pub fn Editor.type_text(mut e: Editor, text: str) {
     e.keep(.Typing)
     let (from, to) = e.range()
     if from != to { e.drop_range(from, to) }
-    if e.blocks[from.block].kind is .Divider {
-        e.add(from.block + 1, Block {})
+    if e.blocks[from.block].kind.is_bare() {
+        e.add(from.block + 1, Block { depth: e.blocks[from.block].depth, col: e.blocks[from.block].col.clone() })
         from = Pos { block: from.block + 1, at: 0 }
     }
     e.blocks[from.block].splice(from.at, text, if e.blocks[from.block].kind.is_rich() { mark } else { 0 })
@@ -428,6 +590,7 @@ priv fn Editor.inline_shortcut(mut e: Editor) {
         return
     }
     if text.ends_with(")") && e.link_shortcut(first_at) { return }
+    if (text.ends_with("$") || text.ends_with("`")) && e.object_shortcut(first_at) { return }
     let (sign, bit) = if text.ends_with("**") { ("**", BOLD) } else if text.ends_with("~~") { ("~~", STRIKE) }
         else if text.ends_with("*") { ("*", ITALIC) } else if text.ends_with("`") { ("`", CODE) } else { return }
     let n = sign.len()
@@ -460,6 +623,10 @@ priv fn shortcut(text: str) -> Option<(Kind, bool)> {
         "#" => .Some((.H1, false))
         "##" => .Some((.H2, false))
         "###" => .Some((.H3, false))
+        "####" => .Some((.H4, false))
+        "#####" => .Some((.H5, false))
+        "######" => .Some((.H6, false))
+        "$$" => .Some((.Math, false))
         "-" => .Some((.Bullet, false))
         "*" => .Some((.Bullet, false))
         "+" => .Some((.Bullet, false))
@@ -548,6 +715,12 @@ pub fn Editor.enter(mut e: Editor) {
         e.tidy()
         return
     }
+    // An empty line at the end of what is nested steps out of it.
+    if b.text.is_empty() && b.kind is .Text && b.depth > 0 && !(p.block + 1 < e.blocks.len() && e.blocks[p.block + 1].depth >= b.depth) {
+        e.blocks[p.block].depth -= 1
+        e.tidy()
+        return
+    }
     if b.kind is .Title && p.at == b.text.len() && e.blocks.len() == 2 && e.blocks[1].kind is .Text && e.blocks[1].text.is_empty() {
         e.go(Pos { block: 1, at: 0 }, false)
         return
@@ -562,7 +735,9 @@ pub fn Editor.enter(mut e: Editor) {
         e.tidy()
         return
     }
-    if !(kind.is_list() || kind is .Quote) { next.become(.Text) }
+    if !(kind.is_list() || kind is .Quote || (kind is .Toggle && b.folded)) { next.become(.Text); next.attrs = look_attrs(next.attrs) }
+    // What is written after a line that holds others goes into it.
+    if kind.holds() && !b.folded && (kind is .Toggle || b.attr("kind") == "tab" || (p.block + 1 < e.blocks.len() && e.blocks[p.block + 1].depth > depth)) { next.depth = depth + 1 }
     let size = b.text.len()
     e.blocks[p.block].cut(p.at, size)
     e.add(p.block + 1, move next)
@@ -598,7 +773,7 @@ priv fn Editor.erase(mut e: Editor, goal: Pos) {
     let (a, z) = if to.before(e.caret) { (to, e.caret) } else { (e.caret, to) }
     if a.block != z.block { e.run = .None }
     e.keep(if a.block == z.block { .Erasing } else { .None })
-    if a.block != z.block && e.blocks[a.block].kind is .Divider {
+    if a.block != z.block && e.blocks[a.block].kind.is_bare() {
         let _ = e.take_out(a.block)
         e.go(Pos { block: a.block, at: 0 }, false)
         e.tidy()
@@ -614,13 +789,13 @@ pub fn Editor.backspace(mut e: Editor, word: bool) {
         if b.bare().is_empty() { e.run = .None; e.keep(.None); e.blocks[p.block].become(.Text) }
         return
     }
-    if !e.selecting() && p.at == 0 && p.block > 0 && b.kind is .Text && (e.blocks[p.block - 1].kind is .Table || e.blocks[p.block - 1].kind is .Image) {
+    if !e.selecting() && p.at == 0 && p.block > 0 && b.kind is .Text && e.blocks[p.block - 1].kind.is_solid() && !(e.blocks[p.block - 1].kind is .Divider) {
         // Text can't join a table or a picture, so the caret goes there and only an empty line goes.
         if b.text.is_empty() && p.block + 1 < e.blocks.len() { e.run = .None; e.keep(.None); let _ = e.take_out(p.block); e.tidy() }
         e.go(Pos { block: p.block - 1, at: e.blocks[p.block - 1].text.len() }, false)
         return
     }
-    if !e.selecting() && p.at == 0 && p.block > 0 && !(b.kind is .Text) {
+    if !e.selecting() && p.at == 0 && p.block > 0 && (!(b.kind is .Text) || b.depth > 0) {
         // At the start of a styled block, the first press takes the style off.
         e.run = .None
         e.keep(.None)
@@ -680,7 +855,7 @@ pub fn Editor.toggle_mark(mut e: Editor, bit: u32) {
         if !e.blocks[i].kind.is_rich() { continue }
         let a = if i == from.block { from.at } else { 0 }
         let z = if i == to.block { to.at } else { e.blocks[i].text.len() }
-        for j in a..z { e.blocks[i].marks[j] = if on { e.blocks[i].marks[j] | bit } else { e.blocks[i].marks[j] & ~bit } }
+        for j in a..z { if !e.blocks[i].is_object(e.blocks[i].text.floor_char_boundary(j)) { e.blocks[i].marks[j] = if on { e.blocks[i].marks[j] | bit } else { e.blocks[i].marks[j] & ~bit } } }
     }
 }
 
@@ -718,7 +893,9 @@ pub fn Editor.indent(mut e: Editor, deeper: bool) {
     e.run = .None
     e.keep(.None)
     for i in from.block..=to.block {
-        if !e.blocks[i].kind.is_list() { continue }
+        // Other blocks can only go into what holds blocks, and out again.
+        let into = e.blocks[i].kind.is_list() || (i > 1 && (e.blocks[i - 1].depth > e.blocks[i].depth || (e.blocks[i - 1].depth == e.blocks[i].depth && (e.blocks[i - 1].kind.holds() || e.blocks[i - 1].kind.is_list()))))
+        if i == 0 || (deeper && !into) { continue }
         if deeper { e.blocks[i].depth += 1 } else if e.blocks[i].depth > 0 { e.blocks[i].depth -= 1 }
     }
     e.tidy()
@@ -735,7 +912,7 @@ pub fn Editor.toggle_done(mut e: Editor, block: u64) {
 pub fn Editor.new_below(mut e: Editor) -> u64 {
     let at = e.caret.block
     let b = e.blocks[at]
-    let next = Block { kind: if b.kind.is_list() { b.kind } else { .Text }, depth: b.depth }
+    let next = Block { kind: if b.kind.is_list() { b.kind } else { .Text }, depth: b.depth, col: b.col.clone() }
     e.run = .None
     e.keep(.None)
     e.add(at + 1, move next)
@@ -866,6 +1043,7 @@ priv fn Editor.place(mut e: Editor, more: [Block]) {
             if i > 0 { new.append(Block.new(.Text, if here is .Title { " " } else { "\n" })) }
             let b = more[i].clone()
             b.flatten()
+            if !here.is_rich() { b.unpack() }
             if here is .Title { b.text = b.text.replace("\n", " ") }
             new.append(b)
         }
@@ -877,8 +1055,8 @@ priv fn Editor.place(mut e: Editor, more: [Block]) {
         e.go(Pos { block: p.block, at }, false)
         return
     }
-    if here is .Image {
-        // Goes below the picture.
+    if here is .Image || (here.is_bare() && !(here is .Divider)) {
+        // Goes below it.
         e.add(p.block + 1, Block {})
         p = Pos { block: p.block + 1, at: 0 }
         here = .Text
@@ -929,7 +1107,7 @@ pub fn numbers(blocks: [Block]) -> Vec<u64> {
     let out: Vec<u64> = []
     let counts: Vec<u64> = Vec.filled(DEEPEST + 1, 0)
     for b in blocks {
-        if !b.kind.is_list() { for i in 0..counts.len() { counts[i] = 0 }; out.push(0); continue }
+        if !b.kind.is_list() { for i in b.depth..counts.len() { counts[i] = 0 }; out.push(0); continue }
         for i in (b.depth + 1)..counts.len() { counts[i] = 0 }
         if b.kind is .Number { counts[b.depth] += 1; out.push(counts[b.depth]) }
         else { counts[b.depth] = 0; out.push(0) }

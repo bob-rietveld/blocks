@@ -3,7 +3,7 @@ namespace blocks
 
 /// A stretch of text in one style, and where it links to.
 @derive(std.Json)
-pub struct SavedRun { pub len: u64, pub mark: u32, @std.Json(omit_empty) pub url: str = "" }
+pub struct SavedRun { pub len: u64, pub mark: u32, @std.Json(omit_empty) pub url: str = "", @std.Json(omit_empty) pub extra: str = "" }
 
 @derive(std.Json)
 pub struct SavedBlock {
@@ -15,6 +15,12 @@ pub struct SavedBlock {
     pub wide: u64 = 0
     /// Of R code: empty, or what it gave.
     @std.Json(omit_empty) pub gave: Vec<Outcome> = []
+    @std.Json(omit_empty) pub id: str = ""
+    @std.Json(omit_empty) pub attrs: str = ""
+    /// Empty, or the column it is in.
+    @std.Json(omit_empty) pub col: Vec<Col> = []
+    pub folded: bool = false
+    pub clash: u64 = 0
 }
 
 /// Where a page went in Substance, and what was sent.
@@ -35,8 +41,8 @@ pub struct Sent {
 @derive(std.Json)
 pub struct SavedPage { pub version: u64, pub blocks: Vec<SavedBlock>, @std.Json(omit_empty) pub sent: Vec<Sent> = [] }
 
-const NAMES: [str; 14] = ["title", "text", "h1", "h2", "h3", "bullet", "number", "todo", "quote", "code", "divider", "table", "image", "r"]
-const KINDS: [Kind; 14] = [.Title, .Text, .H1, .H2, .H3, .Bullet, .Number, .Todo, .Quote, .Code, .Divider, .Table, .Image, .R]
+const NAMES: [str; 28] = ["title", "text", "h1", "h2", "h3", "bullet", "number", "todo", "quote", "code", "divider", "table", "image", "r", "h4", "h5", "h6", "toggle", "math", "diagram", "control", "part", "caption", "refs", "media", "dash", "app", "other"]
+const KINDS: [Kind; 28] = [.Title, .Text, .H1, .H2, .H3, .Bullet, .Number, .Todo, .Quote, .Code, .Divider, .Table, .Image, .R, .H4, .H5, .H6, .Toggle, .Math, .Diagram, .Control, .Part, .Caption, .Refs, .Media, .Dash, .App, .Other]
 
 priv fn name_of(kind: Kind) -> str {
     for i in 0..KINDS.len { if KINDS[i] == kind { return NAMES[i].clone() } }
@@ -51,10 +57,11 @@ pub fn save_page(blocks: [Block], sent: Sent) -> str {
         let last: u32 = 0
         for m in b.marks {
             if !marks.is_empty() && last == m { marks[marks.len() - 1].len += 1 }
-            else { marks.push(SavedRun { len: 1, mark: m & STYLE, url: b.url_of(m) }) }
+            else { marks.push(SavedRun { len: 1, mark: m & STYLE, url: b.url_of(m), extra: b.extra(m) }) }
             last = m
         }
-        page.blocks.push(SavedBlock { kind: name_of(b.kind), depth: b.depth, done: b.done, text: b.text.clone(), marks: move marks, src: b.src.clone(), px_w: b.px_w, px_h: b.px_h, wide: if b.kind is .Image { b.wide } else { 0 }, gave: if b.gave is .Some(g) { [g.clone()] } else { [] } })
+        page.blocks.push(SavedBlock { kind: name_of(b.kind), depth: b.depth, done: b.done, text: b.text.clone(), marks: move marks, src: b.src.clone(), px_w: b.px_w, px_h: b.px_h, wide: if b.kind is .Image { b.wide } else { 0 }, gave: if b.gave is .Some(g) { [g.clone()] } else { [] }
+            id: b.id.clone(), attrs: b.attrs.clone(), col: if b.col is .Some(c) { [c.clone()] } else { [] }, folded: b.folded, clash: b.clash })
     }
     std.json.encode(page)
 }
@@ -72,20 +79,28 @@ pub fn load_all(text: str) -> Option<(Vec<Block>, Sent)> {
     for b in page.blocks {
         let kind: Kind = .Text
         for i in 0..NAMES.len { if NAMES[i] == b.kind { kind = KINDS[i] } }
-        let one = Block { kind, depth: b.depth, done: b.done, text: b.text.clone(), px_w: b.px_w, px_h: b.px_h, wide: if b.wide == 0 { 100 } else { std.num.clamp(b.wide, 10, 100) } }
+        let one = Block { kind, depth: b.depth, done: b.done, text: b.text.clone(), px_w: b.px_w, px_h: b.px_h, wide: if b.wide == 0 { 100 } else { std.num.clamp(b.wide, 10, 100) }
+            id: b.id.clone(), attrs: b.attrs.clone(), folded: b.folded, clash: b.clash, col: if b.col.is_empty() { .None } else { .Some(b.col[0].clone()) } }
         // Only a bare file name, so that a page can't show files from elsewhere.
-        if kind is .Image && is_picture_name(b.src) { one.src = b.src.clone() }
+        if (kind is .Image || kind is .Part) && is_picture_name(b.src) { one.src = b.src.clone() }
+        if kind is .Media { one.src = b.src.clone() }
         for r in b.marks {
-            let mark = (r.mark & STYLE) | one.link_to(web_address(r.url))
+            let mark = (r.mark & STYLE) | one.link_to(r.url) | one.extra_to(r.extra)
             for _ in 0..std.num.min(r.len, b.text.len() - one.marks.len()) { one.marks.push(mark) }
         }
         while one.marks.len() < b.text.len() { one.marks.push(0) }
         if kind is .R && !b.gave.is_empty() {
             let g = b.gave[0].clone()
-            g.plots = [p.clone() for p in b.gave[0].plots if is_picture_name(p.src)]
+            g.plots = [p.clone() for p in b.gave[0].plots if is_picture_name(p.src) || p.src.is_empty()]
             one.gave = .Some(move g)
         }
-        if kind is .Table { one = table_of(one.grid()) }
+        if kind is .Table {
+            let whole = table_of(one.grid())
+            one.text = whole.text.clone()
+            one.marks = whole.marks.clone()
+            one.urls = whole.urls.clone()
+            one.extras = whole.extras.clone()
+        }
         out.push(move one)
     }
     if out.is_empty() { return .None }
@@ -93,7 +108,11 @@ pub fn load_all(text: str) -> Option<(Vec<Block>, Sent)> {
 }
 
 /// A page in the sidebar.
-pub struct Page { pub file: str, pub title: str }
+pub struct Page {
+    pub file: str, pub title: str
+    /// Its document in Substance, when it follows one.
+    pub doc: str = ""
+}
 
 /// Where pages are kept.
 pub fn folder() -> str needs { std.sys.Env } {
@@ -115,8 +134,9 @@ pub fn list_pages(dir: str) -> Vec<Page> needs { std.sys.Fs } {
     let out: Vec<Page> = []
     for f in found {
         if !f.name.ends_with(".json") || f.name.starts_with(".") { continue }
-        let .Some((blocks, _)) = read_page(dir, f.name) else { continue }
-        out.push(Page { file: f.name.clone(), title: title_of(blocks) })
+        let .Some((blocks, sent)) = read_page(dir, f.name) else { continue }
+        let follows = std.sys.Fs.exists("$dir/substance/${f.name}") catch { _ => false }
+        out.push(Page { file: f.name.clone(), title: title_of(blocks), doc: if follows { sent.doc.clone() } else { "" } })
     }
     out.sort_by { a, b => b.file.cmp(a.file) }
     out
