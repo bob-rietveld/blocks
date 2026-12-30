@@ -75,7 +75,7 @@ test "results are kept with the page, and arrive on the page that asked" {
         let td = std.r#test.TempDir.with_prefix("blocks")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir = td.join("pages")?
-        let s = blocks.State.start(dir, 0)
+        let s = blocks.State.start(dir, blocks.SUBSTANCE, 0)
         let cmds: ui.Cmds<blocks.Msg> = ui.Cmds.new()
         s.add_page()
         s.ed.type_text("Page")
@@ -118,7 +118,7 @@ test "R gets ready for the packages of a page before a block is run" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("blocks")?
         defer std.r#test.TempDir.close_quiet(move td)
-        let s = blocks.State.start(td.join("pages")?, 0)
+        let s = blocks.State.start(td.join("pages")?, blocks.SUBSTANCE, 0)
         s.add_page()
         s.warm_r(true)
         assert s.asks.is_empty()

@@ -54,12 +54,16 @@ pub fn State.standing(s: State) -> str {
         if s.sent.article.is_empty() { return "$head It is private: only you can see it." }
         return if s.sent.article_print == page_print(s.ed.blocks) { "$head Readers see it as it is now." } else { "$head Readers see an older version until you update the article." }
     }
+    if s.away() { return "This page belongs to ${if s.sent.server == SUB_DEV { "the dev server" } else { "Substance itself, not the dev server" }}. Choose that server in Settings to send or publish it. What you write is saved on this Mac until then." }
     if s.sent.doc.is_empty() { return "This page is only on this Mac. Saving it to Substance makes a private document that only you can see. From then on the two keep up with each other." }
     let same = s.sent.print == s.desk.print
     if s.sent.article.is_empty() { return if same { "Substance has this page as a private document, with everything that is on it now." } else { "You changed this page after you last sent it to Substance." } }
     if s.sent.article_print == s.desk.print { return "This page is published. Readers see it as it is now." }
     if same { "Your document in Substance is up to date. Readers still see an older version." } else { "You changed this page after you last sent it. Readers see an older version." }
 }
+
+/// Whether the open page has its document on another server than the one in use. It is never sent to this one.
+pub fn State.away(s: State) -> bool { s.sent.is_away(s.shelf.tree.home) }
 
 /// The page without an answer of Claude that still waits for a yes.
 priv fn State.settled(s: State) -> Paper { if s.ai.base is .Some(base) { paper_of(base.blocks) } else { paper_of(s.ed.blocks) } }
@@ -112,7 +116,7 @@ pub fn State.on_press(mut s: State, press: Press, mut cmds: ui.Cmds<Msg>) needs 
 
 /// Lets the page keep up with a document from now on. Answers false when this Substance can't.
 priv fn State.join(mut s: State) -> bool needs { std.sys.Fs } {
-    if s.sync.old || s.synced() { return false }
+    if s.away() || s.sync.old || s.synced() { return false }
     if s.desk.busy() { return true }
     s.desk.step = .Sending
     s.desk.note = ""
@@ -122,7 +126,7 @@ priv fn State.join(mut s: State) -> bool needs { std.sys.Fs } {
 }
 
 priv fn State.send_page(mut s: State, overwrite: bool, fresh: bool) needs { std.sys.Fs } {
-    if s.desk.busy() { return }
+    if s.desk.busy() || s.away() { return }
     s.save()
     if s.saved != s.ed.rev { s.desk.note = "This page couldn't be saved on this Mac, so it wasn't sent."; return }
     s.desk.step = .Sending

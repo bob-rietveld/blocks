@@ -115,11 +115,66 @@ test "a list without folders is told apart from an empty one" {
     assert blocks.read_folders("{\"folders\":[{\"id\":\"a\",\"name\":\"A\",\"parentId\":null,\"isBook\":true}]}") is .Some(l) && l == [blocks.FarFolder { id: "a", name: "A", up: "", book: true }]
 }
 
-test "each server has its own sign-in, pages and address" {
+test "each server has its own sign-in and address" {
     assert blocks.account_of(blocks.SUBSTANCE) != blocks.account_of(blocks.SUB_DEV)
     assert blocks.app_of(blocks.SUBSTANCE) != blocks.app_of(blocks.SUB_DEV)
-    assert blocks.pages_of("/x", false) == "/x" && blocks.pages_of("/x", true) == "/x/dev"
     assert !blocks.is_trial(blocks.SUBSTANCE) && !blocks.is_trial(blocks.SUB_DEV) && blocks.is_trial("http://127.0.0.1:1")
+}
+
+test "folders of two servers show together, and each only hears about its own" {
+    let t = blocks.Tree { home: "real" }
+    t.add("a", "Folder A", "")
+    t.meet([far("f1", "One", "")], [], [])
+    t.home = "dev"
+    // The pages with a document on the other server come without it.
+    let pages: Vec<blocks.Page> = [page("here", "d1"), page("there", "")]
+    t.move_page("there", "a")
+    let docs: Vec<blocks.Doc> = [doc("d1", "")]
+    t.meet([far("f9", "Trying", "")], docs, pages)
+    open_all(mut t)
+    assert sketch(t, pages) == "Folder A -there One Trying here"
+    assert t.next_deed(docs, pages, Set.new()) is .None
+    // A name, a place and a deletion of the other server's wait for it.
+    t.rename("s-f1", "Uno")
+    t.move_page("here", "a")
+    t.drop("s-f1")
+    assert t.next_deed(docs, pages, Set.new()) is .None
+    t.add("b", "New here", "")
+    assert send_all(mut t, docs, pages) == ["{\"do\":\"make\",\"name\":\"New here\",\"parentId\":null}"]
+    t.home = "real"
+    assert send_all(mut t, [], []) == ["{\"do\":\"remove\",\"folderId\":\"f1\"}", "{\"do\":\"make\",\"name\":\"Folder A\",\"parentId\":null}"]
+}
+
+test "the pages of the dev server join the others once, and stay whole" {
+    let base = blocks.Sent { server: blocks.SUB_DEV, doc: "d1" }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/m/dev/images")?
+        std.sys.Fs.make_dir_all("/m/dev/substance")?
+        assert blocks.write_page("/m", "1.json", [blocks.Block.new(.Title, "Mine")], blocks.Sent {})
+        assert blocks.write_page("/m/dev", "2.json", blocks.welcome(), blocks.Sent {})
+        assert blocks.write_page("/m/dev", "3.json", [blocks.Block.new(.Title, "Paper")], base)
+        std.sys.Fs.write("/m/dev/images/p.png", [1, 2, 255])?
+        std.sys.Fs.write("/m/dev/substance/3.json", [1])?
+        let theirs = blocks.Tree {}
+        theirs.set_quiet("3.json", true)
+        assert blocks.write_tree("/m/dev", theirs)
+        let ours = blocks.Tree {}
+        ours.add("a", "Folder A", "")
+        assert blocks.write_tree("/m", ours)
+        blocks.join_dev("/m")
+        assert std.sys.Fs.read("/m/images/p.png")? == [1, 2, 255]
+        let real = blocks.list_pages("/m", blocks.SUBSTANCE)
+        assert real.len() == 2 && real[0].title == "Paper" && real[0].away && real[0].doc == "" && !real[1].away
+        let dev = blocks.list_pages("/m", blocks.SUB_DEV)
+        assert dev.len() == 2 && dev[0].doc == "d1" && !dev[0].away
+        let all = blocks.read_tree("/m")
+        assert all.folders.len() == 1 && all.folders[0].home == blocks.SUBSTANCE && all.is_quiet("3.json")
+        // Deleted later, it doesn't come back.
+        std.sys.Fs.remove("/m/3.json")?
+        blocks.join_dev("/m")
+        assert blocks.list_pages("/m", blocks.SUB_DEV).len() == 1
+        assert std.sys.Fs.exists("/m/dev/3.json")?
+    }
 }
 
 test "hidden R code shows only what it gave, until the caret is in it" {

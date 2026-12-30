@@ -398,10 +398,11 @@ pub fn State.can_leave(mut s: State) -> bool needs { std.sys.Fs, std.sys.Clock }
     true
 }
 
-pub fn State.start(dir: str, window: u64) -> State needs { std.sys.Fs, std.sys.Clock } {
+pub fn State.start(dir: str, home: str, window: u64) -> State needs { std.sys.Fs, std.sys.Clock } {
     let s = State { ed: Editor.empty(), dir: dir.clone(), window }
-    s.pages = list_pages(dir)
+    s.pages = list_pages(dir, home)
     s.shelf.tree = read_tree(dir)
+    s.shelf.tree.home = home.clone()
     // Folders keep up with Substance on pages that aren't in it too.
     for p in s.pages { if !p.doc.is_empty() { s.jobs.push(.Desk { want: .Look }); break } }
     if s.pages.is_empty() {
@@ -416,7 +417,7 @@ pub fn State.start(dir: str, window: u64) -> State needs { std.sys.Fs, std.sys.C
     s
 }
 
-priv fn welcome() -> Vec<Block> {
+pub fn welcome() -> Vec<Block> {
     let out: Vec<Block> = [Block.new(.Title, "Welcome to Blocks")]
     for b in from_md("Everything on a page is a block. Type **/** on an empty line to choose one, or use Markdown: `#` and a space makes a heading, `-` a list, `[]` a to-do.\n\n## Try it\n\n- [ ] Tick this box\n- [ ] Select some text and make it **bold**, *italic* or `code`\n- [ ] Drag a block by the handle on its left\n- [ ] Press ⌘J and ask Claude to write something\n\n> Pages save by themselves as you type.\n\n&nbsp;") { out.push(b.clone()) }
     out

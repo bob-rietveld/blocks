@@ -70,9 +70,10 @@ and pages go the old way.
 - `shelf.blood` has the folders. `meet` brings Substance's list and ours together from what both last agreed on (`was_name`,
   `was_up`, `was`), `next_deed` is the next change to send, `did` and `undo` take in the answer. They are in `folders/` beside
   the pages, with which pages hide their R code; that choice isn't sent. A list without `folders` is from an older Substance.
-- `settings.blood` has the two servers. Merges to `main` in Substance go to the dev server, and later to the real one. The
-  dev server's pages are in `dev/` beside the others, and its sign-in is its own keychain item. `turn_over` switches: it
-  starts a new `State` in the other folder.
+- `settings.blood` has the two servers. Merges to `main` in Substance go to the dev server, and later to the real one. Each
+  has its own keychain item. Pages and folders of both are in one list: `Sent.server` and `Folder.home` say which one they
+  belong to, and nothing goes to another server (`State.away`). `turn_over` switches by starting a new `State`. `join_dev`
+  brings in the pages that 0.7.0 kept apart in `dev/`.
 
 To test, answer the `/blocks` addresses from a small local server and set `BLOCKS_SUBSTANCE_URL`.
 

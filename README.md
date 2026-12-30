@@ -34,7 +34,7 @@ Choose "Open from Substance" in the sidebar for a list of your documents. A page
 
 **Folders** go both ways too. Blocks looks for changes when it starts and every two minutes after that, and sends yours at once. Deleting a folder keeps what is in it, and needs "delete" to be allowed for agents in Substance's settings. A book shows as a folder, and can only be deleted in Substance. With a Substance that can't tell its folders yet, they stay on this Mac.
 
-**The dev server.** Under Settings you can choose Substance's dev server, where new things are tried first. It has its own sign-in, pages and folders, apart from those of the real one, and "Dev server" shows beside the name of the app while you use it.
+**The dev server.** Under Settings you can choose Substance's dev server, where new things are tried first. It has its own sign-in and documents, and "Dev server" shows beside the name of the app while you use it. All your pages and folders stay in the sidebar whichever server you use. A page is only sent to the server its document is on; with the other one in use it has a cloud with a line through it, and what you write waits on this Mac.
 
 This needs a Substance that has the addresses for it ([bob-rietveld/substance#252](https://github.com/bob-rietveld/substance/pull/252)). With an older one, Blocks still sends pages and publishes them, but can't open documents.
 

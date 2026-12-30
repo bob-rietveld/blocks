@@ -11,6 +11,8 @@ pub struct Folder {
     pub name: str
     /// The folder it is in; empty at the top.
     pub up: str = ""
+    /// The server it belongs to: the one it came from, or that was in use when it was made here.
+    pub home: str = ""
     /// Its id in Substance, and the name and the folder it last had there.
     pub far: str = ""
     pub was_name: str = ""
@@ -34,7 +36,12 @@ pub struct Leaf {
 }
 
 @derive(Eq, Show, std.Json)
-pub struct Tree { pub folders: Vec<Folder> = [], pub leaves: Vec<Leaf> = [] }
+pub struct Tree {
+    pub folders: Vec<Folder> = []
+    pub leaves: Vec<Leaf> = []
+    /// The server in use. Folders of another one show, but aren't compared or sent.
+    pub home: str = ""
+}
 
 /// A folder as Substance lists it.
 @derive(Eq, Show)
@@ -95,15 +102,15 @@ pub fn Tree.up_of(t: Tree, file: str) -> str { if t.leaf(file) is .Some(i) { t.s
 
 pub fn Tree.is_quiet(t: Tree, file: str) -> bool { t.leaf(file) is .Some(i) && t.leaves[i].quiet }
 
-/// Substance's id of a folder. None while it isn't there yet.
+/// Substance's id of a folder. None while it isn't there yet, or when it is in another server.
 priv fn Tree.far_of(t: Tree, id: str) -> Option<str> {
     if id.is_empty() { return .Some("") }
     let .Some(i) = t.find(id) else { return .Some("") }
-    if t.folders[i].far.is_empty() { .None } else { .Some(t.folders[i].far.clone()) }
+    if t.folders[i].far.is_empty() || t.folders[i].home != t.home { .None } else { .Some(t.folders[i].far.clone()) }
 }
 
 priv fn Tree.near(t: Tree, far: str) -> Option<u64> {
-    for i in 0..t.folders.len() { if t.folders[i].far == far && !far.is_empty() { return .Some(i) } }
+    for i in 0..t.folders.len() { if t.folders[i].far == far && t.folders[i].home == t.home && !far.is_empty() { return .Some(i) } }
     .None
 }
 
@@ -141,7 +148,7 @@ pub fn folder_name(text: str) -> str {
     if name.len() > 200 { name[0..name.floor_char_boundary(200)].clone() } else { name }
 }
 
-pub fn Tree.add(mut t: Tree, id: str, name: str, up: str) { t.folders.push(Folder { id: id.clone(), name: folder_name(name), up: up.clone() }) }
+pub fn Tree.add(mut t: Tree, id: str, name: str, up: str) { t.folders.push(Folder { id: id.clone(), name: folder_name(name), up: up.clone(), home: t.home.clone() }) }
 
 pub fn Tree.rename(mut t: Tree, id: str, name: str) {
     let new = folder_name(name)
@@ -214,7 +221,7 @@ pub fn Tree.meet(mut t: Tree, far: [FarFolder], docs: [Doc], pages: [Page]) {
             let at = t.near(f.id)
             if at is .None {
                 // One with this name that waits to be made there is the same folder: the answer got lost.
-                for i in 0..t.folders.len() { if t.folders[i].far.is_empty() && t.folders[i].name == f.name && t.folders[i].up == up { at = .Some(i); break } }
+                for i in 0..t.folders.len() { if t.folders[i].far.is_empty() && t.folders[i].home == t.home && t.folders[i].name == f.name && t.folders[i].up == up { at = .Some(i); break } }
             }
             if at is .Some(i) {
                 let old = t.folders[i].clone()
@@ -225,14 +232,14 @@ pub fn Tree.meet(mut t: Tree, far: [FarFolder], docs: [Doc], pages: [Page]) {
                 t.folders[i].was_up = f.up.clone()
                 t.folders[i].book = f.book
                 if f.book { t.folders[i].gone = false }
-            } else { t.folders.push(Folder { id: "s-${f.id}", name: f.name.clone(), up: move up, far: f.id.clone(), was_name: f.name.clone(), was_up: f.up.clone(), book: f.book, folded: true }) }
+            } else { t.folders.push(Folder { id: "s-${f.id}", name: f.name.clone(), up: move up, home: t.home.clone(), far: f.id.clone(), was_name: f.name.clone(), was_up: f.up.clone(), book: f.book, folded: true }) }
         }
     }
     // What was deleted there.
     let i: u64 = 0
     while i < t.folders.len() {
         let f = t.folders[i].clone()
-        if f.far.is_empty() || known.contains(f.far) { i += 1; continue }
+        if f.far.is_empty() || f.home != t.home || known.contains(f.far) { i += 1; continue }
         t.empty_out(f.id, f.up)
         let _ = try t.folders.remove(i)
     }
@@ -255,9 +262,9 @@ pub fn Tree.meet(mut t: Tree, far: [FarFolder], docs: [Doc], pages: [Page]) {
 
 /// The next thing Substance has to hear, unless it said no to it before.
 pub fn Tree.next_deed(t: Tree, docs: [Doc], pages: [Page], stuck: Set<str>) -> Option<Deed> {
-    for f in t.folders { if f.gone && !f.far.is_empty() { let d: Deed = .Drop { far: f.far.clone() }; if !stuck.contains(d.body()) { return .Some(move d) } } }
+    for f in t.folders { if f.gone && !f.far.is_empty() && f.home == t.home { let d: Deed = .Drop { far: f.far.clone() }; if !stuck.contains(d.body()) { return .Some(move d) } } }
     for f in t.folders {
-        if f.gone { continue }
+        if f.gone || f.home != t.home { continue }
         let .Some(up) = t.far_of(f.up) else { continue }
         if f.far.is_empty() { let d: Deed = .Make { id: f.id.clone(), name: f.name.clone(), up: move up }; if !stuck.contains(d.body()) { return .Some(move d) }; continue }
         if f.name != f.was_name { let d: Deed = .Rename { far: f.far.clone(), name: f.name.clone() }; if !stuck.contains(d.body()) { return .Some(move d) } }
@@ -334,7 +341,9 @@ priv fn Tree.rows_in(t: Tree, up: str, ups: [str], depth: u64, mut out: Vec<Row>
 
 pub fn read_tree(dir: str) -> Tree needs { std.sys.Fs } {
     let text = std.sys.Fs.read_text("$dir/folders/tree.json") catch { _ => return Tree {} }
-    std.json.decode<Tree>(text) catch { _ => Tree {} }
+    let t: Tree = std.json.decode<Tree>(text) catch { _ => Tree {} }
+    for f in mut t.folders { if f.home.is_empty() { f.home = SUBSTANCE.clone() } }
+    t
 }
 
 pub fn write_tree(dir: str, t: Tree) -> bool needs { std.sys.Fs } {

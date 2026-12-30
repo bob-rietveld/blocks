@@ -797,7 +797,7 @@ priv fn draw_desk(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
                         if s.synced() && d.connected {
                             if !public || s.sent.article_print != page_print(s.ed.blocks) { push(mut v, "publish", if public { "Update the article…" } else { "Publish…" }, true, .Desk { press: .Publish }) }
                         } else if !d.connected { push(mut v, "connect", "Connect", true, .Desk { press: .Connect }) }
-                        else {
+                        else if !s.away() {
                             let sent = has && s.sent.print == d.print
                             if !sent { push(mut v, "save", if !has { "Save as a private document" } else if public { "Update only the document" } else { "Send changes" }, !public, .Desk { press: .Save }) }
                             if !public || s.sent.article_print != d.print { push(mut v, "publish", if public { "Update the article…" } else { "Publish…" }, sent || public, .Desk { press: .Publish }) }
@@ -892,7 +892,7 @@ priv fn tree_row(s: State, mut v: ui.View<Msg>, r: Row) {
     let on = r.page && r.at == s.open
     let (name, symbol, thing): (str, str, Held) = if r.page {
         let p = s.pages[r.at]
-        (if on { title_of(s.ed.blocks) } else { p.title.clone() }, if p.doc.is_empty() { "doc.text" } else { "icloud" }, .Page { file: p.file.clone() })
+        (if on { title_of(s.ed.blocks) } else { p.title.clone() }, if p.away { "icloud.slash" } else if p.doc.is_empty() { "doc.text" } else { "icloud" }, .Page { file: p.file.clone() })
     } else {
         let f = s.shelf.tree.folders[r.at]
         (f.name.clone(), if f.book { "book.closed" } else { "folder" }, .Folder { id: f.id.clone() })
@@ -907,7 +907,7 @@ priv fn tree_row(s: State, mut v: ui.View<Msg>, r: Row) {
         if r.page { v.spacer("fold", .Fixed(13.0), .Fixed(10.0)) }
         else { v.system_symbol("fold", if s.shelf.tree.folders[r.at].folded { "chevron.right" } else { "chevron.down" }, 13.0, 9.0, 0, .Color { color: soft() }) }
         v.system_symbol("i", symbol, 18.0, 12.5, 0, .Color { color: soft() })
-        v.text("n", clip(mut v, name, font, SIDE - 16.0 - 46.0 - inset - (if over { 28.0 } else { 6.0 })), look)
+        v.text("n", clip(mut v, name, font, SIDE - 16.0 - 52.0 - inset - (if over { 28.0 } else { 6.0 })), look)
         v.space()
         if over {
             let dots = v.style(ui.Style { hover_bg: .Some(shade(0.14)), radius: 5.0 })
@@ -987,7 +987,7 @@ priv fn draw_settings(s: State, mut v: ui.View<Msg>, vh: f32) {
             v.col("h3", ui.Box { h: .Fixed(25.0), style: lead }) { mut v => v.text("t", "Server", head) }
             row(mut v, 3, if s.set.dev { "circle" } else { "checkmark.circle.fill" }, "Substance", "The real one", false, if s.set.dev { soft() } else { blue() }, .Server { dev: false })
             row(mut v, 4, if s.set.dev { "checkmark.circle.fill" } else { "circle" }, "Dev server", "For trying new things", false, if s.set.dev { blue() } else { soft() }, .Server { dev: true })
-            v.col("about", ui.Box { h: .Fixed(34.0) }) { mut v => v.text("t", "Each server has pages, folders and a sign-in of its own on this Mac.", small) }
+            v.col("about", ui.Box { h: .Fixed(34.0) }) { mut v => v.text("t", "All your pages stay in the list. Each one is only sent to the server it belongs to.", small) }
             if !s.set.say.is_empty() { v.col("say", ui.Box { h: .Fixed(38.0) }) { mut v => v.text("t", s.set.say, small) } }
             v.space()
             v.text("version", "Blocks $VERSION", small)

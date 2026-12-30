@@ -65,7 +65,7 @@ pub fn State.follow(mut s: State) needs { std.sys.Fs } {
     let next: Option<Chore> = .None
     if move going is .Some(c) { if c is .Save { .. } { next = .Some(move c) } }
     let (sent, order) = (std.mem.replace(mut s.sync.sent, Map.new()), std.mem.replace(mut s.sync.order, []))
-    s.sync = Sync { next: move next, sent: move sent, order: move order, try_at, base: if s.sent.doc.is_empty() { .None } else { read_base(s.dir, file) }, old, docs: move docs, picking, then_pick: s.sync.then_pick, busy, beat, rev: s.ed.rev, clean: s.ed.rev }
+    s.sync = Sync { next: move next, sent: move sent, order: move order, try_at, base: if s.sent.doc.is_empty() || s.away() { .None } else { read_base(s.dir, file) }, old, docs: move docs, picking, then_pick: s.sync.then_pick, busy, beat, rev: s.ed.rev, clean: s.ed.rev }
     if s.sync.base is .Some(b) {
         // What was written while there was no connection still has to go.
         if !changes_of(b, s.ed.blocks).is_empty() { s.sync.clean = UNSENT }

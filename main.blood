@@ -76,7 +76,8 @@ pub fn main() -> u8 {
                 with_claude { calls, news, stop =>
                     let main = folder()
                     let dev = read_prefs(main).dev
-                    let s = State.start(pages_of(main, dev), window)
+                    join_dev(main)
+                    let s = State.start(main, server_of(dev), window)
                     s.set.dev = dev
                     s.logo = load_logo(window)
                     // R is there by the time the first block is run, on any page.

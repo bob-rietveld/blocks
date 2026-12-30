@@ -52,7 +52,7 @@ test "a page remembers where it went, and pages from before still open" {
         let td = std.r#test.TempDir.with_prefix("blocks")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir = td.join("pages")?
-        let s = blocks.State.start(dir, 0)
+        let s = blocks.State.start(dir, blocks.SUBSTANCE, 0)
         let first = s.pages[0].file.clone()
         let plain = std.sys.Fs.read_text("$dir/$first")?
         assert !plain.contains("sent")
