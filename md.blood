@@ -31,6 +31,7 @@ pub fn read_md(text: str, join: bool) -> Vec<Block> {
         let ticks = std.num.max(count_of(rest, '`'), count_of(rest, '~'))
         if ticks >= 3 && !rest[ticks..rest.len()].contains("`") {
             let sign = rest.byte(0)
+            let chunk = chunk_of(rest[ticks..rest.len()])
             let code = ""
             let first = true
             while i < lines.len() {
@@ -42,7 +43,7 @@ pub fn read_md(text: str, join: bool) -> Vec<Block> {
                 code.push(strip_indent(body, indent))
                 first = false
             }
-            out.push(Block.new(.Code, code))
+            out.push(if chunk is .Some(options) { Block.new(.R, "$options$code") } else { Block.new(.Code, code) })
             indents.clear()
             open = false
             continue
@@ -92,10 +93,30 @@ pub fn read_md(text: str, join: bool) -> Vec<Block> {
     }
     if join {
         for b in mut out {
-            while b.text.ends_with("\n") && !(b.kind is .Code) { let n = b.text.len(); b.cut(n - 1, n) }
+            while b.text.ends_with("\n") && !b.kind.is_code() { let n = b.text.len(); b.cut(n - 1, n) }
         }
     }
     out
+}
+
+/// The settings in the braces of an R chunk, such as `{r, echo=FALSE}`, as the `#|` lines Quarto has
+/// for them. None when it isn't a chunk of R.
+pub fn chunk_of(info: str) -> Option<str> {
+    let t = info.trim()
+    if t.len() < 3 || !lower(t).starts_with("{r") || !t.ends_with("}") || is_alnum(t.byte(2)) { return .None }
+    let out = ""
+    let inside = t[2..(t.len() - 1)].clone()
+    for part in inside.split(",") {
+        let at = part.find("=") catch { _ => continue }
+        let name = part[0..at].trim().replace(".", "-")
+        let value = part[(at + 1)..part.len()].trim()
+        // A value with brackets or quotes in it may have been cut at a comma of its own.
+        let whole = !name.is_empty() && !name.contains(" ") && !value.is_empty() && !value.contains("(") && !value.contains(")")
+            && (!value.starts_with("\"") || (value.len() > 1 && value.ends_with("\""))) && (!value.starts_with("'") || (value.len() > 1 && value.ends_with("'")))
+        if !whole { continue }
+        out.push("#| $name: ${if value == "TRUE" || value == "T" { "true" } else if value == "FALSE" || value == "F" { "false" } else { value }}\n")
+    }
+    .Some(move out)
 }
 
 /// A picture, or a link to it when it is on the web: pages never load anything from there.
@@ -506,6 +527,12 @@ pub fn to_md(blocks: [Block]) -> str {
                 let fence = "```"
                 while b.text.contains(fence) { fence.push("`") }
                 out.push("$fence\n${b.text}\n$fence")
+                continue
+            }
+            .R => {
+                let fence = "```"
+                while b.text.contains(fence) { fence.push("`") }
+                out.push("$fence{r}\n${b.text}\n$fence")
                 continue
             }
             .Table => { write_table(b, mut out); continue }

@@ -1,8 +1,16 @@
 Package {
     name: "blocks"
-    version: "0.3.2"
+    version: "0.4.0"
     entry: "blocks.main"
-    ffi: Ffi {}
+    ffi: Ffi {
+        // For the hidden web view that runs R; see engine.blood.
+        symbols: [
+            "NSApplication", "NSString", "NSURL", "NSURLRequest", "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore"
+            "sharedApplication", "setActivationPolicy:", "run", "stringWithUTF8String:", "URLWithString:", "requestWithURL:", "new", "alloc"
+            "preferences", "setInactiveSchedulingPolicy:", "nonPersistentDataStore", "setWebsiteDataStore:", "initWithFrame:configuration:", "loadRequest:"
+        ]
+        macos: Link { frameworks: ["AppKit", "WebKit"] }
+    }
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }

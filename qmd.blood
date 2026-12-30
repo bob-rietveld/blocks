@@ -11,6 +11,8 @@ pub struct Paper {
     pub source: str
     /// The files in the `images` folder that the page shows, each once.
     pub pictures: Vec<str>
+    /// What the R blocks gave, of those that ran since their code was last changed.
+    pub gave: Vec<Outcome> = []
 }
 
 /// Writes a page. Blocks without words are left out.
@@ -18,6 +20,7 @@ pub fn paper_of(blocks: [Block]) -> Paper {
     let title = title_of(blocks).replace("\n", " ")
     let out = "---\ntitle: ${std.json.encode(title)}\n---\n"
     let pictures: Vec<str> = []
+    let gave: Vec<Outcome> = []
     // How deep the lists go here; Markdown has no level without the one above it.
     let inside: u64 = 0
     let before: Option<Kind> = .None
@@ -50,6 +53,12 @@ pub fn paper_of(blocks: [Block]) -> Paper {
                 while b.text.contains(fence) { fence.push("`") }
                 out.push("$fence\n${b.text}\n$fence")
             }
+            .R => {
+                let fence = "```"
+                while b.text.contains(fence) { fence.push("`") }
+                out.push("$fence{r}\n${b.text}\n$fence")
+                if b.gave is .Some(g) && g.code == b.text { gave.push(g.clone()) }
+            }
             .Table => write_rows(b, mut out)
             .Image => {
                 if !pictures.contains(b.src) { pictures.push(b.src.clone()) }
@@ -60,7 +69,7 @@ pub fn paper_of(blocks: [Block]) -> Paper {
         }
     }
     out.push("\n")
-    Paper { title: move title, source: move out, pictures: move pictures }
+    Paper { title: move title, source: move out, pictures: move pictures, gave: move gave }
 }
 
 /// A caption is plain text there, so nothing in it is escaped. Brackets have to come in pairs.

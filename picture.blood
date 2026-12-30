@@ -86,9 +86,9 @@ priv fn upright(move pic: image.Image, how: u32) -> image.Image {
     image.Image { w: nw.to_u32(), h: nh.to_u32(), pixels: move out }
 }
 
-/// Keeps a picture's file with the pages and answers a block that shows it. The name comes from what
-/// is in the file, so the same picture is kept once.
-pub fn keep_picture(dir: str, bytes: [u8], caption: str) -> Option<Block> needs { std.sys.Fs } {
+/// Keeps a picture's file with the pages and answers its name, which starts with `front`, and its
+/// size. The name comes from what is in the file, so the same picture is kept once.
+pub fn keep_file(dir: str, bytes: [u8], front: str) -> Option<Plot> needs { std.sys.Fs } {
     let .Some(size) = size_of(bytes) else { return .None }
     let .Some(h) = image.probe(bytes, image.Caps.default()) else { return .None }
     let mime = h.format.mime()
@@ -96,7 +96,7 @@ pub fn keep_picture(dir: str, bytes: [u8], caption: str) -> Option<Block> needs 
     let b3 = std.hash.Blake3.new()
     b3.update(bytes)
     let sum = b3.finish()
-    let name = ""
+    let name = front.clone()
     for i in 0..10 { let c = sum[i]; for d in [c / 16, c % 16] { name.push("0123456789abcdef"[d.to_u64()..(d.to_u64() + 1)]) } }
     name.push(".$kind")
     if !is_picture_name(name) { return .None }
@@ -104,7 +104,13 @@ pub fn keep_picture(dir: str, bytes: [u8], caption: str) -> Option<Block> needs 
     let path = "$dir/images/$name"
     let there = std.sys.Fs.exists(path) catch { _ => false }
     if !there { std.sys.Fs.write_atomic(path, bytes) catch { _ => return .None } }
-    let b = Block { kind: .Image, src: move name, px_w: size.0, px_h: size.1 }
+    .Some(Plot { src: move name, w: size.0, h: size.1 })
+}
+
+/// Keeps a picture and answers a block that shows it.
+pub fn keep_picture(dir: str, bytes: [u8], caption: str) -> Option<Block> needs { std.sys.Fs } {
+    let .Some(file) = keep_file(dir, bytes, "") else { return .None }
+    let b = Block { kind: .Image, src: file.src.clone(), px_w: file.w, px_h: file.h }
     b.add(clean(caption).replace("\n", " "), 0, "")
     .Some(move b)
 }

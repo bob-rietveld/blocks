@@ -95,6 +95,7 @@ priv fn hint_of(s: State, block: u64) -> str {
         .H3 => "Heading 3"
         .Todo => "To-do"
         .Quote => "Quote"
+        .R => "R code, such as library(tidyverse)"
         .Image => if s.ed.caret.block == block { "Write a caption" } else { "" }
         .Text => if s.ed.caret.block == block && s.ai.phase is .Off { "Type / for blocks, or ⌘J to ask Claude" } else { "" }
         _ => ""
@@ -125,8 +126,16 @@ priv fn draw_grid(s: State, l: Layout, mut v: ui.View<Msg>, i: u64) {
 priv fn draw_picture(s: State, l: Layout, mut v: ui.View<Msg>, i: u64) {
     let .Some(p) = l.shot_at(i) else { return }
     let y = p.y - s.scroll
-    let id = s.shown.lookup(s.ed.blocks[i].src) ?? 0
-    if y + p.h <= 0.0 { return }
+    draw_shot(s, mut v, i, s.ed.blocks[i].src, Shot { block: i, x: p.x, y, w: p.w, h: p.h })
+    let (from, to) = s.ed.range()
+    if from != to && from.block <= i && to.block >= i && s.ai.phase is .Off { slab(mut v, "picked", i, p.x, y, p.w, p.h, ui.Style { bg: .Some(blue().with_alpha(0.22)) }) }
+}
+
+/// Draws the picture in the file `src` at a place in the window.
+priv fn draw_shot(s: State, mut v: ui.View<Msg>, i: u64, src: str, p: Shot) {
+    let y = p.y
+    let id = s.shown.lookup(src) ?? 0
+    if y + p.h <= 0.0 || y > s.page_h { return }
     if id == 0 {
         slab(mut v, "pic", i, p.x, y, p.w, p.h, ui.Style { bg: .Some(shade(0.05)), radius: 6.0 })
         words(mut v, "nopic", i, p.x + 14.0, y + 14.0, 300.0, "This picture can't be shown", ui.Font.sized(13.0, REGULAR), soft())
@@ -140,8 +149,64 @@ priv fn draw_picture(s: State, l: Layout, mut v: ui.View<Msg>, i: u64) {
             }
         }
     }
-    let (from, to) = s.ed.range()
-    if from != to && from.block <= i && to.block >= i && s.ai.phase is .Off { slab(mut v, "picked", i, p.x, y, p.w, p.h, ui.Style { bg: .Some(blue().with_alpha(0.22)) }) }
+}
+
+priv fn tint_color(t: Tint) -> ui.Color {
+    match t {
+        .Ink => ink()
+        .Soft => soft()
+        .Faint => faint()
+        .Red => ui.Color.srgb(190, 50, 42, 1.0)
+        .Line => shade(0.12)
+        .Rgb { r, g, b } => ui.Color.srgb(r, g, b, 1.0)
+    }
+}
+
+/// Draws R code's box, the strip over it with the button, and what the code gave.
+priv fn draw_r(s: State, l: Layout, mut v: ui.View<Msg>, i: u64) needs { Ruler } {
+    let b = s.ed.blocks[i]
+    let spot = l.spots[i]
+    let last = l.lines[spot.first + spot.lines - 1]
+    let y = spot.y - s.scroll
+    let top = y - 12.0 - R_HEAD
+    slab(mut v, "code", i, l.x, top, l.w, last.y + last.h - spot.y + 24.0 + R_HEAD, ui.Style { bg: .Some(shade(0.045)), radius: 6.0 })
+    let small = ui.Font.sized(12.0, MEDIUM)
+    if top > -20.0 && top < s.page_h {
+        words(mut v, "rname", i, l.x + CODE_PAD, top + 7.0, 14.0, "R", small, blue())
+        let status = s.r_status(b)
+        if !status.is_empty() {
+            let plain = ui.Font.sized(12.0, REGULAR)
+            let short = clip(mut v, status, plain, l.w - 130.0)
+            words(mut v, "rsay", i, l.x + CODE_PAD + 18.0, top + 7.0, Ruler.width(short.clone(), plain), short, plain, soft())
+        }
+        let r = l.run_box(i)
+        let over = s.over_run is .Some(k) && k == i
+        slab(mut v, "runback", i, r.x, r.y - s.scroll, r.w, r.h, ui.Style { bg: .Some(shade(if over { 0.16 } else { 0.09 })), radius: 5.0 })
+        mark_icon(mut v, "runicon", i, r.x + 5.0, r.y - s.scroll - 1.0, if b.job == 0 { "play.fill" } else { "stop.fill" }, 9.0, ink())
+        words(mut v, "runname", i, r.x + 27.0, r.y - s.scroll + 2.0, r.w - 28.0, if b.job == 0 { "Run" } else { "Stop" }, small, ink())
+    }
+    for u in l.under {
+        if u.block != i { continue }
+        let base = u.top - s.scroll
+        // Output of code that was changed since is shown, but not as if it were new.
+        let old = b.gave is .Some(g) && g.code != b.text
+        for k in 0..u.bars.len() {
+            let r = u.bars[k]
+            if base + r.y + r.h > 0.0 && base + r.y < s.page_h { slab(mut v, "outbar", i * 100000 + k, l.x + r.x, base + r.y, r.w, r.h, ui.Style { bg: .Some(tint_color(r.tint)) }) }
+        }
+        for k in 0..u.bits.len() {
+            let t = u.bits[k]
+            if base + t.y + t.h < 0.0 || base + t.y > s.page_h { continue }
+            let font = ui.Font.sized(t.size, t.face)
+            let color = tint_color(t.tint)
+            words(mut v, "outword", i * 100000 + k, l.x + t.x, base + t.y + (t.h - t.size * 1.2) / 2.0, t.w, t.text, font, if old { color.with_alpha(0.5) } else { color })
+        }
+        for k in 0..u.plots.len() {
+            let p = u.plots[k]
+            draw_shot(s, mut v, 1_000_000 + i * 1000 + k, p.src, Shot { block: i, x: l.x + p.x, y: base + p.y, w: p.w, h: p.h })
+            if old { slab(mut v, "outveil", i * 1000 + k, l.x + p.x, base + p.y, p.w, p.h, ui.Style { bg: .Some(paper().with_alpha(0.5)) }) }
+        }
+    }
 }
 
 priv fn draw_block(s: State, l: Layout, mut v: ui.View<Msg>, i: u64) needs { Ruler } {
@@ -152,6 +217,7 @@ priv fn draw_block(s: State, l: Layout, mut v: ui.View<Msg>, i: u64) needs { Rul
     let (from, to) = s.ed.range()
     match b.kind {
         .Code => slab(mut v, "code", i, l.x, y - 12.0, l.w, p.h + 24.0, ui.Style { bg: .Some(shade(0.045)), radius: 6.0 })
+        .R => draw_r(s, l, mut v, i)
         .Quote => slab(mut v, "bar", i, l.x, y, 3.0, p.h, ui.Style { bg: .Some(ink()) })
         .Bullet => {
             let dot = b.depth % 3
@@ -215,7 +281,7 @@ priv fn draw_page(s: State, l: Layout, mut v: ui.View<Msg>, h: f32) needs { Rule
     }
     for i in 0..l.spots.len() {
         let p = l.spots[i]
-        if p.y + p.h + 30.0 < s.scroll || p.y - 30.0 > s.scroll + h { continue }
+        if p.y + p.h + 30.0 < s.scroll || p.y - 60.0 > s.scroll + h { continue }
         draw_block(s, l, mut v, i)
     }
     draw_caret(s, l, mut v)
@@ -239,9 +305,9 @@ priv fn card(mut v: ui.View<Msg>) -> ui.StyleId {
     })
 }
 
-/// A system symbol, or the letters H1, H2 and H3.
+/// A system symbol, or the letters H1, H2, H3 and R.
 priv fn glyph(mut v: ui.View<Msg>, symbol: str, size: f32, color: ui.Color) {
-    if !symbol.starts_with("H") { v.system_symbol("i", symbol, size, 13.0, 1, .Color { color }); return }
+    if !(symbol.starts_with("H") || symbol == "R") { v.system_symbol("i", symbol, size, 13.0, 1, .Color { color }); return }
     v.row("i", ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center }) { mut v =>
         let st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(color) })
         v.text("n", symbol, st)
@@ -280,7 +346,7 @@ priv fn draw_menu(s: State, l: Layout, mut v: ui.View<Msg>, h: f32) needs { Rule
         v.col("card", ui.Box { w: .Fixed(270.0), h: .Fixed(size), style: look }) { mut v =>
             for i in first..std.num.min(first + n, items.len()) {
                 let it = items[i]
-                row(mut v, i, it.symbol, it.label, it.hint, i == s.pick, if it.act is .Ask || it.act is .Do(_) { clay() } else { soft() }, .Pick { at: i })
+                row(mut v, i, it.symbol, it.label, it.hint, i == s.pick, if it.act is .Ask || it.act is .Do(_) { clay() } else if it.symbol == "R" { blue() } else { soft() }, .Pick { at: i })
             }
         }
     }
@@ -595,7 +661,8 @@ priv fn page_reply(move e: ui.InputEvent) -> ui.Reply<Msg> {
 
 priv fn draw_side(s: State, mut v: ui.View<Msg>) {
     let back = v.style(ui.Style { bg: .Some(shade(0.035)) })
-    v.col("side", ui.Box { w: .Fixed(SIDE), h: .Fill, gap: 1.0, style: back, pad: ui.Insets { left: 8.0, right: 8.0, top: 10.0, bottom: 10.0 } }) { mut v =>
+    // The window's own buttons are over the top of it.
+    v.col("side", ui.Box { w: .Fixed(SIDE), h: .Fill, gap: 1.0, style: back, pad: ui.Insets { left: 8.0, right: 8.0, top: 38.0, bottom: 10.0 } }) { mut v =>
         let plain = v.style(ui.Style { font: ui.Font.sized(13.5, REGULAR), color: .Some(soft()) })
         let strong = v.style(ui.Style { font: ui.Font.sized(13.5, MEDIUM), color: .Some(ink()) })
         side_row(mut v, "new", 0, "square.and.pencil", "New page", "⌘N", false, plain, .NewPage)

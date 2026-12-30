@@ -1,0 +1,114 @@
+/// R blocks: how they are written, what comes back from R, and where it goes.
+namespace blocks.r_tests
+
+priv fn ran(code: str, text: str) -> blocks.Block {
+    let b = blocks.Block.new(.R, code)
+    b.gave = .Some(blocks.Outcome { code: code.clone(), text: text.clone() })
+    b
+}
+
+test "the head of a chunk becomes lines of its own" {
+    let e: [(str, str); 6] = [("{r}", ""), ("{r setup, echo=FALSE}", "#| echo: false\n"), ("{r, fig.width=5, out = \"a\"}", "#| fig-width: 5\n#| out: \"a\"\n"), ("{R}", ""), ("{r, x=c(1,2)}", ""), ("{r }", "")]
+    for (from, to) in e {
+        let got = blocks.chunk_of(from)
+        assert got is .Some(_)
+        assert (got ?? "none") == to
+    }
+    for no in ["r", "{ruby}", "{python}", "", "{r"] { assert blocks.chunk_of(no) is .None }
+}
+
+test "R blocks survive Markdown, and plain code stays plain" {
+    let all = blocks.from_md("a\n\n```{r}\nx <- 1\n\nx\n```\n\n```r\ny\n```")
+    assert all.len() == 3
+    assert all[1].kind is .R && all[1].text == "x <- 1\n\nx"
+    assert all[2].kind is .Code && all[2].text == "y"
+    let back = blocks.from_md(blocks.to_md(all))
+    assert back[1].kind is .R && back[1].text == all[1].text
+}
+
+test "news from the helper" {
+    assert blocks.r_news("{\"id\":3,\"state\":\"packages\",\"text\":\"tidyr (2 of 9)\"}") is .Some(.Doing { id, what }) && id == 3 && what == "Getting tidyr (2 of 9)…"
+    assert blocks.r_news("{\"id\":3,\"state\":\"done\",\"text\":\"[1] 1\\n\\n\",\"plots\":[\"aGk=\"]}") is .Some(.Done { text, plots, failed, .. }) && text == "[1] 1" && plots.len() == 1 && plots[0].len() == 2 && !failed
+    assert blocks.r_news("{\"id\":3,\"state\":\"done\",\"error\":\"no\"}") is .Some(.Done { text, failed, .. }) && text == "! Error: no" && failed
+    assert blocks.r_news("garbage") is .None
+    assert blocks.r_news("{\"id\":3,\"state\":\"else\"}") is .None
+}
+
+test "very long output is cut at a line" {
+    let long = ""
+    for _ in 0..20000 { long.push("é123\n") }
+    let cut = blocks.cut_output(long)
+    assert cut.len() < 60_100 && cut.ends_with("é123\n! The rest of the output is too long to show.")
+    let line = ""
+    for _ in 0..70000 { line.push("x") }
+    assert blocks.cut_output(line) == "! The output is too long to show."
+}
+
+test "a table from R" {
+    let t = blocks.read_table("{\"title\":\"T\",\"align\":\"lr\",\"head\":[[\"a\",\"b\"]],\"rows\":[{\"c\":[\"x\",{\"t\":\"1\",\"b\":true,\"fg\":\"#ff0000\"}]},{\"k\":\"group\",\"c\":[\"G\"]}],\"notes\":[\"n\"]}")
+    let .Some(r) = t else { assert false
+        return }
+    assert r.title == "T" && r.head.len() == 1 && r.rows.len() == 2 && r.notes.len() == 1
+    assert r.rows[0].cells[1].text == "1" && r.rows[0].cells[1].bold && r.rows[0].cells[1].ink is .Some(_)
+    assert r.rows[1].kind == "group"
+    assert blocks.read_table("{\"rows\":3}") is .None
+    assert blocks.tint_of("red") is .None
+    assert blocks.tint_of("#12345") is .None
+}
+
+test "results go to Substance with their code, unless the code was changed since" {
+    let old = ran("x", "[1] 1")
+    old.text = "y"
+    let plot = ran("p", "")
+    plot.gave = .Some(blocks.Outcome { code: "p", plots: [blocks.Plot { src: "plot-a.png", w: 10, h: 10 }] })
+    let paper = blocks.paper_of([blocks.Block.new(.Title, "T"), ran("1 + 1", "[1] 2"), old, plot])
+    assert paper.source.contains("```{r}\n1 + 1\n```") && paper.source.contains("```{r}\ny\n```")
+    assert paper.gave.len() == 2
+    let p = blocks.Parcel { file: "1.json", paper: move paper, dir: "", doc: "", publish: false, overwrite: false }
+    let body = blocks.document_body(p, ["f1"])
+    assert body.contains("\"chunks\":[{\"code\":\"1 + 1\",\"output\":\"[1] 2\",\"plots\":[],\"failed\":false},{\"code\":\"p\",\"output\":\"\",\"plots\":[0],\"failed\":false}]")
+}
+
+test "results are kept with the page, and arrive on the page that asked" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("blocks")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.join("pages")?
+        let s = blocks.State.start(dir, 0)
+        let cmds: ui.Cmds<blocks.Msg> = ui.Cmds.new()
+        s.add_page()
+        s.ed.type_text("Page")
+        s.ed.enter()
+        s.ed.type_text("```")
+        s.ed.type_text("{r}")
+        assert s.ed.blocks[1].kind is .R
+        s.ed.type_text("1 + 1")
+        s.run_block(1, mut cmds)
+        s.run_block(1, mut cmds)
+        // A second press while it runs asks for nothing more.
+        assert s.runs.len() == 1 && s.asks.len() == 1
+        let job = s.ed.blocks[1].job
+        s.save()
+        assert s.show(1)
+        s.take_r(.Done { id: job, text: "[1] 2", plots: [], failed: false, broken: false }, mut cmds)
+        assert s.runs.is_empty()
+        for b in s.ed.blocks { assert b.gave is .None }
+        assert s.show(0)
+        assert s.ed.blocks[1].gave is .Some(g) && g.text == "[1] 2" && g.code == "1 + 1"
+        assert s.ed.blocks[1].job == 0
+        // Typing keeps the old result, marked as such, and undo makes it new again.
+        s.ed.go(blocks.Pos { block: 1, at: 5 }, false)
+        s.ed.type_text("0")
+        assert s.r_status(s.ed.blocks[1]) == "Changed since it last ran"
+        s.ed.do_undo()
+        assert s.ed.blocks[1].gave is .Some(g) && g.code == s.ed.blocks[1].text
+        // Stopping ends R; what still comes in is left out.
+        s.asks.clear()
+        s.run_block(1, mut cmds)
+        let late = s.ed.blocks[1].job
+        s.stop_block(1)
+        assert s.runs.is_empty() && s.asks.len() == 2 && s.ed.blocks[1].job == 0
+        s.take_r(.Done { id: late, text: "late", plots: [], failed: false, broken: false }, mut cmds)
+        assert s.ed.blocks[1].gave is .Some(g) && g.text == "[1] 2"
+    }
+}

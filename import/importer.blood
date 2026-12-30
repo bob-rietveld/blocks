@@ -42,7 +42,7 @@ pub const MOST_ROWS: u64 = 1000
 pub const DEEPEST: u64 = 200
 
 /// The endings of files this reads, for the panel that asks for one.
-pub const ENDINGS: [str; 26] = ["docx", "docm", "dotx", "pptx", "pptm", "ppsx", "xlsx", "xlsm", "odt", "ods", "odp", "epub", "rtf", "html", "htm", "xhtml", "md", "markdown", "txt", "text", "csv", "tsv", "pdf", "ott", "log", "mkd"]
+pub const ENDINGS: [str; 28] = ["docx", "docm", "dotx", "pptx", "pptm", "ppsx", "xlsx", "xlsm", "odt", "ods", "odp", "epub", "rtf", "html", "htm", "xhtml", "md", "markdown", "txt", "text", "csv", "tsv", "pdf", "ott", "log", "mkd", "qmd", "rmd"]
 
 priv fn ending_of(name: str) -> str {
     let parts = name.split("/")
@@ -84,6 +84,8 @@ pub fn format_of(bytes: [u8], name: str) -> Format fails { Error } {
         "md" => return .Markdown
         "markdown" => return .Markdown
         "mkd" => return .Markdown
+        "qmd" => return .Markdown
+        "rmd" => return .Markdown
         _ => {}
     }
     for i in 0..head.len { if head[i] == 0 && !(bytes[0] >= 0xfe || bytes[1] >= 0xfe) { fail .Unsupported { what: "it isn't a kind of document that can be read" } } }
@@ -169,7 +171,7 @@ priv fn Doc.joins(d: Doc, a: blocks.Block, b: blocks.Block) -> bool { let _ = d;
 
 /// Takes spaces off both ends.
 pub fn blocks.Block.trim(mut b: blocks.Block) {
-    if b.kind is .Code || b.kind is .Table { return }
+    if b.kind.is_code() || b.kind is .Table { return }
     let from: u64 = 0
     let to = b.text.len()
     while from < to && b.text.byte(from) <= 32 { from += 1 }
