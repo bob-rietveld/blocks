@@ -18,7 +18,7 @@ pub enum Step {
 }
 
 @derive(Copy, Eq)
-pub enum Press { Theirs, Open, Close, Connect, Browse, Save, Publish, Yes, Replace, Fresh, See, Read, Rights, Leave }
+pub enum Press { Theirs, Join, Open, Close, Connect, Browse, Save, Publish, Yes, Replace, Fresh, See, Read, Rights, Leave }
 
 /// Work that needs the keychain.
 @derive(Copy, Eq)
@@ -81,9 +81,16 @@ pub fn State.on_press(mut s: State, press: Press, mut cmds: ui.Cmds<Msg>) needs 
         .Close => {
             // A page that is on its way arrives; only waiting for the browser can stop.
             if s.desk.step is .Connecting { s.desk_stops.push(1) }
+            s.sync.then_pick = false
             if s.desk.step is .Ready || s.desk.busy() { s.desk.open = false; cmds.focus(page_id()) } else { s.desk.step = .Ready; s.desk.note = "" }
         }
         .Connect => { if !s.desk.busy() { s.desk.step = .Connecting; s.desk.url = ""; s.desk.note = ""; s.jobs.push(.Desk { want: .Connect }) } }
+        .Join => {
+            s.sync.picking = false
+            s.sync.then_pick = true
+            s.desk.open = true
+            if !s.desk.busy() { s.desk.step = .Connecting; s.desk.url = ""; s.desk.note = ""; s.jobs.push(.Desk { want: .Connect }) }
+        }
         .Browse => s.open_address(s.desk.url.clone())
         .Save => { s.desk.publish = false; if !s.join() { s.send_page(false, false) } }
         .Publish => { if !s.desk.busy() { s.desk.step = .Sure; s.desk.asked = std.time.wall_ns() / 1_000_000; s.desk.note = "" } }
@@ -106,7 +113,8 @@ pub fn State.on_press(mut s: State, press: Press, mut cmds: ui.Cmds<Msg>) needs 
 
 /// Lets the page keep up with a document from now on. Answers false when this Substance can't.
 priv fn State.join(mut s: State) -> bool needs { std.sys.Fs } {
-    if s.sync.old || s.synced() || s.desk.busy() || s.sync.busy { return false }
+    if s.sync.old || s.synced() { return false }
+    if s.desk.busy() { return true }
     s.desk.step = .Sending
     s.desk.note = ""
     if s.sent.doc.is_empty() || s.sent.server != s.desk.server { s.make_doc() }
@@ -133,7 +141,7 @@ pub fn State.do_want(mut s: State, want: Want, todo: std.sync.Channel<Errand>) n
         .Look => { s.desk.connected = login.is_some() }
         .List => {
             s.desk.connected = login.is_some()
-            if login is .None { s.sync.docs_say = "Connect to Substance first, with the button at the top right." }
+            if login is .None { s.sync.docs_say = "Connect to Substance to see your documents here." }
             else if s.sync.next.is_none() { s.sync.next = .Some(.List) }
         }
         .Connect => { let _ = todo.send(.Connect { server: move server }) }
@@ -153,6 +161,8 @@ pub fn State.do_want(mut s: State, want: Want, todo: std.sync.Channel<Errand>) n
 /// Hands the chore that waits to the worker.
 pub fn State.do_chores(mut s: State, todo: std.sync.Channel<Errand>) needs { std.sys.Env, ui.desktop.CredentialHost } {
     if s.sync.busy || s.sync.next.is_none() { return }
+    // One thing at a time: a sign-in that is renewed twice at once ends.
+    if s.desk.step is .Sending && s.sync.next is .Some(c) && c is .List { return }
     let login = if substance_server() != SUBSTANCE { s.desk.login.clone() } else { kept_login() }
     let next = std.mem.replace(mut s.sync.next, .None)
     let .Some(l) = move login else { s.desk.connected = false; return }
@@ -180,6 +190,7 @@ pub fn State.take_word(mut s: State, move w: Word, mut cmds: ui.Cmds<Msg>) needs
             s.desk.connected = true
             s.desk.step = .Ready
             s.desk.url = ""
+            if s.sync.then_pick { s.sync.then_pick = false; s.desk.open = false; s.open_docs(mut cmds) }
         }
         .Stopped => { if s.desk.step is .Connecting { s.desk.step = .Ready } }
         .Failed { why } => {
@@ -191,7 +202,7 @@ pub fn State.take_word(mut s: State, move w: Word, mut cmds: ui.Cmds<Msg>) needs
             s.sync.busy = false
             s.sync.publish = false
             s.sync.say = "Saved on this Mac"
-            s.sync.docs_say = "Your sign-in to Substance has ended. Connect again with the button at the top right."
+            s.sync.docs_say = "Your sign-in to Substance has ended."
             if s.sync.base is .Some(b) && b.doc.is_empty() { s.sync.base = .None }
             s.desk.step = .Ready
             s.desk.connected = false

@@ -13,7 +13,8 @@ pub struct Setting { pub name: str, pub label: str, pub value: str, pub among: V
 /// The panel for the settings of a block, or of a thing in its text.
 pub struct Form { pub block: u64, pub at: Option<u64> = .None, pub title: str, pub rows: Vec<Setting> }
 
-pub fn form_id() -> ui.Id { ui.key("root").child("main").child("form").child("card").child("top") }
+/// The field of a setting in the panel.
+pub fn form_field(row: u64) -> ui.Id { ui.key("root").child("main").child("form").child("card").child("row").index(row).child("f") }
 
 priv fn typed(b: Block, name: str, label: str) -> Setting { Setting { name: name.clone(), label: label.clone(), value: b.attr(name) } }
 
@@ -80,8 +81,8 @@ pub fn State.open_form(mut s: State, block: u64, mut cmds: ui.Cmds<Msg>) {
 priv fn State.show_form(mut s: State, move f: Form, mut cmds: ui.Cmds<Msg>) {
     s.menu = .None
     s.link_open = false
+    for i in 0..f.rows.len() { if f.rows[i].among.is_empty() { cmds.focus(form_field(i)); break } }
     s.form = .Some(move f)
-    cmds.focus(form_id().child("field"))
 }
 
 /// Opens the panel for the thing at a place in the text.
@@ -164,6 +165,8 @@ pub fn State.make(mut s: State, what: Make, mut cmds: ui.Cmds<Msg>) {
     let first = s.ed.add_blocks(new)
     if what is .Button || what is .Page || what is .Link || what is .Slider || what is .Choice || what is .Switch { s.open_form(first, mut cmds) }
     if what is .Beside { s.jobs.push(.PickPicture) }
+    // Typing puts another name in place of the one it starts with.
+    if what is .Tabs { s.ed.go(Pos { block: first, at: 0 }, false); s.ed.go(Pos { block: first, at: s.ed.blocks[first].text.len() }, true) }
 }
 
 /// Puts blocks below the caret, or in place of the empty line it is on. Answers the first one.
@@ -236,7 +239,7 @@ priv fn State.set_control(mut s: State, block: u64, value: str, mut cmds: ui.Cmd
     s.ed.keep(.None)
     s.ed.blocks[block].set_attr("value", value)
     s.control_changed(block, mut cmds)
-    s.edited(mut cmds)
+    s.save_soon(mut cmds)
 }
 
 /// Runs the code again that uses the variable of a control.

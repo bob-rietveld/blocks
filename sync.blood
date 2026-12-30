@@ -410,10 +410,12 @@ pub fn read_document(json: str) -> Option<Base> {
 pub fn read_receipt(json: str) -> Option<Receipt> {
     try {
         let c = std.json.Cursor.new(json)
-        let hits: u64 = 0
+        let hits: Set<str> = Set.new()
         let list = c.field("conflicts")?
-        while list.next_elem()? is .Some(_) { hits += 1 }
-        .Some(Receipt { doc: c.str_or("id", "")?, url: c.str_or("url", "")?, title: c.str_or("title", "")?, from: c.u64_or("from", 0)?, version: c.u64_or("version", 0)?, saved: kept_list(c.field("saved")?)?, conflicts: hits })
+        while list.next_elem()? is .Some(one) { let _ = hits.insert(one.str_or("id", "")?) }
+        // A block that wasn't saved never counts as saved, or the next look at the document would undo it here.
+        let kept: Vec<Kept> = [k.clone() for k in kept_list(c.field("saved")?)? if !hits.contains(k.id)]
+        .Some(Receipt { doc: c.str_or("id", "")?, url: c.str_or("url", "")?, title: c.str_or("title", "")?, from: c.u64_or("from", 0)?, version: c.u64_or("version", 0)?, saved: move kept, conflicts: hits.len() })
     } catch { std.json.Bad => .None }
 }
 

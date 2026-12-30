@@ -172,10 +172,12 @@ pub fn thing_with(json: str, text: str) -> str {
 }
 
 pub fn new_thing(kind: str, text: str) -> str {
+    // An empty piece of text can't be in a document.
+    let inside = if text.is_empty() { "" } else { "{\"type\":\"text\",\"text\":${std.json.encode(text)}}" }
     match kind {
         "crossref" => "{\"type\":\"crossref\",\"attrs\":{\"label\":${std.json.encode(text)},\"numberOnly\":false}}"
-        "rvalue" => "{\"type\":\"rvalue\",\"attrs\":{\"id\":\"\",\"value\":\"\",\"status\":\"idle\",\"error\":\"\",\"evaluated\":\"\",\"sentFor\":\"\",\"ranAt\":\"\"},\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]}"
-        _ => "{\"type\":\"$kind\",\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]}"
+        "rvalue" => "{\"type\":\"rvalue\",\"attrs\":{\"id\":\"\",\"value\":\"\",\"status\":\"idle\",\"error\":\"\",\"evaluated\":\"\",\"sentFor\":\"\",\"ranAt\":\"\"},\"content\":[$inside]}"
+        _ => "{\"type\":\"$kind\",\"content\":[$inside]}"
     }
 }
 
@@ -183,7 +185,7 @@ pub fn new_thing(kind: str, text: str) -> str {
 pub fn object_source(json: str) -> str {
     let t = thing_of(json)
     match t.kind {
-        "math" => "$${t.text}$"
+        "math" => "$$${t.text}$"
         "rvalue" => "`r ${t.text}`"
         "footnote" => "^[${t.text}]"
         "citation" => t.text.clone()

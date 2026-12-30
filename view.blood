@@ -332,7 +332,7 @@ priv fn draw_block(s: State, l: Layout, mut v: ui.View<Msg>, i: u64) needs { Rul
     let hint = hint_of(s, i)
     if !hint.is_empty() {
         let font = b.font(0)
-        words(mut v, "hint", i, first.x, y + (first.h - font.size_pt * 1.2) / 2.0, 400.0, hint, font, faint().with_alpha(0.8))
+        words(mut v, "hint", i, first.x, first.y - s.scroll + first.up + (b.kind.look().line_h - font.size_pt * 1.2) / 2.0, 400.0, hint, font, faint().with_alpha(0.8))
     }
     for at in p.first..(p.first + p.lines) {
         let ly = l.lines[at].y - s.scroll
@@ -369,7 +369,9 @@ priv fn draw_page(s: State, l: Layout, mut v: ui.View<Msg>, h: f32) needs { Rule
     for i in 0..l.back.len() { draw_deco(s, mut v, "back", i, l.back[i]) }
     for i in 0..l.spots.len() {
         let p = l.spots[i]
-        if p.y + p.h + 30.0 < s.scroll || p.y - 60.0 > s.scroll + h { continue }
+        // The picture of a block can start above its text.
+        let first = if l.shot_at(i) is .Some(shot) { std.num.min(p.y, shot.y) } else { p.y }
+        if p.y + p.h + 30.0 < s.scroll || first - 60.0 > s.scroll + h { continue }
         draw_block(s, l, mut v, i)
     }
     for i in 0..l.front.len() { draw_deco(s, mut v, "front", i, l.front[i]) }
@@ -632,7 +634,10 @@ priv fn draw_docs(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
             let found = s.found_docs()
             if found.len() > 0 { v.on_key(.Enter, ui.Mods {}, .DocsPick { id: found[0].id.clone() }) }
             if !s.sync.docs_say.is_empty() { v.text("say", s.sync.docs_say, body) }
-            else if found.is_empty() { v.text("say", "No document has these words in its name.", body) }
+            if s.desk.connected && s.sync.docs_say.is_empty() && found.is_empty() { v.text("none", "No document has these words in its name.", body) }
+            if !s.sync.docs_say.is_empty() && !s.desk.connected {
+                v.row("join", ui.Box { h: .Fixed(32.0), align: .Center }) { mut v => push(mut v, "connect", "Connect to Substance…", true, .Desk { press: .Join }) }
+            }
             v.scroll("list", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
                 for i in 0..found.len() {
                     let d = found[i]

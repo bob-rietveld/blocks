@@ -142,3 +142,8 @@ test "typing makes equations and values" {
     assert thing_of(b.extras[1]).kind == "rvalue" && thing_of(b.extras[1]).text == "1+1"
     assert b.text.ends_with(" for $$5 and $$6")
 }
+
+test "a block that both sides changed isn't taken as saved" {
+    let r = read_receipt("{\"id\":\"d\",\"url\":\"u\",\"title\":\"T\",\"from\":3,\"version\":4,\"saved\":[{\"id\":\"a\",\"print\":\"1\",\"block\":\"{}\"},{\"id\":\"b\",\"print\":\"2\",\"block\":\"{}\"}],\"conflicts\":[{\"id\":\"b\",\"now\":null}]}") ?? Receipt { doc: "", url: "", title: "", from: 0, version: 0, saved: [], conflicts: 0 }
+    assert r.conflicts == 1 && r.saved.len() == 1 && r.saved[0].id == "a"
+}

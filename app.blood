@@ -186,6 +186,9 @@ pub fn all_items() -> Vec<Item> {
         Item { label: "Quote", symbol: "text.quote", hint: ">", act: .Be { kind: .Quote } }
         Item { label: "Code", symbol: "curlybraces", hint: "```", act: .Be { kind: .Code } }
         Item { label: "R code", symbol: "R", hint: "```{r}", act: .Be { kind: .R } }
+        Item { label: "Table", symbol: "tablecells", hint: "", act: .Table }
+        Item { label: "Picture", symbol: "photo", hint: "", act: .Picture }
+        Item { label: "Divider", symbol: "minus", hint: "---", act: .Be { kind: .Divider } }
         Item { label: "Toggle list", symbol: "chevron.right", hint: "", act: .Be { kind: .Toggle } }
         Item { label: "Equation", symbol: "function", hint: "$$$$", act: .Be { kind: .Math } }
         Item { label: "Equation in the text", symbol: "x.squareroot", hint: "$$x$$", act: .Make { what: .Equation } }
@@ -212,9 +215,6 @@ pub fn all_items() -> Vec<Item> {
         Item { label: "Speaker notes", symbol: "person.wave.2", hint: "", act: .Make { what: .Speaker } }
         Item { label: "Slide footer", symbol: "rectangle.bottomthird.inset.filled", hint: "", act: .Make { what: .Footer } }
         Item { label: "Slide background", symbol: "photo.on.rectangle", hint: "", act: .Make { what: .Background } }
-        Item { label: "Table", symbol: "tablecells", hint: "", act: .Table }
-        Item { label: "Picture", symbol: "photo", hint: "", act: .Picture }
-        Item { label: "Divider", symbol: "minus", hint: "---", act: .Be { kind: .Divider } }
         Item { label: "Summarize this page", symbol: "text.append", hint: "", act: .Do { task: .Sum } }
     ]
 }
@@ -360,8 +360,6 @@ pub fn State.show(mut s: State, at: u64) -> bool needs { std.sys.Fs, std.sys.Clo
     s.menu = .None
     s.link_open = false
     s.form = .None
-    s.tried = Set.new()
-    for a in asked_values(s.ed.blocks) { let _ = s.tried.insert(a.clone()) }
     s.note = ""
     s.follow()
     let first = if s.ed.blocks[0].text.is_empty() { Pos {} } else { s.ed.last() }
@@ -370,7 +368,13 @@ pub fn State.show(mut s: State, at: u64) -> bool needs { std.sys.Fs, std.sys.Clo
 }
 
 /// Saves before going to another page. Answers false when that failed, so nothing typed is lost.
-pub fn State.can_leave(mut s: State) -> bool needs { std.sys.Fs } { s.save(); s.saved == s.ed.rev }
+pub fn State.can_leave(mut s: State) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if s.ai.phase is .Off { s.ed.tidy() }
+    s.save()
+    if s.saved != s.ed.rev { return false }
+    s.send_rest()
+    true
+}
 
 pub fn State.start(dir: str, window: u64) -> State needs { std.sys.Fs, std.sys.Clock } {
     let s = State { ed: Editor.empty(), dir: dir.clone(), window }
@@ -378,6 +382,7 @@ pub fn State.start(dir: str, window: u64) -> State needs { std.sys.Fs, std.sys.C
     if s.pages.is_empty() {
         s.add_page()
         s.ed = Editor.new(welcome())
+        s.seed()
         s.ed.rev = s.saved + 1
         s.laid = 0
         s.save()
@@ -632,6 +637,15 @@ priv fn tabbed(text: str) -> Vec<Vec<Block>> {
 pub fn State.add_picture_file(mut s: State, path: str) -> bool needs { std.sys.Fs } {
     let .Some(bytes) = read_file(path) else { return false }
     let .Some(b) = keep_picture(s.dir, bytes, "") else { return false }
+    let at = s.ed.caret.block
+    // A picture beside text that waits for one.
+    if s.ed.blocks[at].kind is .Part && s.ed.blocks[at].attr("kind") == "beside" && s.ed.blocks[at].src.is_empty() && s.ed.blocks[at].attr("url").is_empty() {
+        s.ed.blocks[at].src = b.src.clone()
+        s.ed.blocks[at].px_w = b.px_w
+        s.ed.blocks[at].px_h = b.px_h
+        s.ed.rev += 1
+        return true
+    }
     s.ed.add_solid(b.clone())
     true
 }
@@ -799,7 +813,7 @@ priv fn State.on_move(mut s: State, x: f32, y: f32, edge: f32, mut cmds: ui.Cmds
 }
 
 priv fn State.on_up(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Ruler } {
-    if s.drag is .Slide(knob) { s.drag = .None; s.control_changed(knob.block, mut cmds); s.edited(mut cmds); return }
+    if s.drag is .Slide(knob) { s.drag = .None; s.control_changed(knob.block, mut cmds); s.save_soon(mut cmds); return }
     if s.drag is .Move { first, last, dest, moved } {
         if moved { s.ed.move_blocks(first, last, dest); s.edited(mut cmds) }
         else {
@@ -950,7 +964,12 @@ priv fn State.on_event(mut s: State, ev: ui.InputEvent, mut cmds: ui.Cmds<Msg>) 
         .Up => s.on_up(mut cmds)
         .Cancel => { s.drag = .None }
         .Leave => { s.hover = .None }
-        .Wheel { dy } => { s.scroll_to(s.scroll + dy); s.hover = .None }
+        .Wheel { dy } => {
+            // The wheel goes through a menu that is open, which can be longer than what shows.
+            let n = s.items().len()
+            if !(s.menu is .None) && n > 0 { s.pick = if dy > 0.0 { std.num.min(s.pick + 1, n - 1) } else { s.pick - std.num.min(s.pick, 1) }; return }
+            s.scroll_to(s.scroll + dy); s.hover = .None
+        }
         .Focus => { s.focused = true; s.wake(mut cmds) }
         .Blur => { s.focused = false; s.composing = "" }
         .Key { key } => { if s.ai.phase is .Off { s.wake(mut cmds); s.composing = ""; s.on_key(key, ev.mods, mut cmds) } }

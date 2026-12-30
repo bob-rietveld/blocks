@@ -529,7 +529,7 @@ pub fn dress(mut blocks: Vec<Block>, at: u64, made: Map<str, Drawn>) -> Vec<Wish
                         art.text = if attr_in(t.attrs, "status") == "error" { "R error" } else if value.is_empty() { "r ${t.text}" } else { move value }
                     }
                     "math" => {
-                        art.text = "$${t.text}$"
+                        art.text = "$$${t.text}$"
                         let w = Wish { kind: "inline", text: t.text.clone() }
                         if made.lookup(w.key()) is .Some(d) { if !d.src.is_empty() { art = Art { src: d.src.clone(), w: d.w, h: d.h, deep: d.deep } } }
                         else if !t.text.is_empty() { wishes.push(move w) }

@@ -109,8 +109,11 @@ pub fn main() -> u8 {
                     s.save()
                     sh.close()
                     // A page that is on its way comes back with where it went, which has to be written down.
+                    // The last words typed still go, too.
                     for _ in 0..200 {
-                        if !(s.desk.step is .Sending) { break }
+                        s.send_rest()
+                        s.do_chores(todo)
+                        if !(s.desk.step is .Sending) && !s.sync.busy { break }
                         std.time.sleep(std.time.millis(50))
                         while words.try_recv().ok() is .Some(w) { let c: ui.Cmds<Msg> = ui.Cmds.new(); s.take_word(move w, mut c) }
                     }
