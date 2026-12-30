@@ -23,6 +23,7 @@ Pages are saved on your Mac, in `~/Library/Application Support/Blocks`.
 R doesn't have to be installed. Blocks runs [webR](https://docs.r-wasm.org/webr/latest/), which is R made for web pages, in a hidden web view. Substance does the same.
 
 - The first run downloads R, and `library()` downloads the packages it needs. For the tidyverse that is about 100 MB in all. They are kept in `~/Library/Caches/local.blood.blocks`, so later runs work without internet.
+- After that, tidyverse is there at once. Blocks saves R with your packages already loaded, about 240 MB, and starts from that. It gets R ready as soon as you open a page with an R block.
 - Cmd+Enter runs the block you are in, and Cmd+Shift+Enter runs them all from the top. Blocks on a page share their variables.
 - Stop ends R, so its variables are gone and the page has to run again from the top.
 - R can't go on the web or read files on your Mac, and interactive charts and maps don't show.

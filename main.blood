@@ -18,6 +18,7 @@ priv fn turn(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, calls: std.syn
     s.stops.clear()
     for r in s.desk_stops { let _ = halt.send(r) }
     s.desk_stops.clear()
+    s.warm_r(false)
     for a in s.asks { let _ = runs.send(a.clone()) }
     s.asks.clear()
     let jobs = std.mem.replace(mut s.jobs, [])
@@ -45,7 +46,8 @@ priv fn turn(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, calls: std.syn
 pub fn main() -> u8 {
     provide { ui.WindowHost, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
         let words = std.os.args()
-        if words.len() >= 2 && words[0] == "--r-engine" { provide { WebKit } { std.os.exit(run_engine(words[1])) } }
+        if words.len() >= 2 && words[0] == "--r-engine" { provide { WebKit } { std.os.exit(run_engine(words[1], [])) } }
+        if words.len() >= 3 && words[0] == "--r-pack" { provide { WebKit } { std.os.exit(run_engine(words[1], [words[i].clone() for i in 2..words.len()])) } }
         if words.len() >= 2 && words[0] == "--to-markdown" { std.os.exit(convert(words)) }
         if words.len() >= 2 && words[0] == "--to-quarto" { std.os.exit(show_quarto(words[1])) }
         let script: Vec<str> = if words.len() > 4 && words[0] == "--headless-render" { [words[i].clone() for i in 4..words.len()] } else { [] }

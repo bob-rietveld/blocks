@@ -3,11 +3,17 @@
 /// has one built in. Jobs come in on standard input and news goes out on standard output, one line of
 /// JSON each. The page gets everything from a small server in here, which only this Mac can reach and
 /// which keeps what it downloads in FOLDER.
+///
+/// `blocks --r-pack FOLDER PACKAGE...` is the same helper for another task: it saves a session of R with
+/// those packages loaded in FOLDER/session, so that the next R starts from there; see `rfast.blood`.
 namespace blocks
 
 const WEBR: str = "0.6.1"
 /// The list of packages is asked for again after this long, in seconds.
 const LIST_AGE: i64 = 86_400
+/// The saved session is one file: 16 digits with the size of the head, the head, which is JSON, and then
+/// the files of packages and R's memory.
+const HEAD_AT: u64 = 16
 /// What the page may do: talk to this server and nothing else, so R code can't send anything away.
 const RULES: str = "default-src 'self' blob: data: 'unsafe-inline' 'unsafe-eval'; connect-src 'self' blob: data:"
 
@@ -69,9 +75,83 @@ priv fn kind_of(path: str) -> str {
     if path.ends_with(".wasm") { "application/wasm" } else if path.ends_with(".js") || path.ends_with(".mjs") { "text/javascript" } else { "application/octet-stream" }
 }
 
-priv struct Served { status: str, kind: str, body: Vec<u8> }
+/// An answer. `web` says that it was downloaded just now. With `part`, that much of the saved session from
+/// that place is sent instead of the body, without reading it into this program first.
+priv struct Served { status: str, kind: str, body: Vec<u8>, web: bool = false, part: Option<(u64, u64)> = .None }
 
 priv fn plain(status: str) -> Served { Served { status: status.clone(), kind: "text/plain", body: [] } }
+priv fn json(text: str) -> Served { Served { status: "200 OK", kind: "application/json", body: std.bytes.of_str(text) } }
+
+/// Which saved sessions fit this program: everything that has a say in how R starts.
+priv fn session_key() -> str { "$WEBR-${std.hash.xxh64(std.bytes.of_str("$R_FAST$R_PAGE$R_SETUP"), 1)}" }
+
+/// Where the head of a saved session ends.
+priv fn head_end(file: std.os.Fd) -> Option<u64> needs { std.sys.Fs } {
+    let digits = std.sys.Fs.read_exact_at(file, 0, HEAD_AT) catch { _ => return .None }
+    let size = std.num.parse_u64((std.text.from_utf8_slice(digits) catch { _ => return .None }).trim()) catch { _ => return .None }
+    if size > 50_000_000 { return .None }
+    .Some(HEAD_AT + size)
+}
+
+/// The saved session, for the page: `head`, or `data?FROM-SIZE`.
+priv fn saved(f: std.os.Fd, ask: str) -> Served needs { std.sys.Fs } {
+    let .Some(end) = head_end(f) else { return plain("404 Not Found") }
+    if ask == "head" {
+        let body = std.sys.Fs.read_exact_at(f, HEAD_AT, end - HEAD_AT) catch { _ => return plain("404 Not Found") }
+        return Served { status: "200 OK", kind: "application/json", body: move body }
+    }
+    if !ask.starts_with("data?") { return plain("404 Not Found") }
+    let ends = ask[5..ask.len()].clone().split("-")
+    if ends.len() != 2 { return plain("400 Bad Request") }
+    let from = std.num.parse_u64(ends[0]) catch { _ => return plain("400 Bad Request") }
+    let size = std.num.parse_u64(ends[1]) catch { _ => return plain("400 Bad Request") }
+    let whole = (std.sys.Fs.stat_fd(f) catch { _ => return plain("404 Not Found") }).len
+    if from > whole || size > whole || end + from + size > whole { return plain("404 Not Found") }
+    Served { status: "200 OK", kind: "application/octet-stream", body: [], part: .Some((end + from, size)) }
+}
+
+/// Whether this can be the name of a package.
+pub fn is_package(name: str) -> bool {
+    if name.is_empty() || name.len() > 100 || !is_alnum(name.byte(0)) { return false }
+    for c in name.chars() { if !(c < 128 && is_alnum(c.to_u8()) || c == '.') { return false } }
+    true
+}
+
+/// Saves a session with these packages, in a program of its own that goes on when this one ends.
+priv fn pack_aside(k: Place, names: str) needs { std.sys.Process } {
+    let cmd = std.sys.command(k.me)
+    cmd.args = ["--r-pack", k.dir.clone()]
+    for n in names.split(" ") { if is_package(n) { cmd.args.push(n.clone()) } }
+    if cmd.args.len() < 3 { return }
+    let _ = std.sys.Process.run(cmd) catch { _ => return }
+}
+
+/// What the page of a program that saves a session asks for.
+priv fn pack_step(k: Place, session: std.os.Fd, step: str, body: [u8]) -> Served needs { std.sys.Fs, std.os.Libc } {
+    let ok = true
+    match step {
+        "new" => {
+            let digits = "${body.len}"
+            while digits.len() < HEAD_AT { digits = " $digits" }
+            std.sys.Fs.write_all(session, std.bytes.of_str(digits)) catch { _ => { ok = false } }
+            std.sys.Fs.write_all(session, body) catch { _ => { ok = false } }
+        }
+        "add" => { std.sys.Fs.write_all(session, body) catch { _ => { ok = false } } }
+        "done" => {
+            std.sys.Fs.remove("${k.dir}/session.failed") catch { _ => {} }
+            std.sys.Fs.rename("${k.dir}/session.new", "${k.dir}/session") catch { _ => std.os.exit(1) }
+            std.os.exit(0)
+        }
+        "fail" => {
+            // Not tried again with the same packages.
+            std.sys.Fs.write("${k.dir}/session.failed", body.to_vec()) catch { _ => {} }
+            std.sys.Fs.remove("${k.dir}/session.new") catch { _ => {} }
+            std.os.exit(1)
+        }
+        _ => { ok = false }
+    }
+    plain(if ok { "204 No Content" } else { "500 Internal Server Error" })
+}
 
 /// A file from the folder, or from the internet when it isn't there yet.
 priv fn supply(dir: str, path: str, serial: u64) -> Served needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
@@ -89,7 +169,7 @@ priv fn supply(dir: str, path: str, serial: u64) -> Served needs { std.sys.Fs, s
         if status != 200 && !there { return plain(if status == 404 || status == 403 { "404 Not Found" } else { "502 Bad Gateway" }) }
     }
     let body = std.sys.Fs.read(file) catch { _ => return plain("500 Internal Server Error") }
-    Served { status: "200 OK", kind: kind_of(path), body: move body }
+    Served { status: "200 OK", kind: kind_of(path), body: move body, web: !there }
 }
 
 /// Fetches a file and puts it in place once it is whole. Answers the HTTP status, or 0.
@@ -129,14 +209,18 @@ priv fn read_request(fd: std.os.Fd) -> Option<(str, Vec<u8>)> needs { std.sys.Ne
     .Some((move first, got.slice_mut(head, head + size).to_vec()))
 }
 
-priv struct Place { dir: str, secret: str }
+/// What the server works with. `pack` names the packages of the session it is to save, if that is its task.
+priv struct Place { dir: str, secret: str, me: str, pack: Vec<str> }
 
-/// Answers requests one after another. A few of these run side by side.
-priv fn answer_all(listener: std.os.Fd, k: Place, jobs: std.sync.Channel<str>, calls: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+/// Answers requests one after another. A few of these run side by side. `session` is the saved session, or an
+/// empty file when there is none. It stays open, so that it is the same one until the end when a newer one
+/// takes its place.
+priv fn answer_all(listener: std.os.Fd, session: std.os.Fd, k: Place, jobs: std.sync.Channel<str>, calls: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
     while true {
         let fd = std.sys.Net.accept(listener) catch { _ => { std.time.sleep(std.time.millis(20)); continue } }
         let r = plain("400 Bad Request")
         let bare = false
+        let begun: Option<str> = .None
         if read_request(fd) is .Some(asked) {
             let parts = asked.0.split(" ")
             let serial = calls.fetch_add(1, .Relaxed)
@@ -150,16 +234,39 @@ priv fn answer_all(listener: std.os.Fd, k: Place, jobs: std.sync.Channel<str>, c
                         .Ok(line) => Served { status: "200 OK", kind: "application/json", body: std.bytes.of_str(line) }
                         .Err(_) => plain("204 No Content")
                     }
+                    "begin" => {
+                        let failed = (std.sys.Fs.read_text("${k.dir}/session.failed") catch { _ => "" }).split("\n")[0].clone()
+                        json("{\"key\":${std.json.encode(session_key())},\"pack\":${if k.pack.is_empty() { "null" } else { std.json.encode(k.pack) }},\"failed\":${std.json.encode(failed)}}")
+                    }
+                    "webr/webr-worker.js" => {
+                        let r = supply(k.dir, path, serial)
+                        if r.status.starts_with("200") { let code = std.bytes.of_str(R_FAST); code.append_copy(r.body); r.body = move code }
+                        move r
+                    }
+                    // The page goes on at once, while this line of the server waits for the end.
+                    "pack" => { begun = .Some(std.text.from_utf8_slice(asked.1) catch { _ => "" }); plain("204 No Content") }
                     "say" => { tell(asked.1); plain("204 No Content") }
-                    _ => supply(k.dir, path, serial)
+                    _ => if path.starts_with("saved/") { saved(session, path[6..path.len()]) }
+                        else if path.starts_with("pack/") && !k.pack.is_empty() { pack_step(k, session, path[5..path.len()], asked.1) }
+                        else { supply(k.dir, path, serial) }
                 }
             } else { r = plain("404 Not Found") }
         }
-        let head = "HTTP/1.1 ${r.status}\r\nContent-Type: ${r.kind}\r\nContent-Length: ${r.body.len()}\r\nCache-Control: no-store\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Security-Policy: $RULES\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+        let head = "HTTP/1.1 ${r.status}\r\nContent-Type: ${r.kind}\r\nContent-Length: ${if r.part is .Some(p) { p.1 } else { r.body.len() }}\r\nX-From: ${if r.web { "web" } else { "disk" }}\r\nCache-Control: no-store\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Security-Policy: $RULES\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
         std.sys.Net.send(fd, std.bytes.of_str(head)) catch { _ => {} }
         if !bare && !r.body.is_empty() { std.sys.Net.send(fd, r.body) catch { _ => {} } }
+        if !bare && r.part is .Some(p) {
+            let (at, left) = p
+            while left > 0 {
+                let n = std.sys.Net.sendfile(fd, session, at, left) catch { _ => 0 }
+                if n == 0 { break }
+                at += n
+                left -= n
+            }
+        }
         std.sys.Net.shutdown_write(fd) catch { _ => {} }
         std.sys.Net.close_quiet(move fd)
+        if begun is .Some(names) { pack_aside(k, names) }
     }
 }
 
@@ -200,10 +307,27 @@ priv fn watch(calls: std.sync.Atomic<u64>) needs { std.sys.Clock, std.os.Libc } 
     }
 }
 
-/// Runs the helper. It ends when its standard input does.
-pub fn run_engine(dir: str) -> u8 needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks, WebKit } {
+/// Ends a program that takes far too long to save a session.
+priv fn give_up(dir: str) needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    std.time.sleep(std.time.seconds(900))
+    std.sys.Fs.remove("$dir/session.new") catch { _ => {} }
+    std.os.exit(3)
+}
+
+/// Runs the helper. It ends when its standard input does. With names of packages, it saves a session with
+/// those instead, and ends when that is done.
+pub fn run_engine(dir: str, pack: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks, WebKit } {
     let bytes = std.sys.Random.bytes(24) catch { _ => return 1 }
-    let k = Place { dir: dir.clone(), secret: std.enc.base64_str(bytes, .UrlNoPad) }
+    let packs = !pack.is_empty()
+    if packs { std.sys.Fs.make_dir_all(dir) catch { _ => return 1 } }
+    // One program saves at a time. The lock goes when it ends.
+    let lock = std.sys.Fs.open(if packs { "$dir/session.lock" } else { "/dev/null" }, if packs { .ReadWriteCreate } else { .Read }) catch { _ => return 1 }
+    defer std.sys.Fs.close_quiet(move lock)
+    if packs { std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { _ => return 0 } }
+    let there = std.sys.Fs.exists("$dir/session") catch { _ => false }
+    let session = std.sys.Fs.open(if packs { "$dir/session.new" } else if there { "$dir/session" } else { "/dev/null" }, if packs { .ReadWriteCreateTrunc } else { .Read }) catch { _ => return 1 }
+    let k = Place { dir: dir.clone(), secret: std.enc.base64_str(bytes, .UrlNoPad), me: std.sys.Process.self_path() catch { _ => "" }, pack: pack.clone() }
+    defer std.sys.Fs.close_quiet(move session)
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { _ => return 1 }
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener) catch { _ => return 1 }
@@ -211,8 +335,8 @@ pub fn run_engine(dir: str) -> u8 needs { std.os.Libc, std.sys.Net, std.sys.Fs, 
     let calls = std.sync.Atomic.new(0u64)
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-        for _ in 0..8 { tasks.push_linear(fork { answer_all(listener, k, jobs, calls) }) }
-        tasks.push_linear(fork { read_jobs(jobs) })
+        for _ in 0..9 { tasks.push_linear(fork { answer_all(listener, session, k, jobs, calls) }) }
+        if packs { tasks.push_linear(fork { give_up(dir) }) } else { tasks.push_linear(fork { read_jobs(jobs) }) }
         tasks.push_linear(fork { watch(calls) })
         provide { std.mem.Arena } { show_page("http://127.0.0.1:$port/${k.secret}/") }
         tasks.drain_with { move task => task.join_ok() }
