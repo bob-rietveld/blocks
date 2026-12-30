@@ -82,7 +82,7 @@ pub fn load_all(text: str) -> Option<(Vec<Block>, Sent)> {
         let one = Block { kind, depth: b.depth, done: b.done, text: b.text.clone(), px_w: b.px_w, px_h: b.px_h, wide: if b.wide == 0 { 100 } else { std.num.clamp(b.wide, 10, 100) }
             id: b.id.clone(), attrs: b.attrs.clone(), folded: b.folded, clash: b.clash, col: if b.col.is_empty() { .None } else { .Some(b.col[0].clone()) } }
         // Only a bare file name, so that a page can't show files from elsewhere.
-        if kind is .Image && is_picture_name(b.src) { one.src = b.src.clone() }
+        if (kind is .Image || kind is .Part) && is_picture_name(b.src) { one.src = b.src.clone() }
         if kind is .Media { one.src = b.src.clone() }
         for r in b.marks {
             let mark = (r.mark & STYLE) | one.link_to(r.url) | one.extra_to(r.extra)

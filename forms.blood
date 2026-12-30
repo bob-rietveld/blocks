@@ -1,0 +1,248 @@
+/// The kinds of blocks beyond text: how they are added, the panel for their settings, and what
+/// clicking them does.
+namespace blocks
+
+/// What the menu can add besides plain kinds of text.
+@derive(Copy, Eq)
+pub enum Make { Columns { n: u64 }, Slider, Choice, Switch, Note, Tabs, Button, Beside, Page, Opening, Speaker, Footer, Background, Link, Equation, Value, Footnote, Citation, Reference, Caption }
+
+/// A setting in the panel. With `among` it is one of those, else it is typed.
+@derive(Eq)
+pub struct Setting { pub name: str, pub label: str, pub value: str, pub among: Vec<(str, str)> = [] }
+
+/// The panel for the settings of a block, or of a thing in its text.
+pub struct Form { pub block: u64, pub at: Option<u64> = .None, pub title: str, pub rows: Vec<Setting> }
+
+pub fn form_id() -> ui.Id { ui.key("root").child("main").child("form").child("card").child("top") }
+
+priv fn typed(b: Block, name: str, label: str) -> Setting { Setting { name: name.clone(), label: label.clone(), value: b.attr(name) } }
+
+priv fn among(b: Block, name: str, label: str, all: [(str, str)]) -> Setting {
+    let now = b.attr(name)
+    let known = false
+    for (v, _) in all { if v == now { known = true } }
+    Setting { name: name.clone(), label: label.clone(), value: if known { move now } else { all[0].0.clone() }, among: [(a.0.clone(), a.1.clone()) for a in all] }
+}
+
+/// The settings a block has; none when there is nothing to choose.
+pub fn settings_of(b: Block) -> (str, Vec<Setting>) {
+    match b.kind {
+        .Control => {
+            let kind = b.attr("kind")
+            let out: Vec<Setting> = [among(b, "kind", "Kind", [("slider", "Slider"), ("choice", "Choice"), ("switch", "Switch")]), typed(b, "name", "R variable"), typed(b, "label", "Label")]
+            if kind == "choice" { out.push(typed(b, "options", "Options, with commas")) }
+            if kind != "choice" && kind != "switch" { out.push(typed(b, "min", "From")); out.push(typed(b, "max", "To")); out.push(typed(b, "step", "Step")) }
+            ("Control", move out)
+        }
+        .Part => {
+            match b.attr("kind") {
+                "tab" => ("Tab", [among(b, "look", "Starts a new set of tabs", [("joined", "No"), ("new", "Yes")])])
+                "button" => ("Button", [typed(b, "url", "Address"), among(b, "look", "Look", [("filled", "Filled"), ("outline", "Outline")])])
+                "beside" => ("Picture beside text", [among(b, "look", "Picture", [("right", "Right"), ("left", "Left")]), typed(b, "alt", "Description")])
+                "frame" => ("Page in a frame", [typed(b, "url", "Address"), typed(b, "height", "Height"), among(b, "look", "Width", [("page", "As the text"), ("wide", "Wide")])])
+                "opening" => ("Opening", [among(b, "look", "Look", [("plain", "Plain"), ("soft", "Soft"), ("colour", "Colour"), ("dark", "Dark")])])
+                "background" => ("Slide background", [among(b, "look", "Look", [("plain", "Plain"), ("soft", "Soft"), ("colour", "Colour"), ("dark", "Dark"), ("left", "Left"), ("right", "Right")])])
+                "speaker" => ("Speaker notes", [])
+                "footer" => ("Slide footer", [])
+                _ => ("Note", [among(b, "look", "Look", [("plain", "Note"), ("good", "Tip"), ("important", "Important"), ("caution", "Caution"), ("warning", "Warning")]), typed(b, "title", "Title"), among(b, "fold", "Can be folded", [("", "No"), ("open", "Starts open"), ("closed", "Starts closed")])])
+            }
+        }
+        .Media => ("File", [typed(b, "url", "Address"), typed(b, "name", "Name"), typed(b, "caption", "Caption")])
+        .Caption => ("Caption", [typed(b, "label", "Label, such as fig-sales or tbl-sales")])
+        .Refs => ("References", [among(b, "all", "Show", [("false", "Only cited works"), ("true", "All works")])])
+        .Code => ("Code", [typed(b, "language", "Language")])
+        .Math => ("", [])
+        _ => if b.kind.is_heading() { ("Heading", [among(b, "isToggleable", "Folds what is under it", [("false", "No"), ("true", "Yes")])]) } else { ("", []) }
+    }
+}
+
+priv fn thing_form(block: u64, at: u64, t: Thing) -> Form {
+    let (title, label): (str, str) = match t.kind {
+        "math" => ("Equation", "LaTeX")
+        "rvalue" => ("Value from R", "R expression")
+        "footnote" => ("Footnote", "Text")
+        "citation" => ("Citation", "Such as [@key, p. 3] or @key")
+        "crossref" => ("Reference to a figure, table or equation", "Its label, such as fig-sales")
+        _ => ("", "")
+    }
+    let rows: Vec<Setting> = if title.is_empty() { [] } else { [Setting { name: "", label, value: t.text.clone() }] }
+    if t.kind == "crossref" { rows.push(Setting { name: "numberOnly", label: "Shows", value: if attr_in(t.attrs, "numberOnly") == "true" { "true" } else { "false" }, among: [("false", "Figure 2"), ("true", "2")] }) }
+    Form { block, at: .Some(at), title, rows: move rows }
+}
+
+/// Opens the panel for a block's settings, when it has any.
+pub fn State.open_form(mut s: State, block: u64, mut cmds: ui.Cmds<Msg>) {
+    let (title, rows) = settings_of(s.ed.blocks[block])
+    if rows.is_empty() { return }
+    s.show_form(Form { block, title, rows }, mut cmds)
+}
+
+priv fn State.show_form(mut s: State, move f: Form, mut cmds: ui.Cmds<Msg>) {
+    s.menu = .None
+    s.link_open = false
+    s.form = .Some(move f)
+    cmds.focus(form_id().child("field"))
+}
+
+/// Opens the panel for the thing at a place in the text.
+pub fn State.open_thing(mut s: State, p: Pos, mut cmds: ui.Cmds<Msg>) {
+    let b = s.ed.blocks[p.block]
+    if !b.is_object(p.at) { return }
+    let f = thing_form(p.block, p.at, thing_of(b.extra(b.marks[p.at])))
+    if f.rows.is_empty() { return }
+    s.ed.go(p, false)
+    s.ed.go(Pos { block: p.block, at: p.at + 3 }, true)
+    s.show_form(move f, mut cmds)
+}
+
+/// Puts what the panel says into the page.
+pub fn State.save_form(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Ruler } {
+    let form = std.mem.replace(mut s.form, .None)
+    cmds.focus(page_id())
+    let .Some(f) = move form else { return }
+    if f.block >= s.ed.blocks.len() { return }
+    if f.at is .Some(at) {
+        let b = s.ed.blocks[f.block]
+        if !b.is_object(at) { return }
+        let json = b.extra(b.marks[at])
+        let new = thing_with(json, f.rows[0].value.trim())
+        if f.rows.len() > 1 { new = with_attr(new, "attrs", with_attr(thing_of(new).attrs, f.rows[1].name, f.rows[1].value)) }
+        if f.rows[0].value.trim().is_empty() { new = "" }
+        s.ed.put_change(Pos { block: f.block, at }, new)
+    } else {
+        let b = s.ed.blocks[f.block].clone()
+        for r in f.rows { if r.value != b.attr(r.name) { b.put_attr(r.name, r.value.trim()) } }
+        if b.attrs != s.ed.blocks[f.block].attrs { s.ed.run = .None; s.ed.keep(.None); s.ed.blocks[f.block] = move b }
+        if s.ed.blocks[f.block].kind is .Control { s.control_changed(f.block, mut cmds) }
+    }
+    s.edited(mut cmds)
+}
+
+priv fn part(kind: str, text: str) -> Block {
+    let b = Block.new(.Part, text)
+    b.attrs = with_attr(plain_attrs(b), "kind", std.json.encode(kind))
+    b
+}
+
+/// Adds what the menu says at the caret.
+pub fn State.make(mut s: State, what: Make, mut cmds: ui.Cmds<Msg>) {
+    let thing = match what { .Equation => "math", .Value => "rvalue", .Footnote => "footnote", .Citation => "citation", .Reference => "crossref", _ => "" }
+    if !thing.is_empty() {
+        if !s.ed.blocks[s.ed.caret.block].kind.is_rich() { return }
+        // It gets its text in the panel; without any it goes again.
+        s.ed.add_thing(thing, "")
+        let c = s.ed.caret
+        if c.at >= 3 { s.open_thing(Pos { block: c.block, at: c.at - 3 }, mut cmds) }
+        return
+    }
+    let nested = Block { depth: 1 }
+    let new: Vec<Block> = match what {
+        .Columns(n) => {
+            s.ed.born += 1
+            let list = "${if s.ed.seed.is_empty() { "columns" } else { s.ed.seed }}-c${s.ed.born}"
+            [Block { col: .Some(Col { list: list.clone(), id: "$list-${k + 1}" }) } for k in 0..n]
+        }
+        .Tabs => [part("tab", "Tab 1"), nested.clone(), part("tab", "Tab 2"), nested.clone()]
+        .Note => [part("note", "")]
+        .Button => [part("button", "Read more")]
+        .Beside => [part("beside", ""), nested.clone()]
+        .Page => [part("frame", "")]
+        .Opening => [part("opening", "")]
+        .Speaker => [part("speaker", "")]
+        .Footer => [part("footer", "")]
+        .Background => [part("background", "")]
+        .Link => { let b = Block { kind: .Media, src: "file" }; b.attrs = plain_attrs(b); [move b] }
+        .Caption => { let b = Block { kind: .Caption }; b.attrs = "{\"label\":\"fig-1\"}"; [move b] }
+        _ => {
+            let b = Block { kind: .Control }
+            b.attrs = plain_attrs(b)
+            if what is .Choice { b.set_attr("kind", "choice"); b.set_attr("options", "one, two"); b.set_attr("value", "one") }
+            if what is .Switch { b.set_attr("kind", "switch"); b.set_attr("value", "false") }
+            [move b]
+        }
+    }
+    let first = s.ed.add_blocks(new)
+    if what is .Button || what is .Page || what is .Link || what is .Slider || what is .Choice || what is .Switch { s.open_form(first, mut cmds) }
+    if what is .Beside { s.jobs.push(.PickPicture) }
+}
+
+/// Puts blocks below the caret, or in place of the empty line it is on. Answers the first one.
+pub fn Editor.add_blocks(mut e: Editor, new: [Block]) -> u64 {
+    e.run = .None
+    e.keep(.None)
+    let at = e.caret.block
+    let here = e.blocks[at].clone()
+    let empty = at > 0 && here.kind is .Text && here.text.is_empty()
+    if empty { let _ = e.take_out(at) } else { at += 1 }
+    for i in 0..new.len {
+        let b = new[i].clone()
+        b.depth += here.depth
+        // Columns can't be in columns.
+        if here.col is .Some(c) { b.col = .Some(c.clone()) }
+        e.add(at + i, move b)
+    }
+    let last = at + new.len - 1
+    if last + 1 >= e.blocks.len() { e.add(last + 1, Block {}) }
+    e.tidy()
+    let go = at
+    if new[0].kind.is_bare() { go = last + 1 }
+    e.go(Pos { block: go, at: e.blocks[go].text.len() }, false)
+    at
+}
+
+/// A click on something in the page that isn't text.
+pub fn State.press_knob(mut s: State, k: Knob, x: f32, mut cmds: ui.Cmds<Msg>) needs { Ruler, std.sys.Process } {
+    if k.block >= s.ed.blocks.len() { return }
+    match k.act {
+        .Fold => { s.ed.blocks[k.block].folded = !s.ed.blocks[k.block].folded; s.touch(mut cmds) }
+        .Tab => {
+            let same = !s.ed.blocks[k.block].hid
+            for t in tab_set(s.ed.blocks, k.block) { s.ed.blocks[t].folded = t != k.block }
+            // The name of the tab that shows can be changed.
+            let end = nest_end(s.ed.blocks, k.block)
+            s.ed.go(if same || end == k.block + 1 { Pos { block: k.block, at: s.ed.blocks[k.block].text.len() } } else { Pos { block: k.block + 1, at: 0 } }, false)
+            s.touch(mut cmds)
+        }
+        .Slide => { s.ed.keep(.None); s.drag = .Slide { knob: k }; s.slide(k, x) }
+        .Option(at) => {
+            let all = s.ed.blocks[k.block].options()
+            if at < all.len() { s.set_control(k.block, all[at], mut cmds) }
+        }
+        .Flip => s.set_control(k.block, if s.ed.blocks[k.block].control_value() == "true" { "false" } else { "true" }, mut cmds)
+        .Go => {
+            let b = s.ed.blocks[k.block]
+            let url = if b.kind is .App || b.kind is .Other || b.kind is .Dash { s.sent.url.clone() } else { b.attr("url") }
+            if url.is_empty() { s.note = "This isn't in Substance yet" } else { s.open_address(url) }
+        }
+        .Settings => s.open_form(k.block, mut cmds)
+        .Mine => s.choose(k.block, .Mine, mut cmds)
+        .Theirs => s.choose(k.block, .Theirs, mut cmds)
+        .Both => s.choose(k.block, .Both, mut cmds)
+        .Drop => s.choose(k.block, .Theirs, mut cmds)
+    }
+}
+
+/// Moves a slider to where the mouse is.
+pub fn State.slide(mut s: State, k: Knob, x: f32) {
+    let v = k.value_at(s.ed.blocks[k.block], x)
+    if v == s.ed.blocks[k.block].attr("value") { return }
+    s.ed.blocks[k.block].set_attr("value", v)
+    s.ed.rev += 1
+}
+
+priv fn State.set_control(mut s: State, block: u64, value: str, mut cmds: ui.Cmds<Msg>) needs { Ruler } {
+    if s.ed.blocks[block].attr("value") == value { return }
+    s.ed.run = .None
+    s.ed.keep(.None)
+    s.ed.blocks[block].set_attr("value", value)
+    s.control_changed(block, mut cmds)
+    s.edited(mut cmds)
+}
+
+/// Runs the code again that uses the variable of a control.
+pub fn State.control_changed(mut s: State, block: u64, mut cmds: ui.Cmds<Msg>) {
+    s.ed.blocks[block].set_attr("sentFor", "")
+    let name = s.ed.blocks[block].control_name()
+    s.ask_again(name)
+    for i in depending(s.ed.blocks, name) { s.run_block(i, mut cmds) }
+}

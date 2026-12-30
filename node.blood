@@ -56,6 +56,17 @@ pub fn with_attr(attrs: str, name: str, raw: str) -> str {
     out
 }
 
+/// Changes a setting. A number or a yes stays one.
+pub fn Block.put_attr(mut b: Block, name: str, value: str) {
+    if b.attrs.is_empty() { b.attrs = plain_attrs(b) }
+    let old = raw_attr(b.attrs, name)
+    let bare = !old.is_empty() && !old.starts_with("\"") && old != "null"
+    let ok = value == "true" || value == "false"
+    if bare && !ok { ok = true; let _ = std.num.parse_f64(value) catch { _ => { ok = false; 0.0f64 } } }
+    if bare { if ok { b.attrs = with_attr(b.attrs, name, value) }; return }
+    b.set_attr(name, value)
+}
+
 pub fn Block.set_attr(mut b: Block, name: str, value: str) { b.attrs = with_attr(b.attrs, name, std.json.encode(value)) }
 
 /// The settings that any kind of text can have: colours and alignment.
@@ -66,7 +77,7 @@ pub fn look_attrs(attrs: str) -> str {
 }
 
 /// What the settings are when nobody chose any, in the order of Substance's schema.
-priv fn plain_attrs(b: Block) -> str {
+pub fn plain_attrs(b: Block) -> str {
     match b.kind {
         .Title => ""
         .Text => "{$LOOKS}"
@@ -392,6 +403,7 @@ priv fn full_attrs(b: Block) -> str {
             if shown_wide(width) != b.wide { out = with_attr(out, "previewWidth", if b.wide >= 100 { "null" } else { "${b.wide * 7}" }) }
         }
         .R => { out = r_attrs(b, out) }
+        .Part => { if b.attr("url").is_empty() && !b.src.is_empty() { out = with_attr(out, "url", "\"upload:$LOCAL${b.src}~\"") } }
         _ => { if b.kind.is_heading() { out = with_attr(out, "level", "${b.kind.level()}") } }
     }
     out

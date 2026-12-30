@@ -48,6 +48,9 @@ pub fn Editor.object_shortcut(mut e: Editor, first: u64) -> bool {
 
 /// Puts a thing in the text, with the caret after it.
 priv fn Editor.put_thing(mut e: Editor, p: Pos, json: str) {
+    let json = json.clone()
+    let t = thing_of(json)
+    if t.kind == "rvalue" && attr_in(t.attrs, "id").is_empty() { json = with_attr(json, "attrs", with_attr(t.attrs, "id", std.json.encode(code_print("${e.seed} ${e.rev} ${p.at} ${t.text}")[0..12]))) }
     let mark = e.blocks[p.block].extra_to(json)
     if mark == 0 { return }
     e.blocks[p.block].splice(p.at, OBJECT, mark)
@@ -73,15 +76,14 @@ pub fn Editor.thing_at(e: Editor) -> Option<(Pos, Thing)> {
     .Some((Pos { block: from.block, at }, thing_of(b.extra(b.marks[at]))))
 }
 
-/// Gives the thing at `p` another source; without any it goes.
-pub fn Editor.change_thing(mut e: Editor, p: Pos, text: str) {
+/// Puts another thing in the place of the one at `p`; an empty one takes it away.
+pub fn Editor.put_change(mut e: Editor, p: Pos, json: str) {
     if p.block >= e.blocks.len() || !e.blocks[p.block].is_object(p.at) { return }
-    let json = e.blocks[p.block].extra(e.blocks[p.block].marks[p.at])
-    if thing_of(json).text == text { return }
+    if e.blocks[p.block].extra(e.blocks[p.block].marks[p.at]) == json { return }
     e.run = .None
     e.keep(.None)
     e.blocks[p.block].cut(p.at, p.at + 3)
-    if text.is_empty() { e.go(p, false) } else { e.put_thing(p, thing_with(json, text)) }
+    if json.is_empty() { e.go(p, false) } else { e.put_thing(p, json) }
 }
 
 // --- Controls -----------------------------------------------------------------------
@@ -413,12 +415,11 @@ pub fn equation_label(tex: str) -> str {
     tex[(at + 7)..end].trim().replace(":", "-")
 }
 
-/// An equation without its label, with its number at the right instead.
-pub fn drawn_equation(tex: str, number: u64) -> str {
+/// An equation without its label.
+pub fn drawn_equation(tex: str) -> str {
     let at = tex.find("\\label{") catch { _ => return tex.trim().clone() }
     let end = tex.find_from("}", at) catch { _ => return tex.trim().clone() }
-    let bare = "${tex[0..at].trim()} ${tex[(end + 1)..tex.len()].trim()}".trim().clone()
-    if number == 0 || bare.contains("\\tag") { bare } else { "$bare \\tag{$number}" }
+    "${tex[0..at].trim()} ${tex[(end + 1)..tex.len()].trim()}".trim().clone()
 }
 
 /// What a label stands for, such as Figure 2.
@@ -436,6 +437,13 @@ pub fn cross_text(label: str, names: [Named], number_only: bool) -> str {
         for n in names { if n.label == label[0..(at - 1)] && part >= 1 && part <= 26 { return "${if number_only { "" } else { "${n.word} " }}${n.number} (${"abcdefghijklmnopqrstuvwxyz"[(part - 1)..part]})" } }
     }
     "@$label"
+}
+
+/// Whether what is nested under the block can be hidden.
+pub fn Block.folds(b: Block) -> bool {
+    if b.kind is .Toggle { return true }
+    if b.kind is .Part { return b.attr("kind") == "note" && !b.attr("fold").is_empty() }
+    b.kind.is_heading() && b.attr("isToggleable") == "true"
 }
 
 /// The end of what is nested under block `i`, one further.
@@ -502,7 +510,7 @@ pub fn dress(mut blocks: Vec<Block>, at: u64, made: Map<str, Drawn>) -> Vec<Wish
                 for t in set { if !blocks[t].folded { active = t; break } }
                 for t in set { if t != active { hide.push((t, nest_end(blocks, t))) } }
             }
-        } else if blocks[i].kind.holds() && blocks[i].folded { hide.push((i + 1, nest_end(blocks, i))) }
+        } else if blocks[i].folds() && blocks[i].folded { hide.push((i + 1, nest_end(blocks, i))) }
         for (from, to) in hide { for k in from..to { blocks[k].hid = true } }
     }
     let notes: u64 = 0
@@ -532,13 +540,15 @@ pub fn dress(mut blocks: Vec<Block>, at: u64, made: Map<str, Drawn>) -> Vec<Wish
             blocks[i].arts.push(move art)
         }
         let own = i == at
+        if blocks[i].is_tab() { blocks[i].shut = !own && !blocks[i].text.is_empty() }
+        if blocks[i].kind is .Dash { blocks[i].shut = !own }
         if (blocks[i].kind is .Math || blocks[i].kind is .Diagram) && !blocks[i].text.trim().is_empty() {
-            let w = if blocks[i].kind is .Math { Wish { kind: "math", text: drawn_equation(blocks[i].text, equation[i]) } } else { Wish { kind: "mermaid", text: blocks[i].text.clone() } }
+            let w = if blocks[i].kind is .Math { Wish { kind: "math", text: drawn_equation(blocks[i].text) } } else { Wish { kind: "mermaid", text: blocks[i].text.clone() } }
             if made.lookup(w.key()) is .Some(d) {
                 blocks[i].src = d.src.clone()
                 blocks[i].px_w = std.num.max(d.w, 1.0).to_u64()
                 blocks[i].px_h = std.num.max(d.h, 1.0).to_u64()
-                blocks[i].lead = d.why.clone()
+                blocks[i].lead = if !d.why.is_empty() { d.why.clone() } else if equation[i] > 0 { "(${equation[i]})" } else { "" }
                 blocks[i].shut = !own && !d.src.is_empty()
             } else { blocks[i].src = ""; if !own { wishes.push(move w) } }
         }

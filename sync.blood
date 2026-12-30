@@ -246,10 +246,13 @@ priv fn carry(old: [Block], mut new: Vec<Block>) {
     }
 }
 
+/// Whether the block is a picture, or has one.
+pub fn Block.shows_file(b: Block) -> bool { b.kind is .Image || b.kind is .Part }
+
 /// The files of Substance that a block shows and that are on this Mac.
 pub fn known_files(b: Block) -> Vec<Plot> {
     let out: Vec<Plot> = []
-    if b.kind is .Image && !b.src.is_empty() { let id = file_id(b.attr("url")); if !id.is_empty() { out.push(Plot { src: b.src.clone(), w: b.px_w, h: b.px_h, id: move id }) } }
+    if b.shows_file() && !b.src.is_empty() { let id = file_id(b.attr("url")); if !id.is_empty() { out.push(Plot { src: b.src.clone(), w: b.px_w, h: b.px_h, id: move id }) } }
     if b.gave is .Some(g) { for p in g.plots { if !p.id.is_empty() && !p.src.is_empty() { out.push(p.clone()) } } }
     out
 }
@@ -257,14 +260,14 @@ pub fn known_files(b: Block) -> Vec<Plot> {
 /// The files of Substance that a block shows and that aren't here yet.
 pub fn missing_files(b: Block) -> Vec<str> {
     let out: Vec<str> = []
-    if b.kind is .Image && b.src.is_empty() { let id = file_id(b.attr("url")); if !id.is_empty() { out.push(move id) } }
+    if b.shows_file() && b.src.is_empty() { let id = file_id(b.attr("url")); if !id.is_empty() { out.push(move id) } }
     if b.gave is .Some(g) { for p in g.plots { if !p.id.is_empty() && p.src.is_empty() { out.push(p.id.clone()) } } }
     out
 }
 
 pub fn put_files(mut b: Block, files: Map<str, Plot>) -> bool {
     let new = false
-    if b.kind is .Image && b.src.is_empty() {
+    if b.shows_file() && b.src.is_empty() {
         if files.lookup(file_id(b.attr("url"))) is .Some(p) { b.src = p.src.clone(); b.px_w = p.w; b.px_h = p.h; new = true }
     }
     if b.gave is .Some(g) {
@@ -288,7 +291,7 @@ pub fn adopt(mut blocks: Vec<Block>, sent: Map<str, str>, saved: [Kept]) {
             let .Some(m) = made.lookup(blocks[i].id) else { continue }
             if m.kind != blocks[i].kind { continue }
             if same && !(m.kind is .Other || m.kind is .App) { blocks[i].attrs = m.attrs.clone(); if m.extras.len() == blocks[i].extras.len() && m.text == blocks[i].text { blocks[i].extras = m.extras.clone() } }
-            else if m.kind is .Image && blocks[i].attr("url").is_empty() { blocks[i].set_attr("url", m.attr("url")) }
+            else if m.shows_file() && blocks[i].attr("url").is_empty() { blocks[i].set_attr("url", m.attr("url")) }
             if blocks[i].gave is .Some(g) && m.gave is .Some(n) && g.plots.len() == n.plots.len() {
                 let own = g.clone()
                 for p in 0..own.plots.len() { if own.plots[p].id.is_empty() { own.plots[p].id = n.plots[p].id.clone() } }

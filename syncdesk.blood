@@ -70,6 +70,7 @@ pub fn State.torn(s: State) -> bool { for b in s.ed.blocks { if b.clash != 0 { r
 pub fn State.beat(mut s: State) needs { std.sys.Clock, std.sys.Fs } {
     let now = clock_ms()
     if s.ed.rev != s.sync.rev { s.sync.rev = s.ed.rev; s.sync.since = now }
+    if now - s.sync.since >= 700 && s.ai.phase is .Off && s.form is .None && s.runs.is_empty() { s.ask_new_values() }
     let .Some(base) = s.sync.base else { return }
     if !s.desk.connected || s.sync.busy || s.sync.next.is_some() || s.sync.old || s.desk.step is .Sending && !s.sync.publish || !(s.ai.phase is .Off) || !(s.drag is .None) { return }
     let file = s.pages[s.open].file.clone()
@@ -111,7 +112,7 @@ pub fn State.make_doc(mut s: State) needs { std.sys.Fs } {
     s.flush()
 }
 
-priv fn State.is_open(s: State, file: str) -> bool { s.open < s.pages.len() && s.pages[s.open].file == file }
+pub fn State.is_open(s: State, file: str) -> bool { s.open < s.pages.len() && s.pages[s.open].file == file }
 
 /// Takes in what Substance answered.
 pub fn State.take_notice(mut s: State, move n: Notice, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
@@ -183,7 +184,7 @@ pub fn page_print(blocks: [Block]) -> str {
 }
 
 /// After a change that isn't an edit: lays out again and saves.
-priv fn State.touch(mut s: State, mut cmds: ui.Cmds<Msg>) {
+pub fn State.touch(mut s: State, mut cmds: ui.Cmds<Msg>) {
     let clean = s.sync.clean == s.ed.rev
     s.ed.rev += 1
     if clean { s.sync.clean = s.ed.rev }
