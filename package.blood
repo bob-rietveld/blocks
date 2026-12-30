@@ -1,6 +1,6 @@
 Package {
     name: "blocks"
-    version: "0.3.1"
+    version: "0.3.2"
     entry: "blocks.main"
     ffi: Ffi {}
     deps: [
