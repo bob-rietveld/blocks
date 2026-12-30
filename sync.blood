@@ -21,7 +21,11 @@ pub struct Base {
 
 /// A document in the list.
 @derive(Eq, Show)
-pub struct Doc { pub id: str, pub title: str, pub folder: str, pub url: str, pub may_edit: bool, pub changed: i64 }
+pub struct Doc { pub id: str, pub title: str, pub folder: str, pub url: str, pub may_edit: bool, pub changed: i64
+    /// Its folder's id, and whether it is this person's own. Only those have a place in the folders.
+    pub place: str = ""
+    pub mine: bool = false
+}
 
 /// What is sent: the changes as JSON, and the blocks they are about as they were written.
 pub struct Changes { pub list: Vec<str> = [], pub files: Vec<str> = [], pub title: str = "" }
@@ -347,10 +351,16 @@ pub enum Chore {
     Save { load: Shipment }
     Files { file: str, dir: str, doc: str, ids: Vec<str> }
     Publish { file: str, doc: str }
+    /// Changes a folder, or puts a document in one.
+    Shelve { deed: Deed }
 }
 
 pub enum Notice {
-    Docs { list: Vec<Doc> }
+    /// Without `folders` when this Substance can't tell them yet.
+    Docs { list: Vec<Doc>, folders: Option<Vec<FarFolder>> }
+    Shelved { deed: Deed, id: str }
+    /// Substance won't do this, or can't yet.
+    Unshelved { deed: Deed, why: str, old: bool }
     Version { file: str, version: u64 }
     Fetched { file: str, base: Base }
     Saved { file: str, receipt: Receipt }
@@ -365,7 +375,7 @@ pub enum Notice {
 }
 
 priv fn Chore.file(c: Chore) -> str {
-    match c { .List => "", .Look { file, .. } => file.clone(), .Fetch { file, .. } => file.clone(), .Save { load } => load.file.clone(), .Files { file, .. } => file.clone(), .Publish { file, .. } => file.clone() }
+    match c { .List => "", .Shelve { .. } => "", .Look { file, .. } => file.clone(), .Fetch { file, .. } => file.clone(), .Save { load } => load.file.clone(), .Files { file, .. } => file.clone(), .Publish { file, .. } => file.clone() }
 }
 
 /// Asks Substance something, with a sign-in that still works.
@@ -394,10 +404,22 @@ pub fn read_docs(json: str) -> Vec<Doc> {
     try {
         let list = std.json.Cursor.new(json).field("documents")?
         while list.next_elem()? is .Some(d) {
-            out.push(Doc { id: d.str_or("id", "")?, title: d.str_or("title", "")?, folder: d.opt_str("folder")? ?? "", url: d.str_or("url", "")?, may_edit: d.bool_or("mayEdit", false)?, changed: d.f64_or("changedAt", 0.0)?.to_i64() })
+            out.push(Doc { id: d.str_or("id", "")?, title: d.str_or("title", "")?, folder: d.opt_str("folder")? ?? "", url: d.str_or("url", "")?, may_edit: d.bool_or("mayEdit", false)?, changed: d.f64_or("changedAt", 0.0)?.to_i64(), place: d.opt_str("folderId")? ?? "", mine: d.bool_or("mine", false)? })
         }
     } catch { std.json.Bad => {} }
     out
+}
+
+/// The folders in the list. None when the answer has none of them.
+pub fn read_folders(json: str) -> Option<Vec<FarFolder>> {
+    let out: Vec<FarFolder> = []
+    try {
+        let list = std.json.Cursor.new(json).field("folders")?
+        while list.next_elem()? is .Some(f) {
+            out.push(FarFolder { id: f.str_or("id", "")?, name: f.str_or("name", "")?, up: f.opt_str("parentId")? ?? "", book: f.bool_or("isBook", false)? })
+        }
+    } catch { std.json.Bad => return .None }
+    .Some(move out)
 }
 
 pub fn read_document(json: str) -> Option<Base> {
@@ -436,6 +458,7 @@ pub fn do_chore(mut login: Login, c: Chore, news: std.sync.Channel<Word>) -> Not
     let file = c.file()
     let a = match c {
         .List => inquire(mut login, "documents", "{}", news)?
+        .Shelve { deed } => inquire(mut login, "folder", deed.body(), news)?
         .Look { doc, .. } => inquire(mut login, "version", id_body(doc), news)?
         .Fetch { doc, .. } => inquire(mut login, "read", id_body(doc), news)?
         .Publish { doc, .. } => inquire(mut login, "publish", id_body(doc), news)?
@@ -453,11 +476,16 @@ pub fn do_chore(mut login: Login, c: Chore, news: std.sync.Channel<Word>) -> Not
         }
     }
     let why = text_in(a.body, "error")
+    if c is .Shelve { deed } {
+        if a.status == 200 { return .Shelved { deed: deed.clone(), id: text_in(a.body, "id") } }
+        if a.status == 404 || a.status == 400 { return .Unshelved { deed: deed.clone(), why: said(a), old: a.status == 404 } }
+    }
     if a.status == 404 { return if why.is_empty() { .TooOld { file: move file } } else { .Gone { file: move file } } }
     if a.status != 200 { return .Failed { file: move file, why: said(a), offline: a.status == 0 } }
     let odd = "Substance gave an answer that Blocks can't read."
     match c {
-        .List => .Docs { list: read_docs(a.body) }
+        .List => .Docs { list: read_docs(a.body), folders: read_folders(a.body) }
+        .Shelve { .. } => .Failed { file: move file, why: move odd, offline: false }
         .Look { .. } => .Version { file: move file, version: number_in(a.body, "version").to_u64() }
         .Fetch { .. } => if read_document(a.body) is .Some(base) { .Fetched { file: move file, base: base.clone() } } else { .Failed { file: move file, why: move odd, offline: false } }
         .Save { .. } => if read_receipt(a.body) is .Some(r) { .Saved { file: move file, receipt: r.clone() } } else { .Failed { file: move file, why: move odd, offline: false } }

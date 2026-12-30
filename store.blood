@@ -114,7 +114,7 @@ pub struct Page {
     pub doc: str = ""
 }
 
-/// Where pages are kept.
+/// Where everything is kept. The pages of the dev server are in a folder of their own in it.
 pub fn folder() -> str needs { std.sys.Env } {
     let other = std.os.env("BLOCKS_FOLDER") catch { _ => "" }
     if !other.is_empty() { return other }

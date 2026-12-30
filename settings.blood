@@ -1,0 +1,98 @@
+/// What the menu at the bottom left sets, and which Substance the app talks to.
+namespace blocks
+
+/// The servers of Substance: the one people use, and the one where new things are tried first.
+pub const SUBSTANCE: str = "https://api.substance.page"
+pub const SUB_DEV: str = "https://academic-civet-538.convex.site"
+
+pub const VERSION: str = "0.7.0"
+
+@derive(std.Json)
+pub struct Prefs { pub dev: bool = false }
+
+/// Whether this is a stand-in on this Mac, for a test. Its sign-in stays out of the keychain.
+pub fn is_trial(server: str) -> bool { server != SUBSTANCE && server != SUB_DEV }
+
+/// Where people open Substance in their browser.
+pub fn app_of(server: str) -> str { if server == SUB_DEV { "https://substance-dev.onrender.com" } else { "https://app.substance.page" } }
+
+/// The name of the sign-in in the keychain. Each server has its own.
+pub fn account_of(server: str) -> str { if server == SUB_DEV { "substance-dev" } else { "substance" } }
+
+pub fn read_prefs(main: str) -> Prefs needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$main/settings/prefs.json") catch { _ => return Prefs {} }
+    std.json.decode<Prefs>(text) catch { _ => Prefs {} }
+}
+
+pub fn write_prefs(main: str, p: Prefs) -> bool needs { std.sys.Fs } {
+    let ok = true
+    std.sys.Fs.make_dir_all("$main/settings") catch { _ => { ok = false } }
+    std.sys.Fs.write_atomic("$main/settings/prefs.json", std.json.encode(p)) catch { _ => { ok = false } }
+    ok
+}
+
+/// The pages of the dev server are kept apart: its documents are others than the real ones.
+pub fn pages_of(main: str, dev: bool) -> str { if dev { "$main/dev" } else { main.clone() } }
+
+pub struct Settings {
+    pub open: bool = false
+    pub dev: bool = false
+    /// The server that was chosen, while what is on its way to the other one still has to arrive.
+    pub turn_to: Option<bool> = .None
+    pub say: str = ""
+}
+
+pub fn settings_id() -> ui.Id { ui.key("root").child("settings").child("panel") }
+
+/// The address of the service. A test gives its own in `BLOCKS_SUBSTANCE_URL`.
+pub fn State.server(s: State) -> str needs { std.sys.Env } {
+    let other = std.os.env("BLOCKS_SUBSTANCE_URL") catch { _ => "" }
+    if other.starts_with("http://127.0.0.1:") { other } else if s.set.dev { SUB_DEV.clone() } else { SUBSTANCE.clone() }
+}
+
+pub fn State.open_settings(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if !(s.ai.phase is .Off) || s.key_open || s.desk.open || s.sync.picking || s.shelf.asking.is_some() { return }
+    s.menu = .None
+    s.link_open = false
+    s.shelf.menu = .None
+    s.set.open = true
+    s.set.say = ""
+    s.jobs.push(.Desk { want: .Look })
+    cmds.focus(settings_id())
+}
+
+/// Chooses the other server. The pages change with it, so first everything here has to be saved and sent.
+pub fn State.choose_server(mut s: State, dev: bool) {
+    if dev == s.set.dev || s.set.turn_to.is_some() { return }
+    if !s.runs.is_empty() || !s.asks.is_empty() { s.set.say = "R is still running. Wait for it, or stop it first."; return }
+    s.set.say = "Switching…"
+    s.set.turn_to = .Some(dev)
+}
+
+/// Goes over to the chosen server once nothing is on its way any more. Answers whether it waits.
+pub fn State.turn_over(mut s: State) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let .Some(dev) = s.set.turn_to else { return false }
+    if s.sync.busy || s.sync.next.is_some() || s.desk.busy() || !s.jobs.is_empty() { return true }
+    if !s.can_leave() { s.set.turn_to = .None; s.set.say = "This page couldn't be saved, so nothing was changed."; return false }
+    if s.sync.next.is_some() { return true }
+    let main = folder()
+    if !write_prefs(main, Prefs { dev }) { s.set.turn_to = .None; s.set.say = "The choice couldn't be saved, so nothing was changed."; return false }
+    let next = State.start(pages_of(main, dev), s.window)
+    next.set = Settings { open: true, dev }
+    next.ascents = s.ascents.clone()
+    next.page_w = s.page_w
+    next.page_h = s.page_h
+    next.focused = s.focused
+    next.logo = s.logo
+    next.shown = std.mem.replace(mut s.shown, Map.new())
+    next.r_next = s.r_next
+    next.r_sent = s.r_sent
+    next.blink = s.blink
+    next.sync.beat = s.sync.beat
+    next.ai.run = s.ai.run
+    next.draw.next = s.draw.next
+    next.jobs.push(.Desk { want: .Look })
+    next.load_drawn()
+    s = move next
+    false
+}

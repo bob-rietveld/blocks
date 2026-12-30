@@ -40,6 +40,7 @@ priv fn turn(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, calls: std.syn
         }
     }
     s.do_chores(todo)
+    if s.turn_over() { cmds.after(std.time.millis(40), .Listen) }
     s.layout()
     if !s.wishes.is_empty() {
         let list = std.mem.replace(mut s.wishes, [])
@@ -73,7 +74,11 @@ pub fn main() -> u8 {
             with_drawer { wants, drawn =>
             with_substance { todo, words, halt =>
                 with_claude { calls, news, stop =>
-                    let s = State.start(folder(), window)
+                    let main = folder()
+                    let dev = read_prefs(main).dev
+                    let s = State.start(pages_of(main, dev), window)
+                    s.set.dev = dev
+                    s.logo = load_logo(window)
                     // R is there by the time the first block is run, on any page.
                     if script.is_empty() && r_was_used(r_folder()) { let _ = runs.send(.Warm { code: "" }) }
                     s.drop_old_plots()

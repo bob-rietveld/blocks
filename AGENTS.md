@@ -42,7 +42,7 @@ port on this Mac. This is the old way, for a Substance without the addresses und
   against `src/lib/quarto/parse.ts` in Substance.
 - `substance.blood` is the worker: sign-in, renewing it, pictures and documents. Everything goes through /usr/bin/curl with
   its settings on standard input, so that no key is on a command line or goes over Blood's own TLS, which nobody audited.
-- `desk.blood` is the panel's side of it, and `draw_desk` in `view.blood` draws it. The sign-in is one keychain item.
+- `desk.blood` is the panel's side of it, and `draw_desk` in `view.blood` draws it. The sign-in is one keychain item for each server.
 - A page's file remembers its document in `sent`, with prints of what the document and the readers have.
 - Publishing always asks first. The panel never publishes on a first press or on a double click.
 
@@ -66,6 +66,13 @@ and pages go the old way.
   Blocks with a clash are never sent.
 - Every block needs an `id`: `tidy` gives them out. Without one a save would add the block again.
 - Opening a page may never change it. Compare the stand-in's log: no `save` after a `read`.
+
+- `shelf.blood` has the folders. `meet` brings Substance's list and ours together from what both last agreed on (`was_name`,
+  `was_up`, `was`), `next_deed` is the next change to send, `did` and `undo` take in the answer. They are in `folders/` beside
+  the pages, with which pages hide their R code; that choice isn't sent. A list without `folders` is from an older Substance.
+- `settings.blood` has the two servers. Merges to `main` in Substance go to the dev server, and later to the real one. The
+  dev server's pages are in `dev/` beside the others, and its sign-in is its own keychain item. `turn_over` switches: it
+  starts a new `State` in the other folder.
 
 To test, answer the `/blocks` addresses from a small local server and set `BLOCKS_SUBSTANCE_URL`.
 

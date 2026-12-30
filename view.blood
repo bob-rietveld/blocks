@@ -241,6 +241,7 @@ priv fn draw_r(s: State, l: Layout, mut v: ui.View<Msg>, i: u64) needs { Ruler }
     let b = s.ed.blocks[i]
     let spot = l.spots[i]
     let last = l.lines[spot.first + spot.lines - 1]
+    if b.shut { draw_gave(s, l, mut v, i); return }
     let y = spot.y - s.scroll
     let top = y - 12.0 - R_HEAD
     let (x0, w0) = (spot.at.left, spot.at.wide)
@@ -260,6 +261,13 @@ priv fn draw_r(s: State, l: Layout, mut v: ui.View<Msg>, i: u64) needs { Ruler }
         mark_icon(mut v, "runicon", i, r.x + 5.0, r.y - s.scroll - 1.0, if b.job == 0 { "play.fill" } else { "stop.fill" }, 9.0, ink())
         words(mut v, "runname", i, r.x + 27.0, r.y - s.scroll + 2.0, r.w - 28.0, if b.job == 0 { "Run" } else { "Stop" }, small, ink())
     }
+    draw_gave(s, l, mut v, i)
+}
+
+/// Draws what R code gave.
+priv fn draw_gave(s: State, l: Layout, mut v: ui.View<Msg>, i: u64) needs { Ruler } {
+    let b = s.ed.blocks[i]
+    let x0 = l.spots[i].at.left
     for u in l.under {
         if u.block != i { continue }
         let base = u.top - s.scroll
@@ -341,7 +349,7 @@ priv fn draw_block(s: State, l: Layout, mut v: ui.View<Msg>, i: u64) needs { Rul
 }
 
 priv fn draw_caret(s: State, l: Layout, mut v: ui.View<Msg>) needs { Ruler } {
-    if !(s.ai.phase is .Off) || !s.focused || s.key_open || s.link_open || s.ed.selecting() { return }
+    if !(s.ai.phase is .Off) || !s.focused || s.key_open || s.link_open || s.set.open || s.shelf.asking.is_some() || s.ed.selecting() { return }
     let c = s.ed.caret
     let line = l.lines[l.line_of(c)]
     if line.h == 0.0 || s.form.is_some() || (s.ed.blocks[c.block].kind.is_bare() && !(s.ed.blocks[c.block].kind is .Divider)) || s.ed.blocks[c.block].shut { return }
@@ -775,8 +783,6 @@ priv fn draw_desk(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
             let body = v.style(ui.Style { font: small, color: .Some(soft()) })
             v.row("top", ui.Box { w: .Fill, h: .Fixed(24.0), align: .Center, gap: 8.0 }) { mut v =>
                 v.text("title", head, big)
-                v.space()
-                if d.step is .Ready && d.connected { push(mut v, "leave", "Disconnect", false, .Desk { press: .Leave }) }
             }
             v.on_input { move e => desk_reply(move e) }
             v.describe_label("Substance")
@@ -844,7 +850,8 @@ priv fn secret_reply(move e: ui.InputEvent) -> ui.Reply<Msg> {
 
 /// Which events the page handles; the rest go on to macOS, such as Cmd+Q.
 priv fn page_reply(move e: ui.InputEvent) -> ui.Reply<Msg> {
-    let system = e.kind is .Key { key } && e.mods.cmd && (is_char(key, 'q') || is_char(key, 'w') || is_char(key, 'h') || is_char(key, 'm') || is_char(key, ','))
+    let system = e.kind is .Key { key } && e.mods.cmd && (is_char(key, 'q') || is_char(key, 'w') || is_char(key, 'h') || is_char(key, 'm'))
+    if e.kind is .Key { key } && e.mods.cmd && is_char(key, ',') { return .Send(.SettingsOpen) }
     if system || e.kind is .KeyUp || e.kind is .Mods { return .Pass }
     .Send(.Ev { ev: move e })
 }
@@ -852,21 +859,172 @@ priv fn page_reply(move e: ui.InputEvent) -> ui.Reply<Msg> {
 priv fn draw_side(s: State, mut v: ui.View<Msg>) {
     let back = v.style(ui.Style { bg: .Some(shade(0.035)) })
     // The window's own buttons are over the top of it.
-    v.col("side", ui.Box { w: .Fixed(SIDE), h: .Fill, gap: 1.0, style: back, pad: ui.Insets { left: 8.0, right: 8.0, top: 38.0, bottom: 10.0 } }) { mut v =>
+    v.col("side", ui.Box { w: .Fixed(SIDE), h: .Fill, gap: 1.0, style: back, pad: ui.Insets { left: 8.0, right: 8.0, top: 36.0, bottom: 10.0 } }) { mut v =>
         let plain = v.style(ui.Style { font: ui.Font.sized(13.5, REGULAR), color: .Some(soft()) })
-        let strong = v.style(ui.Style { font: ui.Font.sized(13.5, MEDIUM), color: .Some(ink()) })
+        v.row("brand", ui.Box { h: .Fixed(34.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+            if s.logo != 0 { v.image("logo", ui.Size { w: LOGO_SIZE, h: LOGO_SIZE }, ui.ImageId { raw: s.logo }) }
+            let name = v.style(ui.Style { font: ui.Font.sized(15.5, ui.FACE_SEMIBOLD), color: .Some(ink()) })
+            v.text("name", "Blocks", name)
+            if s.set.dev {
+                let tag = v.style(ui.Style { font: ui.Font.sized(11.0, MEDIUM), color: .Some(paper()) })
+                let round = v.style(ui.Style { bg: .Some(clay()), radius: 5.0, pad: ui.Insets.xy(6.0, 0.0) })
+                v.row("dev", ui.Box { w: .Hug, h: .Fixed(17.0), align: .Center, style: round }) { mut v => v.text("t", "Dev server", tag) }
+            }
+        }
         side_row(mut v, "new", 0, "square.and.pencil", "New page", "⌘N", false, plain, .NewPage)
+        side_row(mut v, "newfolder", 0, "folder.badge.plus", "New folder", "", false, plain, .AskFolder)
         side_row(mut v, "import", 0, "square.and.arrow.down", "Import", "⌘O", false, plain, .Import)
         side_row(mut v, "docs", 0, "icloud", "Open from Substance", "", false, plain, .DocsOpen)
         v.spacer("gap", .Fill, .Fixed(10.0))
         v.scroll("list", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
-            for i in 0..s.pages.len() {
-                let title = if i == s.open { title_of(s.ed.blocks) } else { s.pages[i].title.clone() }
-                let short = clip(mut v, title, ui.Font.sized(13.5, MEDIUM), SIDE - 74.0)
-                side_row(mut v, "page", i, if s.pages[i].doc.is_empty() { "doc.text" } else { "icloud" }, short, "", i == s.open, if i == s.open { strong } else { plain }, .Open { at: i })
+            for r in s.shelf.tree.rows(s.pages) { tree_row(s, mut v, r) }
+        }
+        if !s.shelf.why.is_empty() {
+            let said = v.style(ui.Style { font: ui.Font.sized(11.0, REGULAR), color: .Some(soft()), pad: ui.Insets { left: 14.0, right: 10.0, bottom: 8.0 } })
+            v.text("why", s.shelf.why, said)
+        }
+        side_row(mut v, "settings", 0, "gearshape", "Settings", "⌘,", s.set.open, plain, .SettingsOpen)
+    }
+}
+
+/// A folder or a page in the side bar.
+priv fn tree_row(s: State, mut v: ui.View<Msg>, r: Row) {
+    let on = r.page && r.at == s.open
+    let (name, symbol, thing): (str, str, Held) = if r.page {
+        let p = s.pages[r.at]
+        (if on { title_of(s.ed.blocks) } else { p.title.clone() }, if p.doc.is_empty() { "doc.text" } else { "icloud" }, .Page { file: p.file.clone() })
+    } else {
+        let f = s.shelf.tree.folders[r.at]
+        (f.name.clone(), if f.book { "book.closed" } else { "folder" }, .Folder { id: f.id.clone() })
+    }
+    let key = if r.page { "page" } else { "folder" }
+    let over = v.hover_within(v.id_at(key, r.at)) || s.shelf.menu is .Some(m) && m.0 == thing
+    let inset = std.num.min(r.depth, 6).to_f32() * 13.0
+    let font = ui.Font.sized(13.5, if on { MEDIUM } else { REGULAR })
+    let look = v.style(ui.Style { font, color: .Some(if on || !r.page { ink() } else { soft() }) })
+    let back = v.style(ui.Style { bg: .Some(shade(if on { 0.085 } else { 0.035 })), hover_bg: .Some(shade(0.085)), radius: 6.0, pad: ui.Insets { left: 4.0 + inset, right: 4.0 } })
+    v.row_at(key, r.at, ui.Box { h: .Fixed(30.0), align: .Center, gap: 5.0, style: back }) { mut v =>
+        if r.page { v.spacer("fold", .Fixed(13.0), .Fixed(10.0)) }
+        else { v.system_symbol("fold", if s.shelf.tree.folders[r.at].folded { "chevron.right" } else { "chevron.down" }, 13.0, 9.0, 0, .Color { color: soft() }) }
+        v.system_symbol("i", symbol, 18.0, 12.5, 0, .Color { color: soft() })
+        v.text("n", clip(mut v, name, font, SIDE - 16.0 - 46.0 - inset - (if over { 28.0 } else { 6.0 })), look)
+        v.space()
+        if over {
+            let dots = v.style(ui.Style { hover_bg: .Some(shade(0.14)), radius: 5.0 })
+            v.row("more", ui.Box { w: .Fixed(22.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: dots }) { mut v => v.system_symbol("d", "ellipsis", 18.0, 12.0, 0, .Color { color: soft() }) }
+            let what = thing.clone()
+            v.on_input { move e => if e.kind is .Down { .Send(.SideMenu { thing: what.clone(), y: e.rect.y + e.rect.h }) } else { .Pass } }
+            v.describe_label("More for $name")
+        }
+    }
+    if r.page { v.on_click(.Open { at: r.at }) } else { v.on_click(.FoldFolder { id: s.shelf.tree.folders[r.at].id.clone() }) }
+    v.describe_click_label(name)
+}
+
+/// Keys while a small menu is open. None of them reach the page.
+priv fn menu_reply(move e: ui.InputEvent, settings: bool) -> ui.Reply<Msg> {
+    if e.kind is .Key { key } {
+        if key is .Escape { return .Send(if settings { .SettingsClose } else { .SideClose }) }
+        if e.mods.cmd { return .Pass }
+    }
+    if e.kind is .Key { .. } || e.kind is .Text { .. } { .Take } else { .Pass }
+}
+
+priv fn small_card(mut v: ui.View<Msg>, pad: f32) -> ui.StyleId { v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(paper()), radius: 10.0, border: .Some(shade(0.1)), border_w: 1.0, shadow_blur: 24.0, shadow_dy: 6.0, shadow_alpha: 0.2, pad: ui.Insets.all(pad) }) }
+
+/// The menu of a folder or a page in the side bar.
+priv fn draw_side_menu(s: State, mut v: ui.View<Msg>, vh: f32) {
+    let .Some(m) = s.shelf.menu else { return }
+    let list: Vec<(str, str, SideAct)> = []
+    if m.0 is .Folder { id } {
+        list.push(("square.and.pencil", "New page in it", .NewPage))
+        list.push(("folder.badge.plus", "New folder in it", .NewFolder))
+        list.push(("pencil", "Rename…", .Name))
+        list.push(("folder", "Move to…", .Move))
+        // A book is deleted in Substance, where its chapters and its address are.
+        if s.shelf.tree.find(id) is .Some(i) { if !s.shelf.tree.folders[i].book { list.push(("trash", "Delete, keep what is in it", .Drop)) } }
+    } else {
+        list.push(("folder", "Move to…", .Move))
+        list.push(("trash", "Delete", .Drop))
+    }
+    let h = list.len().to_f32() * ROW + 12.0
+    let clear = v.style(ui.Style { overlay: true, blocks_input: true })
+    v.stack("sideveil", ui.Box { w: .Fill, h: .Fill, style: clear }) { mut _v => {} }
+    v.on_click(.SideClose)
+    v.describe_click_label("Close the menu")
+    let over = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.stack("sidemenu", ui.Box { w: .Fill, h: .Fill, style: over, pad: ui.Insets { left: 40.0, top: std.num.max(std.num.min(m.1 + 2.0, vh - h - 8.0), 0.0) } }) { mut v =>
+        let look = small_card(mut v, 6.0)
+        v.col("panel", ui.Box { w: .Fixed(240.0), h: .Fixed(h), style: look }) { mut v =>
+            for i in 0..list.len() { row(mut v, i, list[i].0, list[i].1, "", false, soft(), .Side { act: list[i].2.clone() }) }
+        }
+        v.on_input { move e => menu_reply(move e, false) }
+        v.describe_label("Menu")
+    }
+}
+
+/// What the whole app is set to, over the row at the bottom left.
+priv fn draw_settings(s: State, mut v: ui.View<Msg>, vh: f32) {
+    if !s.set.open { return }
+    let h: f32 = 12.0 + 5.0 * ROW + 3.0 * 25.0 + 2.0 * 34.0 + (if s.set.say.is_empty() { 0.0 } else { 38.0 })
+    let clear = v.style(ui.Style { overlay: true, blocks_input: true })
+    v.stack("setveil", ui.Box { w: .Fill, h: .Fill, style: clear }) { mut _v => {} }
+    v.on_click(.SettingsClose)
+    v.describe_click_label("Close the settings")
+    let over = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.stack("settings", ui.Box { w: .Fill, h: .Fill, style: over, pad: ui.Insets { left: 8.0, top: std.num.max(vh - h - 46.0, 0.0) } }) { mut v =>
+        let look = small_card(mut v, 6.0)
+        v.col("panel", ui.Box { w: .Fixed(316.0), h: .Fixed(h), style: look }) { mut v =>
+            let head = v.style(ui.Style { font: ui.Font.sized(11.5, MEDIUM), color: .Some(faint()) })
+            let lead = v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 7.0 } })
+            let small = v.style(ui.Style { font: ui.Font.sized(12.0, REGULAR), color: .Some(soft()), pad: ui.Insets.xy(8.0, 1.0) })
+            v.col("h1", ui.Box { h: .Fixed(25.0), style: lead }) { mut v => v.text("t", "Claude", head) }
+            row(mut v, 0, "key", "Claude API key…", "", false, soft(), .KeyOpen)
+            v.col("h2", ui.Box { h: .Fixed(25.0), style: lead }) { mut v => v.text("t", "Substance", head) }
+            if s.desk.connected { row(mut v, 1, "icloud.slash", "Disconnect", "Connected", false, soft(), .Desk { press: .Leave }) }
+            else { row(mut v, 1, "icloud", "Connect to Substance…", "", false, soft(), .Desk { press: .Join }) }
+            row(mut v, 2, "safari", "Open Substance in the browser", "", false, soft(), .Desk { press: .Visit })
+            v.col("h3", ui.Box { h: .Fixed(25.0), style: lead }) { mut v => v.text("t", "Server", head) }
+            row(mut v, 3, if s.set.dev { "circle" } else { "checkmark.circle.fill" }, "Substance", "The real one", false, if s.set.dev { soft() } else { blue() }, .Server { dev: false })
+            row(mut v, 4, if s.set.dev { "checkmark.circle.fill" } else { "circle" }, "Dev server", "For trying new things", false, if s.set.dev { blue() } else { soft() }, .Server { dev: true })
+            v.col("about", ui.Box { h: .Fixed(34.0) }) { mut v => v.text("t", "Each server has pages, folders and a sign-in of its own on this Mac.", small) }
+            if !s.set.say.is_empty() { v.col("say", ui.Box { h: .Fixed(38.0) }) { mut v => v.text("t", s.set.say, small) } }
+            v.space()
+            v.text("version", "Blocks $VERSION", small)
+        }
+        v.on_input { move e => menu_reply(move e, true) }
+        v.describe_label("Settings")
+    }
+}
+
+/// Asks for the name of a folder, or where something goes.
+priv fn draw_shelf(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
+    let .Some(a) = s.shelf.asking else { return }
+    let moving = a is .Move { .. }
+    let w: f32 = 420.0
+    let h: f32 = if moving { std.num.min(vh - 80.0, 420.0) } else { 146.0 }
+    let head = match a { .New { .. } => "New folder", .Name { .. } => "Rename the folder", .Move { .. } => "Move to" }
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0, 0, 0, 0.3)) })
+    v.stack("shelf", ui.Box { w: .Fill, h: .Fill, style: scrim, pad: ui.Insets { left: (vw - w) / 2.0, top: (vh - h) / 2.5 } }) { mut v =>
+        let look = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(paper()), radius: 12.0, shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.25, pad: ui.Insets.all(18.0) })
+        v.col("panel", ui.Box { w: .Fixed(w), h: .Fixed(h), gap: 10.0, style: look }) { mut v =>
+            let big = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(ink()) })
+            v.text("title", head, big)
+            let field = v.style(ui.Style { overlay: true, blocks_input: false, font: ui.Font.sized(14.0, REGULAR), color: if s.shelf.text.is_empty() { .None } else { .Some(ink()) }, caret_ink: .Some(clay()), pad: ui.Insets.xy(10.0, 8.0), bg: .Some(shade(0.035)), radius: 7.0, border_w: 0.0 })
+            v.field("name", if moving { "Search" } else { "Name" }, s.shelf.text, ui.FieldSpec { h: .Fixed(36.0), style: field }) { move t => .AskText { text: move t } }
+            v.on_key(.Escape, ui.Mods {}, .AskClose)
+            v.on_key(.Enter, ui.Mods {}, .AskSave)
+            if a is .Move { thing } {
+                let all = s.places_for(thing)
+                v.scroll("list", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
+                    for i in 0..all.len() { row(mut v, i, if all[i].0.is_empty() { "tray" } else { "folder" }, clip(mut v, all[i].1, ui.Font.sized(13.5, REGULAR), w - 90.0), "", false, soft(), .AskMove { to: all[i].0.clone() }) }
+                }
+            }
+            v.row("foot", ui.Box { h: .Fixed(30.0), align: .Center, gap: 8.0 }) { mut v =>
+                if moving { push(mut v, "new", "New folder…", false, .AskNew) } else { push(mut v, "save", if a is .Name { .. } { "Rename" } else { "Make folder" }, true, .AskSave) }
+                push(mut v, "close", "Cancel", false, .AskClose)
             }
         }
-        side_row(mut v, "key", 0, "key", "Claude API key", "", false, plain, .KeyOpen)
     }
 }
 
@@ -897,7 +1055,7 @@ priv fn draw_bar(s: State, mut v: ui.View<Msg>, w: f32) {
     let back = v.style(ui.Style { bg: .Some(paper()), pad: ui.Insets.xy(16.0, 0.0) })
     v.row("bar", ui.Box { w: .Fixed(w), h: .Fixed(BAR), align: .Center, gap: 8.0, style: back }) { mut v =>
         let small = v.style(ui.Style { font: ui.Font.sized(12.5, REGULAR), color: .Some(soft()) })
-        let title = clip(mut v, title_of(s.ed.blocks), ui.Font.sized(12.5, REGULAR), std.num.max(w - 510.0, 0.0))
+        let title = clip(mut v, title_of(s.ed.blocks), ui.Font.sized(12.5, REGULAR), std.num.max(w - 560.0, 0.0))
         v.text("title", title, small)
         v.space()
         let n = s.ed.word_count()
@@ -905,7 +1063,10 @@ priv fn draw_bar(s: State, mut v: ui.View<Msg>, w: f32) {
         let now = s.standing_now()
         v.text("note", if !now.is_empty() { move now } else if busy { "Editing…" } else { s.note.clone() }, small)
         v.text("count", "$n ${if n == 1 { "word" } else { "words" }}", small)
-        ui.kit.button(mut v, "desk", "Substance", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Light, .Desk { press: .Open })
+        let code = false
+        for b in s.ed.blocks { if b.kind is .R { code = true; break } }
+        if code { ui.kit.button(mut v, "code", if s.quiet() { "Show R code" } else { "Hide R code" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Light, .Code { show: s.quiet() }) }
+        ui.kit.button(mut v, "desk", "Publish", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Light, .Desk { press: .Open })
         ui.kit.button(mut v, "copy", "Copy as Markdown", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Light, .CopyAll)
         ui.kit.button(mut v, "drop", "Delete", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Light, .DropPage)
     }
@@ -925,6 +1086,9 @@ pub fn draw(s: State, mut v: ui.View<Msg>) needs { Ruler } {
         draw_key(s, mut v, vw, h)
         draw_desk(s, mut v, vw, h)
         draw_docs(s, mut v, vw, h)
+        draw_side_menu(s, mut v, h)
+        draw_settings(s, mut v, h)
+        draw_shelf(s, mut v, vw, h)
     }
 }
 

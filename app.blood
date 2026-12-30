@@ -8,7 +8,7 @@ pub const ROW: f32 = 32.0
 
 /// What a menu row does.
 @derive(Copy, Eq)
-pub enum Act { Be { kind: Kind }, Ask, Do { task: Task }, Copy, Remove, Table, Picture, Wide { part: u64 }, Make { what: Make }, Settings, Run, RunAll, RestartR, DropOutput }
+pub enum Act { Be { kind: Kind }, Ask, Do { task: Task }, Copy, Remove, Table, Picture, Wide { part: u64 }, Make { what: Make }, Settings, Run, RunAll, RestartR, DropOutput, FoldCode }
 
 pub struct Item { pub label: str, pub symbol: str, pub hint: str, pub act: Act }
 
@@ -62,6 +62,23 @@ pub enum Msg {
     DocsText { text: str }
     DocsPick { id: str }
     DocsClose
+    /// The menu at the bottom left.
+    SettingsOpen
+    SettingsClose
+    Server { dev: bool }
+    /// Shows or hides the R code of this page.
+    Code { show: bool }
+    /// Folders in the side bar.
+    FoldFolder { id: str }
+    SideMenu { thing: Held, y: f32 }
+    SideClose
+    Side { act: SideAct }
+    AskFolder
+    AskText { text: str }
+    AskSave
+    AskMove { to: str }
+    AskNew
+    AskClose
     /// A button of the panel for Substance.
     Desk { press: Press }
 }
@@ -158,6 +175,10 @@ pub struct State {
     pub desk: Desk = Desk {}
     pub sync: Sync = Sync {}
     pub draw: Drawing = Drawing {}
+    pub set: Settings = Settings {}
+    pub shelf: Shelf = Shelf {}
+    /// The logo on the graphics card; 0 when it isn't there.
+    pub logo: u32 = 0
     /// Pictures of equations and diagrams that have to be made.
     pub wishes: Vec<Wish> = []
     /// The panel for the settings of a block, when it is open.
@@ -251,6 +272,7 @@ pub fn State.items(s: State) -> Vec<Item> {
             if here is .R {
                 out.push(Item { label: "Run", symbol: "play", hint: "⌘↩", act: .Run })
                 out.push(Item { label: "Run all R on this page", symbol: "forward", hint: "⇧⌘↩", act: .RunAll })
+                out.push(Item { label: if s.ed.blocks[std.num.min(block, s.ed.blocks.len() - 1)].attr("folded") == "true" { "Always show this code" } else { "Fold this code away" }, symbol: "eye.slash", hint: "", act: .FoldCode })
                 out.push(Item { label: "Remove output", symbol: "eraser", hint: "", act: .DropOutput })
                 out.push(Item { label: "Restart R", symbol: "arrow.counterclockwise", hint: "", act: .RestartR })
             }
@@ -269,7 +291,7 @@ pub fn State.offered(s: State) -> Vec<Offer> {
 }
 
 /// Whether the block shows something else than its text while the caret is elsewhere.
-priv fn Block.can_shut(b: Block) -> bool { b.kind is .Math || b.kind is .Diagram || b.kind is .Refs || b.kind is .Dash || b.is_tab() }
+priv fn Block.can_shut(b: Block) -> bool { b.kind is .Math || b.kind is .Diagram || b.kind is .Refs || b.kind is .Dash || b.kind is .R || b.is_tab() }
 
 pub fn State.layout(mut s: State) needs { Ruler } {
     let at = s.ed.caret.block
@@ -280,7 +302,7 @@ pub fn State.layout(mut s: State) needs { Ruler } {
     }
     if s.laid == s.ed.rev + 1 && s.lay.page_w == s.page_w { return }
     s.show_hidden(at)
-    s.wishes = dress(mut s.ed.blocks, at, s.draw.made)
+    s.wishes = dress(mut s.ed.blocks, at, s.draw.made, s.quiet())
     let old = std.mem.replace(mut s.lay, Layout {})
     s.lay = Layout.after(s.ed.blocks, s.page_w, old.under)
     s.laid = s.ed.rev + 1
@@ -379,6 +401,9 @@ pub fn State.can_leave(mut s: State) -> bool needs { std.sys.Fs, std.sys.Clock }
 pub fn State.start(dir: str, window: u64) -> State needs { std.sys.Fs, std.sys.Clock } {
     let s = State { ed: Editor.empty(), dir: dir.clone(), window }
     s.pages = list_pages(dir)
+    s.shelf.tree = read_tree(dir)
+    // Folders keep up with Substance on pages that aren't in it too.
+    for p in s.pages { if !p.doc.is_empty() { s.jobs.push(.Desk { want: .Look }); break } }
     if s.pages.is_empty() {
         s.add_page()
         s.ed = Editor.new(welcome())
@@ -421,12 +446,14 @@ pub fn State.add_page_of(mut s: State, move blocks: Vec<Block>) needs { std.sys.
 }
 
 /// Moves the page to the Trash and opens the one next to it.
-priv fn State.drop_page(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+pub fn State.drop_page(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     s.save()
     let cmd = std.sys.command("/usr/bin/trash")
     cmd.args = ["${s.dir}/${s.pages[s.open].file}"]
     let _done = std.sys.Process.run(cmd) catch { _ => { s.note = "Couldn't delete"; return } }
     std.sys.Fs.remove("${s.dir}/substance/${s.pages[s.open].file}") catch { _ => {} }
+    s.shelf.tree.forget(s.pages[s.open].file)
+    s.save_tree()
     let _ = try s.pages.remove(s.open)
     let next = std.num.min(s.open, std.num.max(s.pages.len(), 1) - 1)
     if !s.show(next) { s.add_page() }
@@ -468,6 +495,16 @@ priv fn State.act(mut s: State, act: Act, mut cmds: ui.Cmds<Msg>) needs { Ruler 
         .Run => s.run_block(s.ed.caret.block, mut cmds)
         .RunAll => s.run_all(mut cmds)
         .RestartR => s.restart_r("R was restarted")
+        .FoldCode => {
+            let at = s.ed.caret.block
+            s.ed.run = .None
+            s.ed.keep(.None)
+            s.ed.blocks[at].put_attr("folded", if s.ed.blocks[at].attr("folded") == "true" { "false" } else { "true" })
+            s.ed.rev += 1
+            // The caret leaves the block, or its code would still show.
+            s.ed.go(Pos {}, false)
+            s.laid = 0
+        }
         .DropOutput => { s.ed.drop_output(s.ed.caret.block); s.laid = 0 }
     }
     s.edited(mut cmds)
@@ -991,7 +1028,7 @@ priv fn State.pointer(s: State, x: f32, y: f32, away: bool) needs { ui.WindowHos
 
 /// Tells macOS where the caret is, so accents and other input methods work.
 priv fn State.place_ime(s: State) needs { Ruler, ui.WindowHost } {
-    if !s.focused || !(s.ai.phase is .Off) || s.key_open || s.desk.open { return }
+    if !s.focused || !(s.ai.phase is .Off) || s.key_open || s.desk.open || s.set.open || s.shelf.asking.is_some() { return }
     let line = s.lay.lines[s.lay.line_of(s.ed.caret)]
     let x = s.lay.x_of(s.ed.blocks, s.ed.caret)
     let one: [ui.ImeCursor; 1] = [ui.ImeCursor.at(ui.Rect { x: SIDE + x, y: line.y - s.scroll, w: 2.0, h: line.h }, 0, 0)]
@@ -1022,7 +1059,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler
             cmds.after(std.time.millis(560), .Blink { turn })
         }
         .Listen => {
-            if s.ai.phase is .Writing || s.key_open || s.desk.busy() || s.sync.busy || s.sync.next.is_some() || !s.jobs.is_empty() || !s.runs.is_empty() || !s.asks.is_empty() { cmds.after(std.time.millis(40), .Listen) }
+            if s.ai.phase is .Writing || s.key_open || s.desk.busy() || s.sync.busy || s.sync.next.is_some() || !s.jobs.is_empty() || !s.runs.is_empty() || !s.asks.is_empty() || s.set.turn_to.is_some() { cmds.after(std.time.millis(40), .Listen) }
         }
         .Save(rev) => { if rev == s.ed.rev { s.save(); s.warm_r(true) } }
         .Pick(at) => {
@@ -1055,7 +1092,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler
             if s.ai.phase is .Off { cmds.focus(page_id()) } else { s.close_ai(false, mut cmds) }
         }
         .KeyEv(ev) => s.on_secret(ev, mut cmds)
-        .KeyOpen => { s.key_open = true; s.key_note = ""; cmds.focus(secret_id()) }
+        .KeyOpen => { s.set.open = false; s.key_open = true; s.key_note = ""; cmds.focus(secret_id()) }
         .KeySave => {
             let key = std.mem.replace(mut s.key_text, "")
             if key.trim().is_empty() { return }
@@ -1106,7 +1143,40 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler
         .DocsText(text) => { s.sync.words = move text }
         .DocsPick(id) => { s.open_doc(id, mut cmds); cmds.send(.Listen) }
         .DocsClose => { s.sync.picking = false; cmds.focus(page_id()) }
-        .Desk(press) => s.on_press(press, mut cmds)
+        .Desk(press) => {
+            if press is .Join { s.set.open = false }
+            s.on_press(press, mut cmds)
+            if s.set.open { cmds.focus(settings_id()); cmds.send(.Listen) }
+        }
+        .SettingsOpen => { s.open_settings(mut cmds); cmds.send(.Listen) }
+        .SettingsClose => { if s.set.turn_to is .None { s.set.open = false; cmds.focus(page_id()) } }
+        .Server(dev) => { s.choose_server(dev); cmds.send(.Listen); cmds.focus(settings_id()) }
+        .Code(show) => { s.show_code(show); cmds.focus(page_id()) }
+        .FoldFolder(id) => {
+            if s.shelf.tree.find(id) is .Some(i) { s.shelf.tree.folders[i].folded = !s.shelf.tree.folders[i].folded; s.save_tree() }
+            cmds.focus(page_id())
+        }
+        .SideMenu { thing, y } => {
+            if !(s.ai.phase is .Off) { return }
+            s.shelf.menu = .Some((move thing, y))
+            cmds.focus(side_menu_id())
+        }
+        .SideClose => { s.shelf.menu = .None; cmds.focus(page_id()) }
+        .Side(act) => { s.on_side(act, mut cmds); cmds.send(.Listen) }
+        .AskFolder => { if s.ai.phase is .Off { s.ask_shelf(.New { up: "", thing: .None }, "", mut cmds) } }
+        .AskText(text) => { s.shelf.text = move text }
+        .AskSave => s.save_asked(mut cmds)
+        .AskMove(to) => {
+            let what = std.mem.replace(mut s.shelf.asking, .None)
+            if move what is .Some(a) { if a is .Move { thing } { s.move_thing(thing, to) } }
+            cmds.focus(page_id())
+        }
+        // From moving something to making the folder it goes in.
+        .AskNew => {
+            let what = std.mem.replace(mut s.shelf.asking, .None)
+            if move what is .Some(a) { if a is .Move { thing } { let name = s.shelf.text.clone(); s.ask_shelf(.New { up: "", thing: .Some(thing.clone()) }, name, mut cmds) } }
+        }
+        .AskClose => { s.shelf.asking = .None; cmds.focus(page_id()) }
         .Shape(how) => {
             let c = s.ed.caret
             s.ed.reshape(c.block, s.ed.blocks[c.block].cell_at(c.at), how)

@@ -433,6 +433,7 @@ priv fn Layout.lay_block(mut l: Layout, blocks: [Block], nums: [u64], old: [Unde
         l.lines.push(Line { block: i, start: 0, end: b.text.len(), x: f.left, y: y - 28.0, h: 0.0 })
         return y
     }
+    if b.kind is .R && b.shut { return l.lay_quiet(b, i, f, y, old) }
     if b.kind.is_bare() && !(b.kind is .Divider) || b.shut { return l.lay_card(b, i, f, y) }
     let folds = b.folds() && !(b.kind is .Part)
     let pad = if b.kind.is_list() || folds { STEP } else if b.kind is .Quote { 18.0 } else if b.kind.is_code() { CODE_PAD } else { 0.0 }
@@ -551,6 +552,31 @@ priv fn Layout.lay_card(mut l: Layout, b: Block, i: u64, f: Room, start: f32) ->
     l.spots.push(Spot { x: f.left, y: top, h: y - top, first, lines: 1, number: 0, at: f })
     l.lines.push(Line { block: i, start: 0, end: b.text.len(), x: f.left, y: top, h: y - top })
     y + 6.0
+}
+
+/// R code that is hidden: what it gave, and a thin strip in its place when it gave nothing.
+priv fn Layout.lay_quiet(mut l: Layout, b: Block, i: u64, f: Room, start: f32, old: [Under]) -> f32 needs { Ruler } {
+    let first = l.lines.len()
+    let top = start + 10.0
+    let y = top
+    let told = b.gave is .Some(g) && !(g.text.is_empty() && g.plots.is_empty())
+    if told && b.gave is .Some(g) {
+        let u = lay_outcome(g, f.wide, if f.set { f.wide } else { std.num.max(f.wide, l.page_w - f.left - 24.0) }, old)
+        u.block = i
+        u.top = y
+        u.left = f.left
+        y += u.h
+        l.under.push(move u)
+    }
+    if !b.lead.is_empty() { y = l.label(b.lead, i, f.left, f.wide, y + 6.0, 13.5, .Ink) }
+    if !told {
+        l.back.push(Deco { block: i, shape: .Fill, x: f.left, y, w: f.wide, h: 24.0, tint: .Rgb { r: 246, g: 246, b: 245 }, round: 6.0 })
+        l.front.push(Deco { block: i, shape: .Word, x: f.left + CODE_PAD, y, w: f.wide - CODE_PAD * 2.0, h: 24.0, text: if b.job != 0 { "R code, running…" } else { "R code" }, size: 12.0, tint: .Soft })
+        y += 24.0
+    }
+    l.spots.push(Spot { x: f.left, y: top, h: y - top, first, lines: 1, number: 0, at: f })
+    l.lines.push(Line { block: i, start: 0, end: b.text.len(), x: f.left, y: top, h: y - top })
+    y + 10.0
 }
 
 /// The name of a control and what sets its value, on one line.

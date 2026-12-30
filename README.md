@@ -9,11 +9,14 @@ A small Mac app for writing in blocks, with Claude built in. It is the companion
 ## What it does
 
 - **Blocks:** headings, lists, to-dos, quotes, code, tables and pictures. Type `/` to choose one, or use Markdown.
-- **R:** type `/r` or ```` ```{r} ```` for a block of R code, and press Cmd+Enter to run it. Tables, plots and text show under the code. `library(tidyverse)` and other packages load by themselves.
+- **R:** type `/r` or ```` ```{r} ```` for a block of R code, and press Cmd+Enter to run it. Tables, plots and text show under the code. "Hide R code" at the top leaves only the results on that page; click a result to see its code. `library(tidyverse)` and other packages load by themselves.
 - **Claude:** press Cmd+J to ask for text or changes. You need your own Claude API key, which is kept in the Mac's keychain.
 - **Import:** Word, Excel, PowerPoint, OpenDocument, RTF, EPUB, PDF, web pages, CSV and Markdown.
+- **Folders:** put pages in folders, and folders in folders. They stay the same as the folders in Substance.
 - **More blocks:** equations, diagrams, notes, tabs, columns, sliders and other controls, references, footnotes and dashboards, the way Substance has them.
 - **Substance:** open your documents, change them on your Mac, and publish them as articles. Publishing always asks first.
+
+Settings, at the bottom left, has the Claude key, the connection with Substance and which server that is. The buttons at the top right are about the page that is open.
 
 Pages are saved on your Mac, in `~/Library/Application Support/Blocks`.
 
@@ -28,6 +31,10 @@ Choose "Open from Substance" in the sidebar for a list of your documents. A page
 - Without internet you can keep writing. The changes go when there is a connection again and the page is open.
 - When the same block changed in both places, you see both and choose: keep yours, use the other one, or keep both. Nothing is overwritten in silence.
 - Shiny apps show as a card that opens them in Substance. They stay as they are when you save.
+
+**Folders** go both ways too. Blocks looks for changes when it starts and every two minutes after that, and sends yours at once. Deleting a folder keeps what is in it, and needs "delete" to be allowed for agents in Substance's settings. A book shows as a folder, and can only be deleted in Substance. With a Substance that can't tell its folders yet, they stay on this Mac.
+
+**The dev server.** Under Settings you can choose Substance's dev server, where new things are tried first. It has its own sign-in, pages and folders, apart from those of the real one, and "Dev server" shows beside the name of the app while you use it.
 
 This needs a Substance that has the addresses for it ([bob-rietveld/substance#252](https://github.com/bob-rietveld/substance/pull/252)). With an older one, Blocks still sends pages and publishes them, but can't open documents.
 

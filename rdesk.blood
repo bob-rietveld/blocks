@@ -14,6 +14,7 @@ pub struct Pending { pub id: u64, pub file: str, pub code: str
 pub fn State.run_at(s: State, x: f32, y: f32) -> Option<u64> {
     for i in 0..std.num.min(s.lay.spots.len(), s.ed.blocks.len()) {
         if !(s.ed.blocks[i].kind is .R) { continue }
+        if s.ed.blocks[i].shut { continue }
         let r = s.lay.run_box(i)
         if x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h { return .Some(i) }
     }

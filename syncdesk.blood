@@ -80,6 +80,11 @@ pub fn State.torn(s: State) -> bool { for b in s.ed.blocks { if b.clash != 0 { r
 
 /// One look at whether something has to be done. Runs about once a second.
 pub fn State.beat(mut s: State) needs { std.sys.Clock, std.sys.Fs } {
+    s.beat_page()
+    s.beat_shelf(clock_ms())
+}
+
+priv fn State.beat_page(mut s: State) needs { std.sys.Clock, std.sys.Fs } {
     let now = clock_ms()
     if s.ed.rev != s.sync.rev { s.sync.rev = s.ed.rev; s.sync.since = now }
     if now - s.sync.since >= 700 && s.ai.phase is .Off && s.form is .None && s.runs.is_empty() { s.ask_new_values() }
@@ -141,7 +146,16 @@ pub fn State.take_notice(mut s: State, move n: Notice, mut cmds: ui.Cmds<Msg>) n
     s.sync.busy = false
     let now = clock_ms()
     match move n {
-        .Docs { list } => { s.sync.docs = move list; s.sync.docs_say = if s.sync.docs.is_empty() { "There are no documents in Substance yet." } else { "" } }
+        .Shelved { deed, id } => { s.shelf.tree.did(deed, id); s.save_tree() }
+        .Unshelved { deed, why, old } => {
+            if old { s.shelf.old = true; return }
+            let _ = s.shelf.stuck.insert(deed.body())
+            s.shelf.tree.undo(deed)
+            s.save_tree()
+            s.shelf.at = 0
+            s.shelf.why = move why
+        }
+        .Docs { list, folders } => { s.sync.docs = move list; s.take_folders(folders); s.sync.docs_say = if s.sync.docs.is_empty() { "There are no documents in Substance yet." } else { "" } }
         .Version { file, version } => {
             let .Some(base) = s.sync.base else { return }
             if !s.is_open(file) || version == base.version { return }
@@ -190,7 +204,8 @@ pub fn State.take_notice(mut s: State, move n: Notice, mut cmds: ui.Cmds<Msg>) n
             s.sync.docs_say = why.clone()
             s.sync.try_at = now + (if offline { 10_000 } else { 30_000 })
             if s.is_open(file) { s.sync.say = if offline { "Offline. Saved on this Mac" } else { "Couldn't save to Substance" } }
-            if s.sync.base is .Some(b) && b.doc.is_empty() { s.sync.base = .None }
+            // A page that waits to become a document still goes when it was something else that failed.
+            if s.sync.base is .Some(b) && b.doc.is_empty() && s.sync.next.is_none() { s.sync.base = .None }
             s.sync.publish = false
             if s.desk.step is .Sending { s.desk.step = .Ready }
             s.desk.note = move why
@@ -221,6 +236,7 @@ priv fn State.take_document(mut s: State, file: str, base: Base, mut cmds: ui.Cm
         s.add_page_of(page_of(base))
         s.sent = Sent { server: s.desk.server.clone(), doc: base.doc.clone(), url: base.url.clone(), article: base.article.clone() }
         s.pages[s.open].doc = base.doc.clone()
+        for d in s.sync.docs { if d.id == base.doc && d.mine { s.shelf.tree.put_new(s.pages[s.open].file.clone(), d.place); s.save_tree() } }
         s.ed.rev += 1
         s.save()
         let _ = write_base(s.dir, s.pages[s.open].file, base)
@@ -337,6 +353,8 @@ priv fn State.take_receipt(mut s: State, file: str, r: Receipt) needs { std.sys.
     if first {
         s.sent = Sent { server: s.desk.server.clone(), doc: r.doc.clone(), url: r.url.clone() }
         s.desk.step = .Ready
+        // Its folder can go along once it is in the list.
+        s.shelf.at = 0
     }
     let settled = s.ed.rev == s.sync.sent_rev
     s.ed.rev += 1
@@ -385,7 +403,7 @@ pub fn State.choose(mut s: State, block: u64, how: Choice, mut cmds: ui.Cmds<Msg
 
 /// Opens the list of documents.
 pub fn State.open_docs(mut s: State, mut cmds: ui.Cmds<Msg>) {
-    if !(s.ai.phase is .Off) || s.key_open || s.desk.open { return }
+    if !(s.ai.phase is .Off) || s.key_open || s.desk.open || s.set.open { return }
     s.menu = .None
     s.link_open = false
     s.sync.picking = true
@@ -406,7 +424,7 @@ pub fn State.open_doc(mut s: State, id: str, mut cmds: ui.Cmds<Msg>) needs { std
     for i in 0..s.pages.len() {
         if s.pages[i].doc != id { continue }
         s.sync.picking = false
-        if s.can_leave() { let _ = s.show(i) }
+        if s.can_leave() { let _ = s.show(i); s.shelf.tree.reveal(s.shelf.tree.up_of(s.pages[i].file)) }
         cmds.focus(page_id())
         return
     }

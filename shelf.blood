@@ -1,0 +1,496 @@
+/// Folders for the pages, and how they keep up with the folders in Substance.
+///
+/// The tree is this Mac's own, so it works without Substance too. Beside each name and place it
+/// keeps what Substance last had. What differs between the two still has to be sent, and what
+/// changed only there is taken over.
+namespace blocks
+
+@derive(Eq, Show, std.Json)
+pub struct Folder {
+    pub id: str
+    pub name: str
+    /// The folder it is in; empty at the top.
+    pub up: str = ""
+    /// Its id in Substance, and the name and the folder it last had there.
+    pub far: str = ""
+    pub was_name: str = ""
+    pub was_up: str = ""
+    /// A book in Substance is a folder. It isn't deleted from here.
+    pub book: bool = false
+    pub folded: bool = false
+    /// Deleted here, which Substance doesn't know yet.
+    pub gone: bool = false
+}
+
+/// What is known of a page besides what is on it.
+@derive(Eq, Show, std.Json)
+pub struct Leaf {
+    pub file: str
+    pub up: str = ""
+    /// The folder, by its id in Substance, that its document was last in there.
+    pub was: str = ""
+    /// Whether its R code is hidden, so that only what it gives shows.
+    pub quiet: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Tree { pub folders: Vec<Folder> = [], pub leaves: Vec<Leaf> = [] }
+
+/// A folder as Substance lists it.
+@derive(Eq, Show)
+pub struct FarFolder { pub id: str, pub name: str, pub up: str, pub book: bool }
+
+/// One change that Substance has to hear about.
+@derive(Eq, Show)
+pub enum Deed {
+    Make { id: str, name: str, up: str }
+    Rename { far: str, name: str }
+    Put { far: str, up: str }
+    Drop { far: str }
+    Place { file: str, doc: str, up: str }
+}
+
+priv fn or_null(id: str) -> str { if id.is_empty() { "null" } else { std.json.encode(id) } }
+
+/// What is sent for it. It also tells one change from another.
+pub fn Deed.body(d: Deed) -> str {
+    match d {
+        .Make { name, up, .. } => "{\"do\":\"make\",\"name\":${std.json.encode(name)},\"parentId\":${or_null(up)}}"
+        .Rename { far, name } => "{\"do\":\"rename\",\"folderId\":${std.json.encode(far)},\"name\":${std.json.encode(name)}}"
+        .Put { far, up } => "{\"do\":\"move\",\"folderId\":${std.json.encode(far)},\"parentId\":${or_null(up)}}"
+        .Drop { far } => "{\"do\":\"remove\",\"folderId\":${std.json.encode(far)}}"
+        .Place { doc, up, .. } => "{\"do\":\"place\",\"documentId\":${std.json.encode(doc)},\"folderId\":${or_null(up)}}"
+    }
+}
+
+pub fn Tree.find(t: Tree, id: str) -> Option<u64> {
+    for i in 0..t.folders.len() { if t.folders[i].id == id && !id.is_empty() { return .Some(i) } }
+    .None
+}
+
+pub fn Tree.leaf(t: Tree, file: str) -> Option<u64> {
+    for i in 0..t.leaves.len() { if t.leaves[i].file == file { return .Some(i) } }
+    .None
+}
+
+priv fn Tree.own_leaf(mut t: Tree, file: str) -> u64 {
+    if t.leaf(file) is .Some(i) { return i }
+    t.leaves.push(Leaf { file: file.clone() })
+    t.leaves.len() - 1
+}
+
+/// The folder where something shows that is in `id`: that one, or the first around it that isn't deleted.
+priv fn Tree.shown(t: Tree, id: str) -> str {
+    let at = id.clone()
+    for _ in 0..(t.folders.len() + 1) {
+        let .Some(i) = t.find(at) else { return "" }
+        if !t.folders[i].gone { return at }
+        at = t.folders[i].up.clone()
+    }
+    ""
+}
+
+/// The folder a page is in.
+pub fn Tree.up_of(t: Tree, file: str) -> str { if t.leaf(file) is .Some(i) { t.shown(t.leaves[i].up) } else { "" } }
+
+pub fn Tree.is_quiet(t: Tree, file: str) -> bool { t.leaf(file) is .Some(i) && t.leaves[i].quiet }
+
+/// Substance's id of a folder. None while it isn't there yet.
+priv fn Tree.far_of(t: Tree, id: str) -> Option<str> {
+    if id.is_empty() { return .Some("") }
+    let .Some(i) = t.find(id) else { return .Some("") }
+    if t.folders[i].far.is_empty() { .None } else { .Some(t.folders[i].far.clone()) }
+}
+
+priv fn Tree.near(t: Tree, far: str) -> Option<u64> {
+    for i in 0..t.folders.len() { if t.folders[i].far == far && !far.is_empty() { return .Some(i) } }
+    .None
+}
+
+/// The folder here that is the one with this id in Substance; the top when there is none.
+priv fn Tree.near_of(t: Tree, far: str) -> str {
+    if t.near(far) is .Some(i) { return t.folders[i].id.clone() }
+    ""
+}
+
+/// Whether the folder `id` is `top`, or somewhere in it.
+pub fn Tree.within(t: Tree, id: str, top: str) -> bool {
+    let at = id.clone()
+    for _ in 0..(t.folders.len() + 1) {
+        if at == top { return true }
+        let .Some(i) = t.find(at) else { return false }
+        at = t.folders[i].up.clone()
+    }
+    false
+}
+
+priv fn Tree.knotted(t: Tree, id: str) -> bool {
+    let at = id.clone()
+    for _ in 0..(t.folders.len() + 1) {
+        let .Some(i) = t.find(at) else { return false }
+        at = t.folders[i].up.clone()
+    }
+    true
+}
+
+/// A name on one line.
+pub fn folder_name(text: str) -> str {
+    let words: Vec<str> = []
+    for w in text.replace("\n", " ").replace("\t", " ").split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+    let name = std.text.join(words, " ")
+    if name.len() > 200 { name[0..name.floor_char_boundary(200)].clone() } else { name }
+}
+
+pub fn Tree.add(mut t: Tree, id: str, name: str, up: str) { t.folders.push(Folder { id: id.clone(), name: folder_name(name), up: up.clone() }) }
+
+pub fn Tree.rename(mut t: Tree, id: str, name: str) {
+    let new = folder_name(name)
+    if t.find(id) is .Some(i) { if !new.is_empty() { t.folders[i].name = move new } }
+}
+
+/// Whether a folder can go in `to`: not in itself, or in one inside it.
+pub fn Tree.can_go(t: Tree, id: str, to: str) -> bool { to.is_empty() || !t.within(to, id) }
+
+pub fn Tree.move_folder(mut t: Tree, id: str, to: str) {
+    if !t.can_go(id, to) { return }
+    if t.find(id) is .Some(i) { t.folders[i].up = to.clone() }
+}
+
+pub fn Tree.move_page(mut t: Tree, file: str, to: str) { let i = t.own_leaf(file); t.leaves[i].up = to.clone() }
+
+/// A document that came in as a page: it goes in the folder it is in there.
+pub fn Tree.put_new(mut t: Tree, file: str, far: str) {
+    let up = t.near_of(far)
+    let i = t.own_leaf(file)
+    t.leaves[i].up = up.clone()
+    t.leaves[i].was = far.clone()
+    t.reveal(up)
+}
+
+pub fn Tree.set_quiet(mut t: Tree, file: str, on: bool) { let i = t.own_leaf(file); t.leaves[i].quiet = on }
+
+pub fn Tree.forget(mut t: Tree, file: str) { if t.leaf(file) is .Some(i) { let _ = try t.leaves.remove(i) } }
+
+/// Puts what is in a folder in the one around it.
+priv fn Tree.empty_out(mut t: Tree, id: str, up: str) {
+    for f in mut t.folders { if f.up == id { f.up = up.clone() } }
+    for l in mut t.leaves { if l.up == id { l.up = up.clone() } }
+}
+
+/// Deletes a folder. What is in it moves up, as in Substance. One that Substance has stays in the
+/// list until Substance deleted it too, so that all is as it was when it won't.
+pub fn Tree.drop(mut t: Tree, id: str) {
+    let .Some(i) = t.find(id) else { return }
+    if t.folders[i].book { return }
+    if !t.folders[i].far.is_empty() { t.folders[i].gone = true; return }
+    t.empty_out(id, t.folders[i].up.clone())
+    let _ = try t.folders.remove(i)
+}
+
+/// Opens the folders around a page or folder.
+pub fn Tree.reveal(mut t: Tree, up: str) {
+    let at = up.clone()
+    for _ in 0..(t.folders.len() + 1) {
+        let .Some(i) = t.find(at) else { return }
+        t.folders[i].folded = false
+        at = t.folders[i].up.clone()
+    }
+}
+
+/// Takes over what changed in Substance, and leaves what was changed here.
+pub fn Tree.meet(mut t: Tree, far: [FarFolder], docs: [Doc], pages: [Page]) {
+    let known: Set<str> = Set.new()
+    for f in far { let _ = known.insert(f.id.clone()) }
+    // Folders before the ones in them.
+    let done: Set<str> = Set.new()
+    let more = true
+    while more {
+        more = false
+        for f in far {
+            if done.contains(f.id) || (known.contains(f.up) && !done.contains(f.up)) { continue }
+            let _ = done.insert(f.id.clone())
+            more = true
+            let up = t.near_of(f.up)
+            let at = t.near(f.id)
+            if at is .None {
+                // One with this name that waits to be made there is the same folder: the answer got lost.
+                for i in 0..t.folders.len() { if t.folders[i].far.is_empty() && t.folders[i].name == f.name && t.folders[i].up == up { at = .Some(i); break } }
+            }
+            if at is .Some(i) {
+                let old = t.folders[i].clone()
+                if old.name == old.was_name || old.far.is_empty() { t.folders[i].name = f.name.clone() }
+                if old.far.is_empty() || t.far_of(old.up) == .Some(old.was_up.clone()) { t.folders[i].up = move up }
+                t.folders[i].far = f.id.clone()
+                t.folders[i].was_name = f.name.clone()
+                t.folders[i].was_up = f.up.clone()
+                t.folders[i].book = f.book
+                if f.book { t.folders[i].gone = false }
+            } else { t.folders.push(Folder { id: "s-${f.id}", name: f.name.clone(), up: move up, far: f.id.clone(), was_name: f.name.clone(), was_up: f.up.clone(), book: f.book, folded: true }) }
+        }
+    }
+    // What was deleted there.
+    let i: u64 = 0
+    while i < t.folders.len() {
+        let f = t.folders[i].clone()
+        if f.far.is_empty() || known.contains(f.far) { i += 1; continue }
+        t.empty_out(f.id, f.up)
+        let _ = try t.folders.remove(i)
+    }
+    for p in pages {
+        if p.doc.is_empty() { continue }
+        for d in docs {
+            if d.id != p.doc || !d.mine { continue }
+            let i = t.own_leaf(p.file)
+            let l = t.leaves[i].clone()
+            // A folder that isn't in Substance any more can't be where the page still is.
+            if t.far_of(l.up) == .Some(l.was.clone()) || (!l.was.is_empty() && !known.contains(l.was) && l.up.is_empty()) { t.leaves[i].up = t.near_of(d.place) }
+            t.leaves[i].was = d.place.clone()
+        }
+    }
+    // Moves on both sides can make a ring. Then Substance's places count.
+    let ids: Vec<str> = [f.id.clone() for f in t.folders]
+    for id in ids { if t.knotted(id) { if t.find(id) is .Some(k) { t.folders[k].up = t.near_of(t.folders[k].was_up.clone()) } } }
+    for id in ids { if t.knotted(id) { if t.find(id) is .Some(k) { t.folders[k].up = "" } } }
+}
+
+/// The next thing Substance has to hear, unless it said no to it before.
+pub fn Tree.next_deed(t: Tree, docs: [Doc], pages: [Page], stuck: Set<str>) -> Option<Deed> {
+    for f in t.folders { if f.gone && !f.far.is_empty() { let d: Deed = .Drop { far: f.far.clone() }; if !stuck.contains(d.body()) { return .Some(move d) } } }
+    for f in t.folders {
+        if f.gone { continue }
+        let .Some(up) = t.far_of(f.up) else { continue }
+        if f.far.is_empty() { let d: Deed = .Make { id: f.id.clone(), name: f.name.clone(), up: move up }; if !stuck.contains(d.body()) { return .Some(move d) }; continue }
+        if f.name != f.was_name { let d: Deed = .Rename { far: f.far.clone(), name: f.name.clone() }; if !stuck.contains(d.body()) { return .Some(move d) } }
+        if up != f.was_up { let d: Deed = .Put { far: f.far.clone(), up: move up }; if !stuck.contains(d.body()) { return .Some(move d) } }
+    }
+    for p in pages {
+        if p.doc.is_empty() { continue }
+        let .Some(i) = t.leaf(p.file) else { continue }
+        let .Some(up) = t.far_of(t.leaves[i].up) else { continue }
+        if up == t.leaves[i].was { continue }
+        for x in docs { if x.id == p.doc && x.mine { let d: Deed = .Place { file: p.file.clone(), doc: p.doc.clone(), up: up.clone() }; if !stuck.contains(d.body()) { return .Some(move d) } } }
+    }
+    .None
+}
+
+/// Substance did it. `id` is that of a new folder.
+pub fn Tree.did(mut t: Tree, d: Deed, id: str) {
+    match d {
+        .Make { id: own, name, up } => { if t.find(own) is .Some(i) { t.folders[i].far = id.clone(); t.folders[i].was_name = name.clone(); t.folders[i].was_up = up.clone() } }
+        .Rename { far, name } => { if t.near(far) is .Some(i) { t.folders[i].was_name = name.clone() } }
+        .Put { far, up } => { if t.near(far) is .Some(i) { t.folders[i].was_up = up.clone() } }
+        .Drop { far } => {
+            let .Some(i) = t.near(far) else { return }
+            let up = t.folders[i].was_up.clone()
+            t.empty_out(t.folders[i].id.clone(), t.folders[i].up.clone())
+            let _ = try t.folders.remove(i)
+            for f in mut t.folders { if f.was_up == far { f.was_up = up.clone() } }
+            for l in mut t.leaves { if l.was == far { l.was = up.clone() } }
+        }
+        .Place { file, up, .. } => { if t.leaf(file) is .Some(i) { t.leaves[i].was = up.clone() } }
+    }
+}
+
+/// Substance won't do it, so what it has counts. A folder it doesn't want stays on this Mac.
+pub fn Tree.undo(mut t: Tree, d: Deed) {
+    match d {
+        .Make { .. } => {}
+        .Rename { far, .. } => { if t.near(far) is .Some(i) { t.folders[i].name = t.folders[i].was_name.clone() } }
+        .Put { far, .. } => { if t.near(far) is .Some(i) { t.folders[i].up = t.near_of(t.folders[i].was_up.clone()) } }
+        .Drop { far } => { if t.near(far) is .Some(i) { t.folders[i].gone = false } }
+        .Place { file, .. } => { if t.leaf(file) is .Some(i) { t.leaves[i].up = t.near_of(t.leaves[i].was.clone()) } }
+    }
+}
+
+/// A row of the side bar: a folder or a page, by its place in the list of those.
+@derive(Copy, Eq, Show)
+pub struct Row { pub page: bool, pub at: u64, pub depth: u64 }
+
+/// The folders by name, each with what is in it, and then the pages, newest first.
+pub fn Tree.rows(t: Tree, pages: [Page]) -> Vec<Row> {
+    let ups: Vec<str> = [t.up_of(p.file) for p in pages]
+    let out: Vec<Row> = []
+    t.rows_in("", ups, 0, mut out)
+    out
+}
+
+priv fn Tree.rows_in(t: Tree, up: str, ups: [str], depth: u64, mut out: Vec<Row>) {
+    if depth > t.folders.len() { return }
+    let own: Vec<u64> = []
+    for i in 0..t.folders.len() {
+        let f = t.folders[i]
+        if f.gone || t.shown(f.up) != up { continue }
+        own.push(i)
+    }
+    own.sort_by { a, b => lower(t.folders[a].name).cmp(lower(t.folders[b].name)) }
+    for i in own {
+        out.push(Row { page: false, at: i, depth })
+        if !t.folders[i].folded { t.rows_in(t.folders[i].id, ups, depth + 1, mut out) }
+    }
+    for i in 0..ups.len { if ups[i] == up { out.push(Row { page: true, at: i, depth }) } }
+}
+
+// --- On disk --------------------------------------------------------------------
+
+pub fn read_tree(dir: str) -> Tree needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$dir/folders/tree.json") catch { _ => return Tree {} }
+    std.json.decode<Tree>(text) catch { _ => Tree {} }
+}
+
+pub fn write_tree(dir: str, t: Tree) -> bool needs { std.sys.Fs } {
+    let ok = true
+    std.sys.Fs.make_dir_all("$dir/folders") catch { _ => { ok = false } }
+    std.sys.Fs.write_atomic("$dir/folders/tree.json", std.json.encode(t)) catch { _ => { ok = false } }
+    ok
+}
+
+// --- In the window ---------------------------------------------------------------
+
+/// How often Substance is asked for its folders, in ms.
+const EVERY_SHELF: i64 = 120_000
+
+/// What a menu in the side bar is about.
+@derive(Eq, Show)
+pub enum Held { Folder { id: str }, Page { file: str } }
+
+@derive(Eq, Show)
+pub enum Asking {
+    /// The name of a new folder in `up`, and what goes in it.
+    New { up: str, thing: Option<Held> }
+    Name { id: str }
+    Move { thing: Held }
+}
+
+pub enum SideAct { NewPage, NewFolder, Name, Move, Drop }
+
+pub struct Shelf {
+    pub tree: Tree = Tree {}
+    /// Whether Substance's folders came in since the app started, and whether it can't tell them yet.
+    pub listed: bool = false
+    pub old: bool = false
+    pub at: i64 = 0
+    /// Changes that Substance refused, and why, until the next change here.
+    pub stuck: Set<str> = Set.new()
+    pub why: str = ""
+    /// The menu of a row, and how far down the window it is.
+    pub menu: Option<(Held, f32)> = .None
+    pub asking: Option<Asking> = .None
+    pub text: str = ""
+}
+
+pub fn shelf_id() -> ui.Id { ui.key("root").child("shelf").child("panel").child("name") }
+pub fn side_menu_id() -> ui.Id { ui.key("root").child("sidemenu").child("panel") }
+
+pub fn State.save_tree(mut s: State) needs { std.sys.Fs } { if !write_tree(s.dir, s.shelf.tree) { s.note = "Couldn't save the folders" } }
+
+/// Whether the R code of the open page is hidden.
+pub fn State.quiet(s: State) -> bool { s.open < s.pages.len() && s.shelf.tree.is_quiet(s.pages[s.open].file) }
+
+pub fn State.show_code(mut s: State, on: bool) needs { std.sys.Fs } {
+    s.shelf.tree.set_quiet(s.pages[s.open].file.clone(), !on)
+    s.save_tree()
+    // Out of the code, or the block the caret is in would stay as it is.
+    if !on && s.ed.blocks[s.ed.caret.block].kind is .R { s.ed.go(Pos {}, false) }
+    s.laid = 0
+}
+
+/// Asks for the folders now and then, and sends one change at a time.
+pub fn State.beat_shelf(mut s: State, now: i64) {
+    if !s.desk.connected || s.sync.busy || s.sync.next.is_some() || s.sync.old || s.desk.busy() || now < s.sync.try_at { return }
+    if now >= s.shelf.at { s.shelf.at = now + EVERY_SHELF; s.sync.next = .Some(.List); return }
+    if s.shelf.old || !s.shelf.listed { return }
+    if s.shelf.tree.next_deed(s.sync.docs, s.pages, s.shelf.stuck) is .Some(d) { s.sync.next = .Some(.Shelve { deed: d.clone() }) }
+}
+
+pub fn State.take_folders(mut s: State, far: Option<Vec<FarFolder>>) needs { std.sys.Fs } {
+    s.shelf.old = far.is_none()
+    if far is .Some(list) {
+        s.shelf.listed = true
+        s.shelf.tree.meet(list, s.sync.docs, s.pages)
+        s.save_tree()
+    }
+}
+
+/// Does what was chosen in the menu of a row.
+pub fn State.on_side(mut s: State, act: SideAct, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let menu = std.mem.replace(mut s.shelf.menu, .None)
+    let .Some(found) = move menu else { return }
+    s.unstick()
+    let thing = found.0.clone()
+    match act {
+        .NewPage => {
+            if thing is .Folder { id } { if s.can_leave() { s.add_page(); s.shelf.tree.move_page(s.pages[s.open].file.clone(), id); s.shelf.tree.reveal(id); s.save_tree() } }
+            cmds.focus(page_id())
+        }
+        .NewFolder => { s.ask_shelf(.New { up: if thing is .Folder { id } { id.clone() } else { "" }, thing: .None }, "", mut cmds) }
+        .Name => { if thing is .Folder { id } { if s.shelf.tree.find(id) is .Some(i) { s.ask_shelf(.Name { id: id.clone() }, s.shelf.tree.folders[i].name.clone(), mut cmds) } } }
+        .Move => s.ask_shelf(.Move { thing: thing.clone() }, "", mut cmds)
+        .Drop => {
+            match thing {
+                .Folder { id } => { s.shelf.tree.drop(id); s.save_tree() }
+                .Page { file } => { for i in 0..s.pages.len() { if s.pages[i].file == file { if i == s.open || (s.can_leave() && s.show(i)) { s.drop_page() }; break } } }
+            }
+            cmds.focus(page_id())
+        }
+    }
+}
+
+/// Whoever changes a folder again may have changed what stopped it.
+pub fn State.unstick(mut s: State) { s.shelf.stuck = Set.new(); s.shelf.why = "" }
+
+pub fn State.ask_shelf(mut s: State, move what: Asking, text: str, mut cmds: ui.Cmds<Msg>) {
+    s.menu = .None
+    s.link_open = false
+    s.shelf.asking = .Some(move what)
+    s.shelf.text = text.clone()
+    cmds.focus(shelf_id())
+}
+
+/// The folders that `thing` can go in and that fit the words, each with the folders around it.
+pub fn State.places_for(s: State, thing: Held) -> Vec<(str, str)> {
+    let t = s.shelf.tree
+    let words = lower(s.shelf.text.trim())
+    let out: Vec<(str, str)> = []
+    let here = match thing { .Folder { id } => if t.find(id) is .Some(i) { t.shown(t.folders[i].up) } else { "" }, .Page { file } => t.up_of(file) }
+    if !here.is_empty() && words.is_empty() { out.push(("", "Top level")) }
+    for f in t.folders {
+        if f.gone || f.id == here { continue }
+        if thing is .Folder { id } { if !t.can_go(id, f.id) { continue } }
+        let path = f.name.clone()
+        let at = f.up.clone()
+        for _ in 0..t.folders.len() { let .Some(i) = t.find(at) else { break }; path = "${t.folders[i].name} / $path"; at = t.folders[i].up.clone() }
+        if words.is_empty() || lower(path).contains(words) { out.push((f.id.clone(), move path)) }
+    }
+    out.sort_by { a, b => if a.0.is_empty() != b.0.is_empty() { if a.0.is_empty() { .Less } else { .Greater } } else { lower(a.1).cmp(lower(b.1)) } }
+    out
+}
+
+pub fn State.move_thing(mut s: State, thing: Held, to: str) needs { std.sys.Fs } {
+    match thing {
+        .Folder { id } => s.shelf.tree.move_folder(id, to)
+        .Page { file } => s.shelf.tree.move_page(file, to)
+    }
+    s.shelf.tree.reveal(to)
+    s.save_tree()
+}
+
+/// Return in the panel, or its button: a new folder or a new name.
+pub fn State.save_asked(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    let name = folder_name(s.shelf.text)
+    let what = std.mem.replace(mut s.shelf.asking, .None)
+    if move what is .Some(a) {
+        match a {
+            .New { up, thing } => {
+                if name.is_empty() { s.shelf.asking = .Some(a.clone()); return }
+                let id = "f${std.time.wall_ns() / 1000}"
+                s.shelf.tree.add(id, name, up)
+                s.shelf.tree.reveal(up)
+                if thing is .Some(t) { s.move_thing(t, id) }
+            }
+            .Name { id } => s.shelf.tree.rename(id, name)
+            .Move { thing } => { let all = s.places_for(thing); if all.is_empty() { s.shelf.asking = .Some(a.clone()); return }; s.move_thing(thing, all[0].0) }
+        }
+    }
+    s.save_tree()
+    cmds.focus(page_id())
+}

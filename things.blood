@@ -476,7 +476,7 @@ pub fn tab_set(blocks: [Block], i: u64) -> Vec<u64> {
 
 /// Works out how the blocks look now. `at` is the block with the caret, whose source shows. Answers
 /// what still has to be drawn.
-pub fn dress(mut blocks: Vec<Block>, at: u64, made: Map<str, Drawn>) -> Vec<Wish> {
+pub fn dress(mut blocks: Vec<Block>, at: u64, made: Map<str, Drawn>, quiet: bool = false) -> Vec<Wish> {
     let wishes: Vec<Wish> = []
     let names: Vec<Named> = []
     let works: Vec<Work> = []
@@ -541,6 +541,8 @@ pub fn dress(mut blocks: Vec<Block>, at: u64, made: Map<str, Drawn>) -> Vec<Wish
         }
         let own = i == at
         if blocks[i].is_tab() { blocks[i].shut = !own && !blocks[i].text.is_empty() }
+        // The author can fold one block's code away in the document, and a reader all of it on this Mac.
+        if blocks[i].kind is .R { blocks[i].shut = !own && !blocks[i].text.trim().is_empty() && (quiet || blocks[i].attr("folded") == "true") }
         if blocks[i].kind is .Dash { blocks[i].shut = !own }
         if (blocks[i].kind is .Math || blocks[i].kind is .Diagram) && !blocks[i].text.trim().is_empty() {
             let w = if blocks[i].kind is .Math { Wish { kind: "math", text: drawn_equation(blocks[i].text) } } else { Wish { kind: "mermaid", text: blocks[i].text.clone() } }
