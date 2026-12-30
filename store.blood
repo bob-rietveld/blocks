@@ -13,6 +13,8 @@ pub struct SavedBlock {
     pub px_w: u64 = 0
     pub px_h: u64 = 0
     pub wide: u64 = 0
+    /// Of R code: empty, or what it gave.
+    @std.Json(omit_empty) pub gave: Vec<Outcome> = []
 }
 
 /// Where a page went in Substance, and what was sent.
@@ -33,8 +35,8 @@ pub struct Sent {
 @derive(std.Json)
 pub struct SavedPage { pub version: u64, pub blocks: Vec<SavedBlock>, @std.Json(omit_empty) pub sent: Vec<Sent> = [] }
 
-const NAMES: [str; 13] = ["title", "text", "h1", "h2", "h3", "bullet", "number", "todo", "quote", "code", "divider", "table", "image"]
-const KINDS: [Kind; 13] = [.Title, .Text, .H1, .H2, .H3, .Bullet, .Number, .Todo, .Quote, .Code, .Divider, .Table, .Image]
+const NAMES: [str; 14] = ["title", "text", "h1", "h2", "h3", "bullet", "number", "todo", "quote", "code", "divider", "table", "image", "r"]
+const KINDS: [Kind; 14] = [.Title, .Text, .H1, .H2, .H3, .Bullet, .Number, .Todo, .Quote, .Code, .Divider, .Table, .Image, .R]
 
 priv fn name_of(kind: Kind) -> str {
     for i in 0..KINDS.len { if KINDS[i] == kind { return NAMES[i].clone() } }
@@ -52,7 +54,7 @@ pub fn save_page(blocks: [Block], sent: Sent) -> str {
             else { marks.push(SavedRun { len: 1, mark: m & STYLE, url: b.url_of(m) }) }
             last = m
         }
-        page.blocks.push(SavedBlock { kind: name_of(b.kind), depth: b.depth, done: b.done, text: b.text.clone(), marks: move marks, src: b.src.clone(), px_w: b.px_w, px_h: b.px_h, wide: if b.kind is .Image { b.wide } else { 0 } })
+        page.blocks.push(SavedBlock { kind: name_of(b.kind), depth: b.depth, done: b.done, text: b.text.clone(), marks: move marks, src: b.src.clone(), px_w: b.px_w, px_h: b.px_h, wide: if b.kind is .Image { b.wide } else { 0 }, gave: if b.gave is .Some(g) { [g.clone()] } else { [] } })
     }
     std.json.encode(page)
 }
@@ -78,6 +80,11 @@ pub fn load_all(text: str) -> Option<(Vec<Block>, Sent)> {
             for _ in 0..std.num.min(r.len, b.text.len() - one.marks.len()) { one.marks.push(mark) }
         }
         while one.marks.len() < b.text.len() { one.marks.push(0) }
+        if kind is .R && !b.gave.is_empty() {
+            let g = b.gave[0].clone()
+            g.plots = [p.clone() for p in b.gave[0].plots if is_picture_name(p.src)]
+            one.gave = .Some(move g)
+        }
         if kind is .Table { one = table_of(one.grid()) }
         out.push(move one)
     }

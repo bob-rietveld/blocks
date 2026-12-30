@@ -28,6 +28,8 @@ const COLUMN: f32 = 700.0
 const GUTTER: f32 = 64.0
 const STEP: f32 = 26.0
 const CODE_PAD: f32 = 14.0
+/// Height of the strip over R code, with its button.
+pub const R_HEAD: f32 = 24.0
 pub const CELL_PAD: f32 = 10.0
 const CELL_PAD_Y: f32 = 7.0
 
@@ -55,6 +57,8 @@ pub struct Layout {
     pub spots: Vec<Spot> = []
     pub grids: Vec<Grid> = []
     pub shots: Vec<Shot> = []
+    /// What R blocks gave, each under its code.
+    pub under: Vec<Under> = []
 }
 
 @derive(Copy)
@@ -66,6 +70,7 @@ pub fn Kind.look(k: Kind) -> Look {
         .H1 => Look { size: 27.0, face: ui.FACE_SEMIBOLD, line_h: 35.0, above: 26.0 }
         .H2 => Look { size: 21.0, face: ui.FACE_SEMIBOLD, line_h: 29.0, above: 20.0 }
         .H3 => Look { size: 17.5, face: ui.FACE_SEMIBOLD, line_h: 26.0, above: 14.0 }
+        .R => Look { size: 13.0, face: ui.FACE_MONO, line_h: 20.0, above: 8.0 + CODE_PAD + R_HEAD }
         .Code => Look { size: 13.0, face: ui.FACE_MONO, line_h: 20.0, above: 8.0 + CODE_PAD }
         .Divider => Look { size: 15.5, face: ui.FACE_REGULAR, line_h: 21.0, above: 4.0 }
         .Quote => Look { size: 15.5, face: ui.FACE_REGULAR, line_h: 25.0, above: 8.0 }
@@ -141,7 +146,10 @@ pub fn wrap(b: Block, from: u64, to: u64, room: f32) -> Vec<(u64, u64)> needs { 
     out
 }
 
-pub fn Layout.of(blocks: [Block], page_w: f32) -> Layout needs { Ruler } {
+pub fn Layout.of(blocks: [Block], page_w: f32) -> Layout needs { Ruler } { Layout.after(blocks, page_w, []) }
+
+/// Like `of`. Output that is in `old` already isn't laid out again, since that takes long.
+pub fn Layout.after(blocks: [Block], page_w: f32, old: [Under]) -> Layout needs { Ruler } {
     let w = std.num.max(std.num.min(COLUMN, page_w - GUTTER * 2.0), 120.0)
     let l = Layout { page_w, w, x: std.num.max((page_w - w) / 2.0, GUTTER) }
     let nums = numbers(blocks)
@@ -149,8 +157,8 @@ pub fn Layout.of(blocks: [Block], page_w: f32) -> Layout needs { Ruler } {
     for i in 0..blocks.len {
         let b = blocks[i]
         let look = b.kind.look()
-        let pad = if b.kind.is_list() { STEP * (b.depth + 1).to_f32() } else if b.kind is .Quote { 18.0 } else if b.kind is .Code { CODE_PAD } else { 0.0 }
-        let room = l.w - pad - (if b.kind is .Code { CODE_PAD } else { 0.0 })
+        let pad = if b.kind.is_list() { STEP * (b.depth + 1).to_f32() } else if b.kind is .Quote { 18.0 } else if b.kind.is_code() { CODE_PAD } else { 0.0 }
+        let room = l.w - pad - (if b.kind.is_code() { CODE_PAD } else { 0.0 })
         if i > 0 { y += look.above }
         let first = l.lines.len()
         let top = y
@@ -166,8 +174,17 @@ pub fn Layout.of(blocks: [Block], page_w: f32) -> Layout needs { Ruler } {
                 y += look.line_h
             }
         }
+        let told = b.gave is .Some(g) && !(g.text.is_empty() && g.plots.is_empty())
+        if told && b.gave is .Some(g) {
+            y += CODE_PAD + 8.0
+            let u = lay_outcome(g, l.w, std.num.max(l.w, page_w - l.x - 24.0), old)
+            u.block = i
+            u.top = y
+            y += u.h
+            l.under.push(move u)
+        }
         l.spots.push(Spot { x: l.x + pad, y: top, h: y - top, first, lines: l.lines.len() - first, number: nums[i] })
-        if b.kind is .Code { y += CODE_PAD + 6.0 }
+        if told { y += 10.0 } else if b.kind.is_code() { y += CODE_PAD + 6.0 }
         if b.kind is .Title { y += 12.0 }
         if b.kind is .Table { y += 8.0 }
     }
@@ -244,6 +261,12 @@ priv fn Layout.lay_table(mut l: Layout, b: Block, block: u64, top: f32) -> f32 n
 pub fn Layout.grid_of(l: Layout, block: u64) -> Option<Grid> {
     for g in l.grids { if g.block == block { return .Some(g.clone()) } }
     .None
+}
+
+/// Where the button is that runs the R code of a block.
+pub fn Layout.run_box(l: Layout, block: u64) -> Shot {
+    let spot = l.spots[block]
+    Shot { block, x: l.x + l.w - 70.0, y: spot.y - 12.0 - R_HEAD + 6.0, w: 62.0, h: 20.0 }
 }
 
 pub fn Layout.shot_at(l: Layout, block: u64) -> Option<Shot> {

@@ -1,0 +1,207 @@
+/// The page that the hidden web view shows: it starts webR and runs blocks one after another. What
+/// it reads from a block's code is what Substance reads (`src/lib/rCodeText.ts`).
+namespace blocks
+
+pub const R_PAGE: str = r##"<!doctype html><meta charset=utf-8><title>R</title><script type=module>
+const base = new URL('.', location.href).href;
+const say = (news) => fetch('say', { method: 'POST', body: JSON.stringify(news) });
+const words = (e) => String((e && e.message) || e);
+const quoted = (s) => JSON.stringify(s);
+const rest = (ms) => new Promise((done) => setTimeout(done, ms));
+
+const OPTION = /^#\|\s*([A-Za-z][\w.-]*)\s*:\s*(.*?)\s*$/;
+function optionsOf(code) {
+  const out = {};
+  for (const line of code.split('\n')) {
+    if (!line.trim()) continue;
+    if (!line.startsWith('#|')) break;
+    const m = OPTION.exec(line);
+    if (m) out[m[1]] = m[2].replace(/^(["'])(.*)\1$/, '$2');
+  }
+  return out;
+}
+const isOff = (v) => v === 'false' || v === 'FALSE';
+
+function sizeOf(o) {
+  const px = (inches) => Math.round(Math.min(2000, Math.max(100, inches * 720 / 7)));
+  const number = (key) => (Number(o[key]) > 0 && Number.isFinite(Number(o[key])) ? Number(o[key]) : undefined);
+  const w = number('fig-width'), h = number('fig-height'), asp = number('fig-asp');
+  const width = w ? px(w) : 720;
+  const height = h ? px(h) : asp ? Math.min(2000, Math.max(100, Math.round(width * asp))) : Math.round(width * 480 / 720);
+  return { width, height };
+}
+
+/** Packages the code names: library(x), require(x), requireNamespace("x") and x::y. */
+function packagesOf(code) {
+  const names = new Set();
+  const text = code.replace(/("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|#[^\n]*/g, '$1');
+  const attach = /\b(?:library|require|requireNamespace|loadNamespace)\s*\(\s*(["']?)([A-Za-z][A-Za-z0-9.]*)\1\s*[,)]/g;
+  for (let m = attach.exec(text); m; m = attach.exec(text)) {
+    if (!m[1] && /^[^)\n]*character\.only\s*=\s*T/.test(text.slice(attach.lastIndex))) continue;
+    names.add(m[2]);
+  }
+  const bare = text.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, '""');
+  const space = /(?<![\w.:$@])([A-Za-z][A-Za-z0-9.]*):::?(?=[\w.`])/g;
+  for (let m = space.exec(bare); m; m = space.exec(bare)) names.add(m[1]);
+  if (/\b(?:kable|kbl)\s*\(/.test(bare)) names.add('xml2');
+  return [...names];
+}
+
+/** Leaves out what the code's options ask to hide. Errors always stay. */
+function shown(o, text) {
+  const nothing = isOff(o.include) || isOff(o.output);
+  const hideText = nothing || o.results === 'hide';
+  const hideMessages = nothing || isOff(o.message);
+  const hideWarnings = nothing || isOff(o.warning);
+  let kind = 'message';
+  return text.split('\n').filter((line) => {
+    if (!line.startsWith('! ')) { kind = 'message'; return !hideText; }
+    if (/^! Error\b/.test(line)) kind = 'error';
+    else if (/^! Warning\b/.test(line)) kind = 'warning';
+    return kind === 'error' || (kind === 'warning' ? !hideWarnings : !hideMessages);
+  }).join('\n');
+}
+
+let webR = null, ready = null;
+const folder = 'repo/bin/emscripten/contrib/4.6/';
+const repos = [base + 'repo'];
+
+async function start() {
+  const { WebR } = await import('./webr/webr.mjs');
+  webR = new WebR({ baseUrl: base + 'webr/', interactive: false, channelType: 1 });
+  await webR.init();
+  await webR.evalRVoid(`options(webr_pkg_repos = ${quoted(repos[0])})`);
+  // library() and install.packages() now fetch a missing package.
+  await webR.evalRVoid('webr::shim_install()');
+  // webR's own library() says nothing when a package doesn't exist, and doesn't know character.only.
+  await webR.evalRVoid(`local({
+    fetch <- function(name) {
+      if (is.character(name) && length(name) == 1 && !nzchar(system.file(package = name)))
+        suppressWarnings(suppressMessages(webr::install(name, quiet = TRUE)))
+    }
+    own <- list(
+      library = function(package, ..., character.only = FALSE) {
+        if (missing(package)) return(base::library(...))
+        name <- if (character.only) package else as.character(substitute(package))
+        fetch(name)
+        base::library(name, ..., character.only = TRUE)
+      },
+      require = function(package, ..., character.only = FALSE) {
+        name <- if (character.only) package else as.character(substitute(package))
+        fetch(name)
+        base::require(name, ..., character.only = TRUE)
+      })
+    attach(own, name = "blocks_library", warn.conflicts = FALSE)
+  })`);
+  await webR.evalRVoid(await (await fetch('setup.R')).text());
+}
+
+async function picture(bitmap) {
+  const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+  canvas.getContext('2d').drawImage(bitmap, 0, 0);
+  bitmap.close();
+  const blob = await canvas.convertToBlob({ type: 'image/png' });
+  const address = await new Promise((done, fail) => {
+    const reader = new FileReader();
+    reader.onload = () => done(reader.result);
+    reader.onerror = () => fail(reader.error);
+    reader.readAsDataURL(blob);
+  });
+  return address.slice(address.indexOf(',') + 1);
+}
+
+const lacking = (names) => webR.evalRRaw(`local({
+  x <- c(${names.map(quoted).join(', ')})
+  x[!vapply(x, function(n) nzchar(system.file(package = n)), NA)]
+})`, 'string[]');
+
+/** Has the packages and all they need downloaded side by side. webR would ask for one after another. */
+async function gather(id, names) {
+  let files = [];
+  try {
+    files = await webR.evalRRaw(`local({
+      want <- c(${names.map(quoted).join(', ')})
+      info <- utils::available.packages(contriburl = ${quoted(base + folder.slice(0, -1))})
+      want <- unique(c(want, unlist(tools::package_dependencies(want, info, c("Depends", "Imports"), recursive = TRUE), use.names = FALSE)))
+      want <- want[want %in% rownames(info)]
+      want <- want[!vapply(want, function(n) nzchar(system.file(package = n)), NA)]
+      sprintf("%s_%s.tgz", want, info[want, "Version"])
+    })`, 'string[]');
+  } catch { return; }
+  let done = 0, told = performance.now();
+  const queue = files.slice();
+  // Four at a time: the web view has six lines, and news and work need one each.
+  await Promise.all([1, 2, 3, 4].map(async () => {
+    while (queue.length) {
+      await fetch(folder + queue.shift(), { method: 'HEAD' }).catch(() => {});
+      done++;
+      if (performance.now() - told < 300) continue;
+      told = performance.now();
+      say({ id, state: 'packages', text: `${names.join(', ')} (${done} of ${files.length})` });
+    }
+  }));
+}
+
+/** Installs what the code needs. Answers a sentence when the packages can't be reached. */
+async function install(id, code) {
+  const names = packagesOf(code);
+  if (!names.length) return '';
+  const missing = await lacking(names);
+  if (!missing.length) return '';
+  await say({ id, state: 'packages', text: missing.join(', ') });
+  await gather(id, missing);
+  await webR.installPackages(missing, { repos, quiet: true }).catch(() => {});
+  if (!(await lacking(missing)).length) return '';
+  const index = await fetch(folder + 'PACKAGES.rds', { method: 'HEAD' });
+  return index.status === 502 ? "! Couldn't download packages. Check the internet connection.\n" : '';
+}
+
+async function run(job) {
+  const { id, code, page } = job;
+  const o = optionsOf(code);
+  const out = { id, state: 'done', text: '', failed: false, plots: [], error: '' };
+  let shelter = null, begun = isOff(o.eval);
+  try {
+    if (!isOff(o.eval)) {
+      if (!webR || !ready) await say({ id, state: 'starting', text: '' });
+      ready ??= start();
+      await ready.catch((e) => { ready = null; throw e; });
+      begun = true;
+      const note = await install(id, code);
+      await say({ id, state: 'running', text: '' });
+      shelter = await new webR.Shelter();
+      const env = await shelter.evalR(`get(".blocks_page", envir = as.environment("substance"))(${quoted(page)})`);
+      const got = await shelter.captureR(`get(".substance_run", envir = as.environment("substance"))(${quoted(code)}, environment())`, {
+        env, withAutoprint: true, captureStreams: true, captureConditions: false,
+        captureGraphics: { ...sizeOf(o), bg: 'white' },
+      });
+      const lines = got.output.filter((x) => x.type === 'stdout' || x.type === 'stderr');
+      out.failed = lines.some((x) => x.type === 'stderr' && /^Error\b/.test(String(x.data)));
+      out.text = shown(o, note + lines.map((x) => (x.type === 'stderr' ? '! ' : '') + String(x.data)).join('\n'));
+      const hidden = isOff(o.include) || isOff(o.output) || o['fig-show'] === 'hide';
+      for (const image of got.images) { if (hidden) image.close(); else out.plots.push(await picture(image)); }
+    }
+  } catch (e) {
+    out.error = words(e);
+    if (!begun) {
+      // The window starts this page afresh for the next run.
+      out.broken = true;
+      const there = await fetch('webr/webr.mjs', { method: 'HEAD' }).then((a) => a.status, () => 0);
+      out.error = there === 200 ? `R couldn't start: ${words(e)}` : "R couldn't be downloaded. Check the internet connection and run the block again.";
+    }
+  }
+  await shelter?.purge().catch(() => {});
+  await say(out);
+}
+
+let chain = Promise.resolve();
+for (;;) {
+  try {
+    const answer = await fetch('next');
+    if (answer.status !== 200) continue;
+    const job = await answer.json();
+    chain = chain.then(() => run(job));
+  } catch { await rest(300); }
+}
+</script>
+"##

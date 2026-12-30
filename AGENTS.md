@@ -49,4 +49,21 @@ port on this Mac. Nothing in Substance had to change.
 `BLOCKS_SUBSTANCE_URL=http://127.0.0.1:PORT` replaces Substance with a local stand-in. Then the keychain is left alone and
 curl plays the browser. Never test against a real account without asking its owner.
 
-Not there yet: running R, and bringing documents from Substance back into Blocks.
+Not there yet: bringing documents from Substance back into Blocks.
+
+## R
+
+R blocks are run by webR 0.6.1 (R 4.6), the version Substance uses.
+
+- `engine.blood` is the helper, the same program started as `blocks --r-engine FOLDER`: a hidden WKWebView, and a server on
+  this Mac behind a secret path that hands it webR and packages and keeps them in FOLDER. Jobs go in as lines of JSON, news
+  comes out the same way. The page may only talk to that server, so R code can't go on the web.
+- `rpage.blood` is the page in the web view. It finds the packages that code names, has them and all they need downloaded
+  side by side, and runs the code. `rsetup.blood` is the R that makes tables of results, taken from Substance: keep the two alike.
+- `r.blood` is the worker that starts the helper on the first run, and `rdesk.blood` what the buttons do. Stopping ends the
+  helper: `webR.interrupt()` leaves R stuck for every later job.
+- `output.blood` lays out what the code gave. A table is one line of JSON after the character 29, the way Substance has it.
+- A block keeps its last result in `gave`, with the code that gave it. It counts as new only while that code is the same.
+- macOS puts a web view that isn't on screen to sleep after some seconds, unless `inactiveSchedulingPolicy` is none.
+
+`BLOCKS_R_FOLDER` moves the downloaded files, so that tests don't touch `~/Library/Caches/local.blood.blocks`.

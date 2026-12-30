@@ -1,0 +1,222 @@
+/// The helper that runs R: this same program, started again as `blocks --r-engine FOLDER`. It shows
+/// `R_PAGE` in a web view that nobody sees, because webR (R made for browsers) needs one, and macOS
+/// has one built in. Jobs come in on standard input and news goes out on standard output, one line of
+/// JSON each. The page gets everything from a small server in here, which only this Mac can reach and
+/// which keeps what it downloads in FOLDER.
+namespace blocks
+
+const WEBR: str = "0.6.1"
+/// The list of packages is asked for again after this long, in seconds.
+const LIST_AGE: i64 = 86_400
+/// What the page may do: talk to this server and nothing else, so R code can't send anything away.
+const RULES: str = "default-src 'self' blob: data: 'unsafe-inline' 'unsafe-eval'; connect-src 'self' blob: data:"
+
+@derive(Copy) @repr(transparent) struct Obj { priv raw: u64 }
+@derive(Copy) @repr(C) struct Frame { x: f64, y: f64, w: f64, h: f64 }
+
+/// The few parts of AppKit and WebKit it takes to show a page.
+pub extern service WebKit {
+    @objc_class("NSApplication") priv fn app_class() -> Obj
+    @objc_class("NSString") priv fn text_class() -> Obj
+    @objc_class("NSURL") priv fn url_class() -> Obj
+    @objc_class("NSURLRequest") priv fn request_class() -> Obj
+    @objc_class("WKWebView") priv fn view_class() -> Obj
+    @objc_class("WKWebViewConfiguration") priv fn setup_class() -> Obj
+    @objc_class("WKWebsiteDataStore") priv fn store_class() -> Obj
+    @objc("sharedApplication") priv fn shared(c: Obj) -> Obj
+    @objc("setActivationPolicy:") priv fn set_policy(a: Obj, how: i64) -> bool
+    @objc("run") priv fn run(a: Obj)
+    @objc("stringWithUTF8String:") priv fn text(c: Obj, s: std.ffi.CStr) -> Obj
+    @objc("URLWithString:") priv fn url(c: Obj, s: Obj) -> Option<Obj>
+    @objc("requestWithURL:") priv fn request(c: Obj, u: Obj) -> Obj
+    @objc("new") priv fn make(c: Obj) -> Obj
+    @objc("alloc") priv fn alloc(c: Obj) -> Obj
+    @objc("preferences") priv fn preferences(c: Obj) -> Obj
+    @objc("setInactiveSchedulingPolicy:") priv fn set_schedule(p: Obj, how: i64)
+    @objc("nonPersistentDataStore") priv fn no_store(c: Obj) -> Obj
+    @objc("setWebsiteDataStore:") priv fn set_store(c: Obj, s: Obj)
+    @objc("initWithFrame:configuration:") priv fn view(v: Obj, move f: Frame, c: Obj) -> Obj
+    @objc("loadRequest:") priv fn load(v: Obj, r: Obj) -> Option<Obj>
+}
+
+/// Shows the page at `address` until the program ends.
+priv fn show_page(address: str) needs { WebKit, std.mem.Arena } {
+    let a = WebKit.shared(WebKit.app_class())
+    // Neither in the Dock nor in front.
+    let _ = WebKit.set_policy(a, 2)
+    let c = WebKit.make(WebKit.setup_class())
+    // Without this, macOS halts a page that is on no window after eight seconds.
+    WebKit.set_schedule(WebKit.preferences(c), 2)
+    WebKit.set_store(c, WebKit.no_store(WebKit.store_class()))
+    let v = WebKit.view(WebKit.alloc(WebKit.view_class()), Frame { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, c)
+    let where = std.ffi.CStr.from_str(address) catch { _ => return }
+    let .Some(u) = WebKit.url(WebKit.url_class(), WebKit.text(WebKit.text_class(), where)) else { return }
+    let _ = WebKit.load(v, WebKit.request(WebKit.request_class(), u))
+    WebKit.run(a)
+}
+
+/// Where a file for the page comes from, by its path after the secret: its address, and its place
+/// in the folder. None for anything else.
+pub fn source_of(path: str) -> Option<(str, str)> {
+    for c in path.chars() { if !(c < 128 && is_alnum(c.to_u8()) || c == '.' || c == '_' || c == '-' || c == '/' || c == '+' || c == '~') { return .None } }
+    if path.contains("..") || path.contains("//") || path.ends_with("/") { return .None }
+    if path.starts_with("webr/") { return .Some(("https://webr.r-wasm.org/v$WEBR/${path[5..path.len()]}", "webr-$WEBR/${path[5..path.len()]}")) }
+    if path.starts_with("repo/bin/emscripten/contrib/") { return .Some(("https://repo.r-wasm.org/${path[5..path.len()]}", path.clone())) }
+    .None
+}
+
+priv fn kind_of(path: str) -> str {
+    if path.ends_with(".wasm") { "application/wasm" } else if path.ends_with(".js") || path.ends_with(".mjs") { "text/javascript" } else { "application/octet-stream" }
+}
+
+priv struct Served { status: str, kind: str, body: Vec<u8> }
+
+priv fn plain(status: str) -> Served { Served { status: status.clone(), kind: "text/plain", body: [] } }
+
+/// A file from the folder, or from the internet when it isn't there yet.
+priv fn supply(dir: str, path: str, serial: u64) -> Served needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some((url, place)) = source_of(path) else { return plain("404 Not Found") }
+    let file = "$dir/$place"
+    let there = std.sys.Fs.exists(file) catch { _ => false }
+    let old = false
+    if there && place.contains("/PACKAGES") {
+        let s = std.sys.Fs.stat(file) catch { _ => return plain("500 Internal Server Error") }
+        old = std.time.wall_ns() / 1_000_000_000 - s.modified.ns / 1_000_000_000 > LIST_AGE
+    }
+    if !there || old {
+        let status = download(url, file, serial)
+        // An older list will do when there is no internet.
+        if status != 200 && !there { return plain(if status == 404 || status == 403 { "404 Not Found" } else { "502 Bad Gateway" }) }
+    }
+    let body = std.sys.Fs.read(file) catch { _ => return plain("500 Internal Server Error") }
+    Served { status: "200 OK", kind: kind_of(path), body: move body }
+}
+
+/// Fetches a file and puts it in place once it is whole. Answers the HTTP status, or 0.
+priv fn download(url: str, file: str, serial: u64) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    let parent = std.path.parent(file) catch { _ => return 0 }
+    std.sys.Fs.make_dir_all(parent) catch { _ => return 0 }
+    let part = "$file.part$serial"
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.args = ["-q", "--silent", "--compressed", "--proto", "=https", "--proto-redir", "=https", "--location", "--user-agent", "Blocks (Mac app)", "--connect-timeout", "20", "--max-time", "600", "--output", part.clone(), "--write-out", "%{http_code}", url.clone()]
+    let done = std.sys.Process.run(cmd) catch { _ => { std.sys.Fs.remove(part) catch { _ => {} }; return 0 } }
+    let status = std.num.parse_u64(std.text.from_utf8_slice(done.stdout) catch { _ => "" }) catch { _ => 0 }
+    if status == 200 { std.sys.Fs.rename(part, file) catch { _ => { status = 0 } } }
+    if status != 200 { std.sys.Fs.remove(part) catch { _ => {} } }
+    status
+}
+
+/// Reads one request: its first line and its body.
+priv fn read_request(fd: std.os.Fd) -> Option<(str, Vec<u8>)> needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    let (seen, head, size): (u64, u64, u64) = (0, 0, 0)
+    let first = ""
+    while head == 0 || got.len() < head + size {
+        let n = std.sys.Net.recv_upto(fd, mut got, 262_144) catch { _ => return .None }
+        if n == 0 || got.len() > 100_000_000 { return .None }
+        if head > 0 { continue }
+        let b = got.view_of()
+        for i in seen..b.len {
+            if i < 3 || b[i] != '\n' || b[i - 1] != '\r' || b[i - 2] != '\n' { continue }
+            head = i + 1
+            let lines = (std.text.from_utf8_slice(b[0..i]) catch { _ => return .None }).split("\r\n")
+            first = lines[0].clone()
+            for l in lines { if lower(l).starts_with("content-length:") { size = std.num.parse_u64(l[15..l.len()].trim()) catch { _ => return .None } } }
+            break
+        }
+        seen = b.len
+    }
+    .Some((move first, got.slice_mut(head, head + size).to_vec()))
+}
+
+priv struct Place { dir: str, secret: str }
+
+/// Answers requests one after another. A few of these run side by side.
+priv fn answer_all(listener: std.os.Fd, k: Place, jobs: std.sync.Channel<str>, calls: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    while true {
+        let fd = std.sys.Net.accept(listener) catch { _ => { std.time.sleep(std.time.millis(20)); continue } }
+        let r = plain("400 Bad Request")
+        let bare = false
+        if read_request(fd) is .Some(asked) {
+            let parts = asked.0.split(" ")
+            let serial = calls.fetch_add(1, .Relaxed)
+            if parts.len() >= 2 && parts[1].starts_with("/${k.secret}/") {
+                let path = parts[1][(k.secret.len() + 2)..parts[1].len()].clone()
+                bare = parts[0] == "HEAD"
+                r = match path {
+                    "" => Served { status: "200 OK", kind: "text/html; charset=utf-8", body: std.bytes.of_str(R_PAGE) }
+                    "setup.R" => Served { status: "200 OK", kind: "text/plain; charset=utf-8", body: std.bytes.of_str(R_SETUP) }
+                    "next" => match jobs.recv_timeout(15_000_000_000) {
+                        .Ok(line) => Served { status: "200 OK", kind: "application/json", body: std.bytes.of_str(line) }
+                        .Err(_) => plain("204 No Content")
+                    }
+                    "say" => { tell(asked.1); plain("204 No Content") }
+                    _ => supply(k.dir, path, serial)
+                }
+            } else { r = plain("404 Not Found") }
+        }
+        let head = "HTTP/1.1 ${r.status}\r\nContent-Type: ${r.kind}\r\nContent-Length: ${r.body.len()}\r\nCache-Control: no-store\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Security-Policy: $RULES\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+        std.sys.Net.send(fd, std.bytes.of_str(head)) catch { _ => {} }
+        if !bare && !r.body.is_empty() { std.sys.Net.send(fd, r.body) catch { _ => {} } }
+        std.sys.Net.shutdown_write(fd) catch { _ => {} }
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// Passes news from the page on, as one line.
+priv fn tell(news: [u8]) needs { std.sys.Stdio } {
+    let line = std.bytes.Bytes.new()
+    for b in news { if b != '\n' { line.push_byte(b) } }
+    line.push_byte('\n')
+    std.sys.Stdio.write_out(line.view_of()) catch { _ => {} }
+}
+
+/// Hands jobs to the page, and ends the program when the window's side is gone.
+priv fn read_jobs(jobs: std.sync.Channel<str>) needs { std.sys.Stdio, std.os.Libc } {
+    let rest: Vec<u8> = []
+    let chunk = std.bytes.Bytes.new()
+    while true {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk) catch { _ => 0 }
+        if n == 0 { std.os.exit(0) }
+        for b in chunk.view_of() {
+            if b != '\n' { rest.push(b); continue }
+            let line = std.text.from_utf8_slice(rest) catch { _ => "" }
+            rest.clear()
+            if !line.is_empty() { let _ = jobs.send(move line) }
+        }
+    }
+}
+
+/// Ends the program when the page has stopped asking for work: then it has crashed.
+priv fn watch(calls: std.sync.Atomic<u64>) needs { std.sys.Clock, std.os.Libc } {
+    let (last, quiet): (u64, u64) = (0, 0)
+    while true {
+        std.time.sleep(std.time.seconds(5))
+        let n = calls.load(.Relaxed)
+        quiet = if n == last { quiet + 1 } else { 0 }
+        last = n
+        if quiet >= 9 { std.os.exit(3) }
+    }
+}
+
+/// Runs the helper. It ends when its standard input does.
+pub fn run_engine(dir: str) -> u8 needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks, WebKit } {
+    let bytes = std.sys.Random.bytes(24) catch { _ => return 1 }
+    let k = Place { dir: dir.clone(), secret: std.enc.base64_str(bytes, .UrlNoPad) }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { _ => return 1 }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) catch { _ => return 1 }
+    let jobs = std.sync.Channel.unbounded<str>()
+    let calls = std.sync.Atomic.new(0u64)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..8 { tasks.push_linear(fork { answer_all(listener, k, jobs, calls) }) }
+        tasks.push_linear(fork { read_jobs(jobs) })
+        tasks.push_linear(fork { watch(calls) })
+        provide { std.mem.Arena } { show_page("http://127.0.0.1:$port/${k.secret}/") }
+        tasks.drain_with { move task => task.join_ok() }
+    }
+    std.sync.Channel.release(move jobs)
+    0
+}

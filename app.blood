@@ -8,7 +8,7 @@ pub const ROW: f32 = 32.0
 
 /// What a menu row does.
 @derive(Copy, Eq)
-pub enum Act { Be { kind: Kind }, Ask, Do { task: Task }, Copy, Remove, Table, Picture, Wide { part: u64 } }
+pub enum Act { Be { kind: Kind }, Ask, Do { task: Task }, Copy, Remove, Table, Picture, Wide { part: u64 }, Run, RunAll, RestartR, DropOutput }
 
 pub struct Item { pub label: str, pub symbol: str, pub hint: str, pub act: Act }
 
@@ -121,6 +121,15 @@ pub struct State {
     /// Where the open page went in Substance.
     pub sent: Sent = Sent {}
     pub note: str = ""
+    /// Code that waits for R or runs, what R is busy with, and the number of the next run.
+    pub runs: Vec<Pending> = []
+    pub r_doing: str = ""
+    pub r_next: u64 = 1
+    /// The number of the run that R has.
+    pub r_sent: u64 = 0
+    /// The R block whose button the mouse is on.
+    pub over_run: Option<u64> = .None
+    pub asks: Vec<RAsk> = []
     pub focused: bool = true
     pub lit: bool = true
     pub blink: u64 = 0
@@ -153,6 +162,7 @@ pub fn all_items() -> Vec<Item> {
         Item { label: "To-do list", symbol: "checklist", hint: "[]", act: .Be { kind: .Todo } }
         Item { label: "Quote", symbol: "text.quote", hint: ">", act: .Be { kind: .Quote } }
         Item { label: "Code", symbol: "curlybraces", hint: "```", act: .Be { kind: .Code } }
+        Item { label: "R code", symbol: "R", hint: "```{r}", act: .Be { kind: .R } }
         Item { label: "Table", symbol: "tablecells", hint: "", act: .Table }
         Item { label: "Picture", symbol: "photo", hint: "", act: .Picture }
         Item { label: "Divider", symbol: "minus", hint: "---", act: .Be { kind: .Divider } }
@@ -188,6 +198,12 @@ pub fn State.items(s: State) -> Vec<Item> {
                 let sizes: [(str, u64); 3] = [("Full width", 100), ("Medium", 60), ("Small", 30)]
                 for (label, part) in sizes { out.push(Item { label: label.clone(), symbol: "photo", hint: "", act: .Wide { part } }) }
             }
+            if here is .R {
+                out.push(Item { label: "Run", symbol: "play", hint: "⌘↩", act: .Run })
+                out.push(Item { label: "Run all R on this page", symbol: "forward", hint: "⇧⌘↩", act: .RunAll })
+                out.push(Item { label: "Remove output", symbol: "eraser", hint: "", act: .DropOutput })
+                out.push(Item { label: "Restart R", symbol: "arrow.counterclockwise", hint: "", act: .RestartR })
+            }
             if here.is_solid() { return move out }
             for x in all_items() { if x.act is .Be(kind) && !(kind is .Divider) { out.push(x.clone()) } }
             out
@@ -204,7 +220,8 @@ pub fn State.offered(s: State) -> Vec<Offer> {
 
 pub fn State.layout(mut s: State) needs { Ruler } {
     if s.laid == s.ed.rev + 1 && s.lay.page_w == s.page_w { return }
-    s.lay = Layout.of(s.ed.blocks, s.page_w)
+    let old = std.mem.replace(mut s.lay, Layout {})
+    s.lay = Layout.after(s.ed.blocks, s.page_w, old.under)
     s.laid = s.ed.rev + 1
 }
 
@@ -240,7 +257,7 @@ priv fn State.edited(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Ruler } {
     s.reveal(40.0)
 }
 
-priv fn State.save_soon(mut s: State, mut cmds: ui.Cmds<Msg>) {
+pub fn State.save_soon(mut s: State, mut cmds: ui.Cmds<Msg>) {
     if s.ed.rev != s.saved { cmds.after(std.time.millis(500), .Save { rev: s.ed.rev }) }
 }
 
@@ -259,6 +276,7 @@ pub fn State.show(mut s: State, at: u64) -> bool needs { std.sys.Fs } {
     if at >= s.pages.len() { return false }
     let .Some((blocks, sent)) = read_page(s.dir, s.pages[at].file) else { s.note = "Couldn't open that page"; return false }
     s.ed = Editor.new(move blocks)
+    s.find_runs(s.pages[at].file)
     s.sent = move sent
     s.saved = s.ed.rev
     s.laid = 0
@@ -352,6 +370,10 @@ priv fn State.act(mut s: State, act: Act, mut cmds: ui.Cmds<Msg>) needs { Ruler 
         .Table => s.ed.add_table()
         .Picture => s.jobs.push(.PickPicture)
         .Wide(part) => s.ed.set_wide(part)
+        .Run => s.run_block(s.ed.caret.block, mut cmds)
+        .RunAll => s.run_all(mut cmds)
+        .RestartR => s.restart_r("R was restarted")
+        .DropOutput => { s.ed.drop_output(s.ed.caret.block); s.laid = 0 }
     }
     s.edited(mut cmds)
     if s.ai.phase is .Off { cmds.focus(page_id()) } else { s.ai_shown(mut cmds) }
@@ -490,7 +512,7 @@ priv fn State.paste(mut s: State) needs { ui.WindowHost, ui.desktop.Host, std.sy
 /// Puts text from the clipboard at the caret, as the blocks it stands for.
 pub fn State.take_in(mut s: State, text: str) needs { std.sys.Fs } {
     if text == s.copied { s.ed.insert(s.copied_blocks); return }
-    if s.ed.blocks[s.ed.range().0.block].kind is .Code { s.ed.insert([Block.new(.Text, text.replace("\r\n", "\n"))]); return }
+    if s.ed.blocks[s.ed.range().0.block].kind.is_code() { s.ed.insert([Block.new(.Text, text.replace("\r\n", "\n"))]); return }
     // An address pasted over words makes a link of them.
     let url = if bare_address(text.trim()) == text.trim().len() { web_address(text) } else { "" }
     let (from, to) = s.ed.range()
@@ -560,7 +582,7 @@ priv fn State.copy_out(mut s: State) needs { ui.WindowHost } {
 
 /// Copied blocks as text for other apps: plain when nothing in it is styled, else Markdown.
 pub fn clip_text(picked: [Block]) -> str {
-    let bare = picked.len == 1 && (picked[0].kind is .Text || picked[0].kind is .Title || picked[0].kind is .Code)
+    let bare = picked.len == 1 && (picked[0].kind is .Text || picked[0].kind is .Title || picked[0].kind.is_code())
     if bare { for m in picked[0].marks { if m != 0 { bare = false } } }
     if bare { picked[0].text.clone() } else { to_md(picked) }
 }
@@ -615,6 +637,10 @@ priv fn State.on_down(mut s: State, x: f32, y: f32, clicks: u32, mods: ui.Mods, 
         return
     }
     if s.box_at(x, y) is .Some(block) { s.ed.toggle_done(block); s.edited(mut cmds); return }
+    if s.run_at(x, y) is .Some(block) {
+        if s.ed.blocks[block].job == 0 { s.run_block(block, mut cmds) } else { s.stop_block(block) }
+        return
+    }
     if s.grow_at(x, y) is .Some(found) {
         let (block, how) = found
         let cells = s.ed.blocks[block].cells()
@@ -645,6 +671,7 @@ priv fn State.on_down(mut s: State, x: f32, y: f32, clicks: u32, mods: ui.Mods, 
 priv fn State.on_move(mut s: State, x: f32, y: f32, edge: f32, mut cmds: ui.Cmds<Msg>) needs { Ruler } {
     let block = s.lay.block_at(y)
     s.hover = if y >= s.scroll + BAR && x > s.lay.x - 60.0 && y < s.lay.h + 10.0 { .Some(block) } else { .None }
+    s.over_run = s.run_at(x, y)
     match s.drag {
         .None => {}
         .Text => {
@@ -750,6 +777,8 @@ priv fn State.on_key(mut s: State, key: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cm
     match key {
         .Char(ch) => s.chord(ch, mods, mut cmds)
         .Enter => {
+            if mods.cmd && mods.shift { s.run_all(mut cmds); return }
+            if mods.cmd && s.ed.blocks[s.ed.caret.block].kind is .R { s.run_block(s.ed.caret.block, mut cmds); return }
             if mods.cmd { s.ed.toggle_done(s.ed.caret.block) } else if mods.shift { s.ed.soft_break() } else { s.ed.enter() }
             s.edited(mut cmds)
         }
@@ -795,7 +824,7 @@ priv fn State.on_text(mut s: State, text: str, mut cmds: ui.Cmds<Msg>) needs { R
     s.ed.type_text(text)
     let c = s.ed.caret
     let b = s.ed.blocks[c.block]
-    if text == "/" && !(b.kind is .Code || b.kind is .Title) && (c.at == 1 || b.text.byte(c.at - 2) == ' ') {
+    if text == "/" && !(b.kind.is_code() || b.kind is .Title) && (c.at == 1 || b.text.byte(c.at - 2) == ' ') {
         s.menu = .Slash { from: Pos { block: c.block, at: c.at - 1 } }
     }
     s.edited(mut cmds)
@@ -830,7 +859,7 @@ priv fn State.on_event(mut s: State, ev: ui.InputEvent, mut cmds: ui.Cmds<Msg>) 
 /// The mouse pointer that fits what is under it.
 priv fn State.pointer(s: State, x: f32, y: f32, away: bool) needs { ui.WindowHost } {
     let shape: ui.PointerCursor = if away || s.drag is .Move { .. } { .Default }
-        else if s.handle_at(x, y) is .Some(_) || s.box_at(x, y) is .Some(_) || s.grow_at(x, y) is .Some(_) { .Pointer }
+        else if s.handle_at(x, y) is .Some(_) || s.box_at(x, y) is .Some(_) || s.grow_at(x, y) is .Some(_) || s.run_at(x, y) is .Some(_) { .Pointer }
         else if x > s.lay.x - 6.0 && x < s.lay.x + s.lay.w { .Text } else { .Default }
     let _ = ui.WindowHost.set_cursor(s.window, shape.raw())
 }
@@ -868,7 +897,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler
             cmds.after(std.time.millis(560), .Blink { turn })
         }
         .Listen => {
-            if s.ai.phase is .Writing || s.key_open || s.desk.busy() || !s.jobs.is_empty() { cmds.after(std.time.millis(40), .Listen) }
+            if s.ai.phase is .Writing || s.key_open || s.desk.busy() || !s.jobs.is_empty() || !s.runs.is_empty() || !s.asks.is_empty() { cmds.after(std.time.millis(40), .Listen) }
         }
         .Save(rev) => { if rev == s.ed.rev { s.save() } }
         .Pick(at) => {
@@ -981,18 +1010,24 @@ pub fn State.load_pictures(mut s: State) needs { ui.WindowHost, std.sys.Fs } {
     let gone: Vec<str> = []
     for name in s.shown.keys_view() {
         let used = false
-        for b in s.ed.blocks { if b.kind is .Image && b.src == name { used = true; break } }
+        for b in s.ed.blocks { if b.kind is .Image && b.src == name || b.gave is .Some(g) && g.shows(name) { used = true; break } }
         if !used { gone.push(name.clone()) }
     }
     for name in gone { if s.shown.remove(name) is .Some(id) { if id != 0 { let _ = ui.WindowHost.release_image(s.window, id.to_u64()) } } }
+    let wanted: Vec<str> = []
     for shot in s.lay.shots {
         if shot.block >= s.ed.blocks.len() || shot.y > s.scroll + s.page_h * 2.0 || shot.y + shot.h < s.scroll - s.page_h { continue }
-        let name = s.ed.blocks[shot.block].src.clone()
+        wanted.push(s.ed.blocks[shot.block].src.clone())
+    }
+    for u in s.lay.under {
+        for p in u.plots { if u.top + p.y <= s.scroll + s.page_h * 2.0 && u.top + p.y + p.h >= s.scroll - s.page_h { wanted.push(p.src.clone()) } }
+    }
+    for name in wanted {
         if name.is_empty() || s.shown.contains(name) { continue }
         let id: u32 = 0
         if read_file("${s.dir}/images/$name") is .Some(bytes) {
             if pixels_of(bytes) is .Some(pic) { id = ui.WindowHost.image(s.window, 0, pic.pixels, pic.w.to_u64(), pic.h.to_u64()).to_u32() }
         }
-        s.shown.insert(name, id)
+        s.shown.insert(name.clone(), id)
     }
 }

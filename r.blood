@@ -1,0 +1,150 @@
+/// The window's side of R: starts the helper in `engine.blood`, hands it code and brings back what
+/// the code gave. Runs on a worker of its own.
+namespace blocks
+
+/// The most text of one block's output that is kept, in bytes.
+const MOST_OUTPUT: u64 = 60_000
+
+/// Code to run. Each page has variables of its own.
+pub struct RCall { pub id: u64, pub page: str, pub code: str }
+
+pub enum RAsk {
+    Run { call: RCall }
+    /// Ends R at once, with all its variables. The next run starts it again.
+    Restart
+}
+
+pub enum RNews {
+    /// What R is busy with for a block.
+    Doing { id: u64, what: str }
+    /// `broken` says that R isn't there for a next run.
+    Done { id: u64, text: str, plots: Vec<Vec<u8>>, failed: bool, broken: bool }
+    /// R ended. What was asked up to number `last` won't come.
+    Ended { last: u64, why: str }
+}
+
+/// A line from the helper.
+@derive(std.Json)
+priv struct RLine { id: u64, state: str, text: str = "", failed: bool = false, plots: Vec<str> = [], error: str = "", broken: bool = false }
+
+/// News in a line from the helper, or none when it isn't one.
+pub fn r_news(line: str) -> Option<RNews> {
+    let l: RLine = std.json.decode<RLine>(line) catch { _ => return .None }
+    match l.state {
+        "starting" => .Some(.Doing { id: l.id, what: "Starting R…" })
+        "packages" => .Some(.Doing { id: l.id, what: "Getting ${l.text}…" })
+        "running" => .Some(.Doing { id: l.id, what: "Running…" })
+        "done" => {
+            let plots: Vec<Vec<u8>> = []
+            for p in l.plots { plots.push(std.enc.base64_decode_vec(std.bytes.of_str(p), .Standard) catch { _ => continue }) }
+            let text = if l.error.is_empty() { cut_output(l.text) } else { "! Error: ${l.error}" }
+            .Some(.Done { id: l.id, text: move text, plots: move plots, failed: l.failed || !l.error.is_empty(), broken: l.broken })
+        }
+        _ => .None
+    }
+}
+
+/// Output without empty lines at its end, and no longer than is kept.
+pub fn cut_output(text: str) -> str {
+    let to = text.len()
+    while to > 0 && (text.byte(to - 1) == '\n' || text.byte(to - 1) == ' ') { to -= 1 }
+    if to <= MOST_OUTPUT { return text[0..to].clone() }
+    let end = text.floor_char_boundary(MOST_OUTPUT)
+    while end > 0 && text.byte(end - 1) != '\n' { end -= 1 }
+    // One line that is too long, such as a very large table.
+    if end == 0 { return "! The output is too long to show." }
+    "${text[0..end]}! The rest of the output is too long to show."
+}
+
+/// Starts the helper and serves it until it ends. Answers the last number it was given,
+/// why it ended, which is empty when it was asked to, and a
+/// call for the next helper.
+priv fn serve_r(first: RCall, me: str, dir: str, calls: std.sync.Channel<RAsk>, news: std.sync.Channel<RNews>) -> (u64, str, Option<RCall>) needs { std.sys.Process } {
+    let last = first.id
+    let cmd = std.sys.command(me)
+    cmd.args = ["--r-engine", dir.clone()]
+    let how = std.sys.SpawnOptions.piped()
+    how.stderr = .Null
+    let child = std.sys.spawn_io(cmd, how) catch { _ => return (last, "R couldn't start.", .None) }
+    let ok = true
+    child.write_all("${r_job(first)}\n") catch { _ => { ok = false } }
+    let waiting: u64 = 1
+    let rest: Vec<u8> = []
+    let chunk = std.bytes.Bytes.new()
+    while ok {
+        // Without work there is no news either, so this waits for the next call.
+        let next: Option<RAsk> = if waiting == 0 { (try calls.recv()).ok() } else { calls.try_recv().ok() }
+        if waiting == 0 && next is .None { child.abort(); return (last, "", .None) }
+        if move next is .Some(a) {
+            match move a {
+                .Restart => { child.abort(); return (last, "", .None) }
+                .Run { call } => {
+                    // It may have ended while there was nothing to do.
+                    let gone = child.try_wait() catch { _ => .None }
+                    if waiting == 0 && gone is .Some(_) { child.abort(); return (last, "", .Some(move call)) }
+                    waiting += 1
+                    last = call.id
+                    child.write_all("${r_job(call)}\n") catch { _ => { ok = false } }
+                }
+            }
+            continue
+        }
+        chunk.clear()
+        let ended = false
+        let n = child.read_stdout_within(mut chunk, 40_000_000) catch { e => { ended = !(e.kind is .TimedOut); 1 } }
+        if n == 0 || ended { break }
+        for b in chunk.view_of() {
+            if b != '\n' { rest.push(b); continue }
+            let line = std.text.from_utf8_slice(rest) catch { _ => "" }
+            rest.clear()
+            if r_news(line) is .Some(n) {
+                if n is .Done { .. } { waiting -= std.num.min(waiting, 1) }
+                let broken = n is .Done { broken: b, .. } && b
+                let _ = news.send(n.clone())
+                if broken { child.abort(); return (last, "", .None) }
+            }
+        }
+    }
+    child.abort()
+    (last, "R stopped unexpectedly. Run the block again.", .None)
+}
+
+pub fn r_job(c: RCall) -> str { "{\"id\":${c.id},\"page\":${std.json.encode(c.page)},\"code\":${std.json.encode(c.code)}}" }
+
+priv fn r_worker(me: str, dir: str, calls: std.sync.Channel<RAsk>, news: std.sync.Channel<RNews>) needs { std.sys.Process } {
+    while true {
+        let a = calls.recv() catch { _ => return }
+        let next: Option<RCall> = if a is .Run { call } { .Some(call.clone()) } else { .None }
+        while next is .Some(call) {
+            let (last, why, again) = serve_r(call, me, dir, calls, news)
+            if again is .None { let _ = news.send(.Ended { last, why: move why }) }
+            next = move again
+        }
+    }
+}
+
+/// Where R and its packages are kept.
+pub fn r_folder() -> str needs { std.sys.Env } {
+    let other = std.os.env("BLOCKS_R_FOLDER") catch { _ => "" }
+    if !other.is_empty() { return other }
+    let home = std.os.env("HOME") catch { _ => "/tmp" }
+    "$home/Library/Caches/local.blood.blocks/r"
+}
+
+/// Runs `body` with a worker that runs R.
+@inline
+pub fn with_r(body: |std.sync.Channel<RAsk>, std.sync.Channel<RNews>| -> ()) needs { std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+    let calls = std.sync.Channel.unbounded<RAsk>()
+    let news = std.sync.Channel.unbounded<RNews>()
+    let dir = r_folder()
+    let me = std.sys.Process.self_path() catch { _ => "" }
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        tasks.push_linear(fork { r_worker(me, dir, calls, news) })
+        body(calls, news)
+        std.sync.Channel.close(calls)
+        tasks.drain_with { move task => task.join_ok() }
+    }
+    std.sync.Channel.release(move calls)
+    std.sync.Channel.release(move news)
+}

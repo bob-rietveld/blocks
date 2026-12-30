@@ -1,0 +1,289 @@
+/// What R gave, laid out as it goes under the code: lines of text, tables and plots.
+namespace blocks
+
+/// Starts a line of output that is a table: this and then JSON. `rsetup.blood` writes them.
+pub const TABLE_MARK: u8 = 29
+/// Lines of text that are shown.
+const MOST_LINES: u64 = 300
+const OUT_SIZE: f32 = 12.5
+const OUT_LINE: f32 = 18.0
+const CELL_SIZE: f32 = 13.0
+const CELL_LINE: f32 = 19.0
+const ROW_PAD: f32 = 4.5
+const COL_PAD: f32 = 9.0
+/// The size of R's plots in points, by their pixels.
+const PLOT_SCALE: f32 = 2.0
+
+@derive(Copy, Eq)
+pub enum Tint { Ink, Soft, Faint, Red, Line, Rgb { r: u8, g: u8, b: u8 } }
+
+/// Words at a place in the output.
+@derive(Eq)
+pub struct Bit { pub text: str, pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub size: f32, pub face: u8, pub tint: Tint }
+
+/// A line of a table, or the color behind a cell.
+@derive(Copy, Eq)
+pub struct Bar { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub tint: Tint }
+
+@derive(Eq)
+pub struct PlotAt { pub src: str, pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+/// The output of the block `block`. Places in it count from the left of the text and from `top`.
+@derive(Eq)
+pub struct Under {
+    pub block: u64 = 0
+    pub top: f32 = 0.0
+    pub h: f32 = 0.0
+    pub of: Outcome
+    pub room: (f32, f32)
+    pub bits: Vec<Bit> = []
+    pub bars: Vec<Bar> = []
+    pub plots: Vec<PlotAt> = []
+}
+
+/// Lays out what a block gave, `w` wide; a table may take `most`.
+pub fn lay_outcome(g: Outcome, w: f32, most: f32, old: [Under]) -> Under needs { Ruler } {
+    for u in old { if u.room == (w, most) && u.of == g { return u.clone() } }
+    let u = Under { of: g.clone(), room: (w, most) }
+    let mono = ui.Font.sized(OUT_SIZE, ui.FACE_MONO)
+    let per = std.num.max((w / std.num.max(Ruler.width("0", mono), 1.0)).to_u64(), 10)
+    let y: f32 = 0.0
+    let (shown, left): (u64, u64) = (0, 0)
+    // Lines of an error that aren't its first are red too.
+    let red = false
+    if !g.text.is_empty() {
+        for line in g.text.split("\n") {
+            if line.len() > 0 && line.byte(0) == TABLE_MARK {
+                let json = line[1..line.len()].clone()
+                let table = read_table(json)
+                if table is .Some(t) { y = u.lay_rows(t, y + 4.0, w, most) + 8.0 }
+                continue
+            }
+            let said = line.starts_with("! ")
+            if said { red = line.starts_with("! Error") || (red && !line.starts_with("! Warning")) } else { red = false }
+            let text = if said { line[2..line.len()].clone() } else { line.clone() }
+            let pieces = chop(text, per)
+            for piece in pieces {
+                if shown >= MOST_LINES { left += 1; continue }
+                shown += 1
+                if !piece.is_empty() { u.bits.push(Bit { text: piece.clone(), x: 0.0, y, w, h: OUT_LINE, size: OUT_SIZE, face: ui.FACE_MONO, tint: if red { .Red } else if said { .Soft } else { .Ink } }) }
+                y += OUT_LINE
+            }
+        }
+    }
+    if left > 0 { u.bits.push(Bit { text: "$left more lines", x: 0.0, y, w, h: OUT_LINE, size: OUT_SIZE, face: ui.FACE_REGULAR, tint: .Soft }); y += OUT_LINE }
+    for p in g.plots {
+        if y > 0.0 { y += 6.0 }
+        let (pw, ph) = (std.num.max(p.w, 1).to_f32() / PLOT_SCALE, std.num.max(p.h, 1).to_f32() / PLOT_SCALE)
+        let wide = std.num.min(pw, w)
+        let tall = std.num.max(wide * ph / pw, 1.0)
+        u.plots.push(PlotAt { src: p.src.clone(), x: 0.0, y, w: wide, h: tall })
+        y += tall
+    }
+    u.h = y
+    u
+}
+
+/// A line in pieces of at most `per` characters.
+priv fn chop(line: str, per: u64) -> Vec<str> {
+    let text = line.replace("\t", "    ")
+    let out: Vec<str> = []
+    let (from, at, n): (u64, u64, u64) = (0, 0, 0)
+    while at < text.len() {
+        if n == per { out.push(text[from..at].clone()); from = at; n = 0 }
+        at = std.text.next_grapheme(text, at)
+        n += 1
+    }
+    out.push(text[from..text.len()].clone())
+    out
+}
+
+pub struct OutCell { pub text: str, pub span: u64 = 1, pub deep: u64 = 1, pub align: u8 = 0, pub bold: bool = false, pub italic: bool = false, pub missing: bool = false, pub indent: bool = false, pub back: Option<Tint> = .None, pub ink: Option<Tint> = .None }
+
+pub struct TableRow { pub kind: str = "", pub cells: Vec<OutCell> = [] }
+
+/// A table that R printed. `align` has `l`, `r` or `c` for each column.
+pub struct RTable { pub title: str = "", pub subtitle: str = "", pub align: str = "", pub head: Vec<TableRow> = [], pub rows: Vec<TableRow> = [], pub notes: Vec<str> = [], pub more: str = "" }
+
+/// Reads a table. It comes from code that somebody else may have written, so it is only data.
+pub fn read_table(json: str) -> Option<RTable> {
+    let t: RTable = read_rows_of(json) catch { _ => return .None }
+    if t.align.is_empty() || t.align.len() > 200 { return .None }
+    .Some(move t)
+}
+
+priv fn read_rows_of(json: str) -> RTable fails { std.json.Bad } {
+    let c = std.json.Cursor.new(json)
+    let t = RTable { title: one_line(c.str_or("title", "")?), subtitle: one_line(c.str_or("subtitle", "")?), align: c.field("align")?.as_str()?, more: one_line(c.str_or("more", "")?) }
+    if c.opt_field("head")? is .Some(all) {
+        let head = all
+        while head.next_elem()? is .Some(r) { t.head.push(TableRow { cells: read_cells(r)? }) }
+    }
+    let rows = c.field("rows")?
+    while rows.next_elem()? is .Some(r) { t.rows.push(TableRow { kind: r.str_or("k", "")?, cells: read_cells(r.field("c")?)? }) }
+    if c.opt_field("notes")? is .Some(all) {
+        let notes = all
+        while notes.next_elem()? is .Some(n) { t.notes.push(one_line(n.as_str()?)) }
+    }
+    t
+}
+
+priv fn one_line(s: str) -> str { clean(s).replace("\n", " ") }
+
+priv fn read_cells(row: std.json.Cursor) -> Vec<OutCell> fails { std.json.Bad } {
+    let out: Vec<OutCell> = []
+    let all = row
+    while all.next_elem()? is .Some(c) {
+        if c.kind()? is .Str { out.push(OutCell { text: one_line(c.as_str()?) }); continue }
+        let align: u8 = match c.str_or("a", "")? {
+            "l" => 'l'
+            "r" => 'r'
+            "c" => 'c'
+            _ => 0
+        }
+        out.push(OutCell {
+            text: one_line(c.str_or("t", "")?), span: std.num.clamp(c.u64_or("s", 1)?, 1, 200), deep: std.num.clamp(c.u64_or("r", 1)?, 1, 200), align
+            bold: c.bool_or("b", false)?, italic: c.bool_or("i", false)?, missing: c.bool_or("m", false)?, indent: c.bool_or("n", false)?
+            back: tint_of(c.str_or("bg", "")?), ink: tint_of(c.str_or("fg", "")?)
+        })
+    }
+    out
+}
+
+/// A color such as `#ffcc00`.
+pub fn tint_of(s: str) -> Option<Tint> {
+    if s.len() != 7 || s.byte(0) != '#' { return .None }
+    let all: u32 = 0
+    for i in 1..7 {
+        let c = s.byte(i) | 32
+        let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { return .None }
+        all = all * 16 + d.to_u32()
+    }
+    .Some(.Rgb { r: (all / 65536).to_u8(), g: (all / 256 % 256).to_u8(), b: (all % 256).to_u8() })
+}
+
+/// Where each cell goes: its row, its first column and itself. Cells that go on into the rows below
+/// push others aside.
+priv fn placed(rows: [TableRow], cols: u64) -> Vec<(u64, u64, OutCell)> {
+    let out: Vec<(u64, u64, OutCell)> = []
+    let taken: Vec<u64> = Vec.filled(cols, 0)
+    for r in 0..rows.len {
+        let col: u64 = 0
+        for c in rows[r].cells {
+            while col < cols && taken[col] > r { col += 1 }
+            if col >= cols { break }
+            let one = c.clone()
+            one.span = std.num.min(c.span, cols - col)
+            for k in col..(col + one.span) { taken[k] = r + c.deep }
+            out.push((r, col, move one))
+            col += std.num.min(c.span, cols - col)
+        }
+    }
+    out
+}
+
+/// Shortens `text` until it is at most `room` wide.
+priv fn fit(text: str, font: ui.Font, room: f32) -> (str, f32) needs { Ruler } {
+    let w = Ruler.width(text.clone(), font)
+    if w <= room { return (text.clone(), w) }
+    let (low, high): (u64, u64) = (0, text.len())
+    while low + 1 < high {
+        let mid = text.floor_char_boundary((low + high) / 2)
+        if mid <= low { break }
+        if Ruler.width("${text[0..mid]}…", font) <= room { low = mid } else { high = mid }
+    }
+    let short = "${text[0..low]}…"
+    let wide = Ruler.width(short.clone(), font)
+    (move short, wide)
+}
+
+priv fn face_of(c: OutCell, strong: bool) -> u8 {
+    if c.italic { if strong || c.bold { FACE_BOLD_ITALIC } else { FACE_ITALIC } } else if strong || c.bold { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+}
+
+/// Lays out a table from height `y` on, and answers where it ends.
+priv fn Under.lay_rows(mut u: Under, t: RTable, top: f32, w: f32, most: f32) -> f32 needs { Ruler } {
+    let y = top
+    let cols = t.align.len()
+    if !t.title.is_empty() { u.bits.push(Bit { text: t.title.clone(), x: 0.0, y, w: most, h: 22.0, size: 14.5, face: ui.FACE_SEMIBOLD, tint: .Ink }); y += 22.0 }
+    if !t.subtitle.is_empty() { u.bits.push(Bit { text: t.subtitle.clone(), x: 0.0, y, w: most, h: 20.0, size: CELL_SIZE, face: ui.FACE_REGULAR, tint: .Soft }); y += 20.0 }
+    if y > top { y += 4.0 }
+    let head = placed(t.head, cols)
+    let body = placed(t.rows, cols)
+    // Columns are as wide as their widest cell; cells over several columns come second.
+    let want: Vec<f32> = Vec.filled(cols, 24.0)
+    for (cells, strong) in [(head.view_of(), true), (body.view_of(), false)] {
+        for (r, col, c) in cells {
+            if c.span > 1 || (!strong && t.rows[r].kind == "group") { continue }
+            let font = ui.Font.sized(CELL_SIZE, face_of(c, strong || t.rows[r].kind == "total"))
+            want[col] = std.num.max(want[col], std.num.min(Ruler.width(c.text.clone(), font), 420.0) + COL_PAD * 2.0 + (if c.indent { 14.0 } else { 0.0 }) + 1.0)
+        }
+    }
+    let total: f32 = 0.0
+    for one in want { total += one }
+    if total > most {
+        // The widest columns give up room first.
+        let (low, high): (f32, f32) = (0.0, 440.0)
+        for _ in 0..24 {
+            let mid = (low + high) / 2.0
+            let sum: f32 = 0.0
+            for one in want { sum += std.num.min(one, mid) }
+            if sum > most { high = mid } else { low = mid }
+        }
+        for i in 0..cols { want[i] = std.num.min(want[i], low) }
+        total = most
+    }
+    let xs: Vec<f32> = [0.0]
+    for i in 0..cols { xs.push(xs[i] + want[i]) }
+    let row_h = CELL_LINE + ROW_PAD * 2.0
+    u.bars.push(Bar { x: 0.0, y, w: total, h: 1.0, tint: .Soft })
+    for (cells, strong) in [(head.view_of(), true), (body.view_of(), false)] {
+        let n = if strong { t.head.len() } else { t.rows.len() }
+        if n == 0 { continue }
+        for r in 0..n { if !strong && r > 0 { u.bars.push(Bar { x: 0.0, y: y + row_h * r.to_f32(), w: total, h: 1.0, tint: if t.rows[r].kind == "total" { .Soft } else { .Line } }) } }
+        for (r, col, c) in cells {
+            let kind = if strong { "" } else { t.rows[r].kind }
+            // The name of a group may go on past its own column.
+            let end = if kind == "group" && t.rows[r].cells.len() == 1 { cols } else { col + c.span }
+            let (left, right) = (xs[col], xs[end])
+            let at = y + row_h * r.to_f32()
+            if c.back is .Some(tint) { u.bars.push(Bar { x: left, y: at + 1.0, w: right - left, h: row_h * c.deep.to_f32() - 1.0, tint }) }
+            if c.text.is_empty() { continue }
+            let font = ui.Font.sized(CELL_SIZE, face_of(c, strong || kind == "total" || kind == "group"))
+            let inset = COL_PAD + (if c.indent { 14.0 } else { 0.0 })
+            let (text, wide) = fit(c.text, font, right - left - inset - COL_PAD + 1.0)
+            let side = if c.align != 0 { c.align } else if c.span > 1 && strong { 'c' } else { t.align.byte(col) }
+            let x = if side == 'r' { right - COL_PAD - wide } else if side == 'c' { (left + right - wide) / 2.0 } else { left + inset }
+            if strong && c.span > 1 { u.bars.push(Bar { x: left + COL_PAD, y: at + row_h - 1.0, w: right - left - COL_PAD * 2.0, h: 1.0, tint: .Line }) }
+            u.bits.push(Bit { text: move text, x, y: at + ROW_PAD, w: wide, h: CELL_LINE, size: CELL_SIZE, face: font.face, tint: c.ink ?? (if c.missing { .Faint } else { .Ink }) })
+        }
+        y += row_h * n.to_f32()
+        u.bars.push(Bar { x: 0.0, y, w: total, h: 1.0, tint: .Soft })
+    }
+    let under: Vec<str> = []
+    if !t.more.is_empty() { under.push(t.more.clone()) }
+    for n in t.notes { under.push(n.clone()) }
+    y += 4.0
+    let small = ui.Font.sized(12.0, ui.FACE_REGULAR)
+    for n in under {
+        // Notes are sentences, so they wrap.
+        let b = Block.new(.Text, n)
+        let per = std.num.max((w / std.num.max(Ruler.width(n.clone(), small) / std.num.max(b.text.len(), 1).to_f32(), 1.0)).to_u64(), 10)
+        let pieces = lines_of_words(n, per)
+        for piece in pieces { u.bits.push(Bit { text: piece.clone(), x: 0.0, y, w, h: 17.0, size: 12.0, face: ui.FACE_REGULAR, tint: .Soft }); y += 17.0 }
+    }
+    y
+}
+
+/// `text` in lines of about `per` bytes, broken between words.
+priv fn lines_of_words(text: str, per: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    for word in text.split(" ") {
+        if !line.is_empty() && line.len() + word.len() + 1 > per { out.push(line.clone()); line = "" }
+        if !line.is_empty() { line.push(" ") }
+        line.push(word)
+    }
+    out.push(move line)
+    out
+}

@@ -309,15 +309,35 @@ pub fn file_name(title: str) -> str {
     if name.is_empty() { "untitled.qmd" } else { "$name.qmd" }
 }
 
+/// The files with the plots of a page, each once.
+pub fn plots_of(p: Paper) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in p.gave { for shot in g.plots { if !out.contains(shot.src) { out.push(shot.src.clone()) } } }
+    out
+}
+
+/// `ids` are those of the pictures and then of the plots.
 pub fn document_body(p: Parcel, ids: [str]) -> str {
     let images = ""
     let files = ""
-    for i in 0..ids.len {
+    for i in 0..p.paper.pictures.len() {
         if i > 0 { images.push(","); files.push(",") }
         images.push("[${std.json.encode("images/${p.paper.pictures[i]}")},$i]")
         files.push(std.json.encode(ids[i]))
     }
-    "{\"fileName\":${std.json.encode(file_name(p.paper.title))},\"source\":${std.json.encode(p.paper.source)},\"texts\":[],\"images\":[$images],\"files\":[$files],\"chunks\":[],\"values\":[],\"variants\":[],\"data\":[],\"readersRun\":false,\"documentId\":${if p.doc.is_empty() { "null" } else { std.json.encode(p.doc) }},\"publish\":${p.publish},\"overwrite\":${p.overwrite}}"
+    // The plots come after the pictures, in the order of `plots_of`.
+    let plots = plots_of(p.paper)
+    let chunks = ""
+    for i in 0..plots.len() { if !files.is_empty() { files.push(",") }; files.push(std.json.encode(ids[p.paper.pictures.len() + i])) }
+    for g in p.paper.gave {
+        let own = ""
+        for shot in g.plots {
+            for i in 0..plots.len() { if plots[i] == shot.src { if !own.is_empty() { own.push(",") }; own.push("${p.paper.pictures.len() + i}") } }
+        }
+        if !chunks.is_empty() { chunks.push(",") }
+        chunks.push("{\"code\":${std.json.encode(g.code)},\"output\":${std.json.encode(g.text)},\"plots\":[$own],\"failed\":${g.failed}}")
+    }
+    "{\"fileName\":${std.json.encode(file_name(p.paper.title))},\"source\":${std.json.encode(p.paper.source)},\"texts\":[],\"images\":[$images],\"files\":[$files],\"chunks\":[$chunks],\"values\":[],\"variants\":[],\"data\":[],\"readersRun\":false,\"documentId\":${if p.doc.is_empty() { "null" } else { std.json.encode(p.doc) }},\"publish\":${p.publish},\"overwrite\":${p.overwrite}}"
 }
 
 /// The kind of a picture file by its name, or an empty text when Substance doesn't take it.
@@ -349,8 +369,12 @@ priv fn upload(login: Login, dir: str, name: str) -> str needs { std.sys.Process
     id
 }
 
-/// What identifies the text that was sent.
-pub fn print_of(p: Paper) -> str { std.enc.hex_str(std.crypto.sha256(p.source)) }
+/// What identifies the text that was sent, and what its R gave.
+pub fn print_of(p: Paper) -> str {
+    let all = p.source.clone()
+    for g in p.gave { all.push(std.json.encode(g)) }
+    std.enc.hex_str(std.crypto.sha256(all))
+}
 
 priv fn send(first: Login, p: Parcel, news: std.sync.Channel<Word>) -> Word needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
     let login = renewed(first, false, news)?
@@ -377,6 +401,7 @@ priv fn send(first: Login, p: Parcel, news: std.sync.Channel<Word>) -> Word need
     }
     let ids: Vec<str> = []
     for name in p.paper.pictures { ids.push(upload(login, p.dir, name)?) }
+    for name in plots_of(p.paper) { ids.push(upload(login, p.dir, name)?) }
     let made = fetch("${login.server}/r/documents", login.access, .Text { kind: json.clone(), text: document_body(p, ids) })
     if made.status == 401 { fail .SignedOut }
     if made.status == 0 { fail .Said { why: "The connection was lost while sending. Look in Substance whether the page arrived before you send it again." } }
