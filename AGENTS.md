@@ -58,6 +58,12 @@ R blocks are run by webR 0.6.1 (R 4.6), the version Substance uses.
 - `engine.blood` is the helper, the same program started as `blocks --r-engine FOLDER`: a hidden WKWebView, and a server on
   this Mac behind a secret path that hands it webR and packages and keeps them in FOLDER. Jobs go in as lines of JSON, news
   comes out the same way. The page may only talk to that server, so R code can't go on the web.
+- R starts in a second with its packages loaded, because it starts from a saved session: `session` in FOLDER holds the
+  installed files of packages and R's memory after they were loaded. `rfast.blood` explains how, and goes in front of webR's
+  worker. When a run or a page uses a package that the session lacks, `blocks --r-pack FOLDER PACKAGE...` saves a new one in
+  the background, tries it, and puts it in place for the next start. A session only fits the same program, time zone and
+  language; otherwise R loads packages the slow way and a new session is saved. `session.failed` says why saving went wrong.
+- `State.warm_r` has R started, and packages loaded, as soon as a page with an R block is open.
 - `rpage.blood` is the page in the web view. It finds the packages that code names, has them and all they need downloaded
   side by side, and runs the code. `rsetup.blood` is the R that makes tables of results, taken from Substance: keep the two alike.
 - `r.blood` is the worker that starts the helper on the first run, and `rdesk.blood` what the buttons do. Stopping ends the
@@ -65,5 +71,8 @@ R blocks are run by webR 0.6.1 (R 4.6), the version Substance uses.
 - `output.blood` lays out what the code gave. A table is one line of JSON after the character 29, the way Substance has it.
 - A block keeps its last result in `gave`, with the code that gave it. It counts as new only while that code is the same.
 - macOS puts a web view that isn't on screen to sleep after some seconds, unless `inactiveSchedulingPolicy` is none.
+
+Delete `session` in that folder to measure a first start. When webR gets a new version, check `rfast.blood`: it uses
+functions inside `R.js` (`loadDynamicLibrary`, `getMemory`, `addFunction`) that are nobody's promise.
 
 `BLOCKS_R_FOLDER` moves the downloaded files, so that tests don't touch `~/Library/Caches/local.blood.blocks`.

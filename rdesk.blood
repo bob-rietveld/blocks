@@ -26,6 +26,20 @@ pub fn State.r_status(s: State, b: Block) -> str {
     if b.gave is .Some(g) && g.code != b.text { "Changed since it last ran" } else { "" }
 }
 
+/// Gets R ready before anybody asks for it, once the open page has an R block, and again when its code names
+/// other packages. By the time a block is run, R is there with those packages loaded. While somebody types,
+/// `still` is false, and names that may be half typed are left alone.
+pub fn State.warm_r(mut s: State, still: bool) {
+    if s.open >= s.pages.len() { return }
+    let file = s.pages[s.open].file.clone()
+    if !still && s.r_warm is .Some(w) && w.0 == file { return }
+    let (any, code) = (false, "")
+    for b in s.ed.blocks { if b.kind is .R { any = true; code.push(package_lines(b.text)) } }
+    if !any || s.r_warm is .Some(w) && w.1 == code { return }
+    s.asks.push(.Warm { code: code.clone() })
+    s.r_warm = .Some((move file, move code))
+}
+
 /// Runs the code of a block.
 pub fn State.run_block(mut s: State, block: u64, mut cmds: ui.Cmds<Msg>) {
     let b = s.ed.blocks[block]
@@ -59,6 +73,8 @@ pub fn State.stop_block(mut s: State, block: u64) {
 /// Ends R with everything it was asked to do.
 pub fn State.restart_r(mut s: State, note: str) {
     s.asks.push(.Restart)
+    // A fresh one gets ready at once.
+    s.r_warm = .None
     s.runs.clear()
     s.r_doing = ""
     for b in mut s.ed.blocks { b.job = 0 }
@@ -82,6 +98,7 @@ pub fn State.take_r(mut s: State, move n: RNews, mut cmds: ui.Cmds<Msg>) needs {
             if gone.is_empty() { return }
             s.runs = [p.clone() for p in s.runs if p.id > last]
             s.r_doing = ""
+            s.r_warm = .None
             for b in mut s.ed.blocks { if gone.contains(b.job) { b.job = 0 } }
             if !why.is_empty() { s.note = move why }
             s.hand_over()

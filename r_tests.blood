@@ -27,7 +27,8 @@ test "R blocks survive Markdown, and plain code stays plain" {
 }
 
 test "news from the helper" {
-    assert blocks.r_news("{\"id\":3,\"state\":\"packages\",\"text\":\"tidyr (2 of 9)\"}") is .Some(.Doing { id, what }) && id == 3 && what == "Getting tidyr (2 of 9)…"
+    assert blocks.r_news("{\"id\":3,\"state\":\"packages\",\"text\":\"tidyr (2 of 9)\"}") is .Some(.Doing { id, what }) && id == 3 && what == "Downloading tidyr (2 of 9)…"
+    assert blocks.r_news("{\"id\":3,\"state\":\"loading\",\"text\":\"tidyr\"}") is .Some(.Doing { what, .. }) && what == "Loading tidyr…"
     assert blocks.r_news("{\"id\":3,\"state\":\"done\",\"text\":\"[1] 1\\n\\n\",\"plots\":[\"aGk=\"]}") is .Some(.Done { text, plots, failed, .. }) && text == "[1] 1" && plots.len() == 1 && plots[0].len() == 2 && !failed
     assert blocks.r_news("{\"id\":3,\"state\":\"done\",\"error\":\"no\"}") is .Some(.Done { text, failed, .. }) && text == "! Error: no" && failed
     assert blocks.r_news("garbage") is .None
@@ -111,4 +112,39 @@ test "results are kept with the page, and arrive on the page that asked" {
         s.take_r(.Done { id: late, text: "late", plots: [], failed: false, broken: false }, mut cmds)
         assert s.ed.blocks[1].gave is .Some(g) && g.text == "[1] 2"
     }
+}
+
+test "R gets ready for the packages of a page before a block is run" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("blocks")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let s = blocks.State.start(td.join("pages")?, 0)
+        s.add_page()
+        s.warm_r(true)
+        assert s.asks.is_empty()
+        s.ed.type_text("Page")
+        s.ed.enter()
+        s.ed.type_text("```")
+        s.ed.type_text("{r}")
+        s.warm_r(false)
+        assert s.asks.len() == 1 && s.asks[0] is .Warm { code } && code.is_empty()
+        s.ed.type_text("library(tidyr)")
+        // Only once the typing stops.
+        s.warm_r(false)
+        assert s.asks.len() == 1
+        s.warm_r(true)
+        s.warm_r(true)
+        assert s.asks.len() == 2 && s.asks[1] is .Warm { code } && code == "library(tidyr)\n"
+        s.ed.type_text(" + 1")
+        s.restart_r("")
+        s.warm_r(false)
+        assert s.asks.len() == 4 && s.asks[2] is .Restart && s.asks[3] is .Warm { .. }
+    }
+}
+
+test "lines that name packages, and names that can be packages" {
+    assert blocks.package_lines("x <- 1\nlibrary(dplyr)\n# library(no)\ntidyr::pivot_longer(x)\nlibrary(ti") == "library(dplyr)\ntidyr::pivot_longer(x)\n"
+    assert blocks.is_package("data.table") && blocks.is_package("R6")
+    assert !blocks.is_package("") && !blocks.is_package("--r-engine") && !blocks.is_package("a/b") && !blocks.is_package("é")
+    assert blocks.r_line(.Warm { code: "a\"b" }) == "{\"id\":0,\"warm\":true,\"code\":\"a\\\"b\"}"
 }
