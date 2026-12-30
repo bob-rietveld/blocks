@@ -137,6 +137,8 @@ pub struct State {
     /// Code that waits for R or runs, what R is busy with, and the number of the next run.
     pub runs: Vec<Pending> = []
     pub r_doing: str = ""
+    /// The page and the code that R was last told to get ready for.
+    pub r_warm: Option<(str, str)> = .None
     pub r_next: u64 = 1
     /// The number of the run that R has.
     pub r_sent: u64 = 0
@@ -1003,7 +1005,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler
         .Listen => {
             if s.ai.phase is .Writing || s.key_open || s.desk.busy() || s.sync.busy || s.sync.next.is_some() || !s.jobs.is_empty() || !s.runs.is_empty() || !s.asks.is_empty() { cmds.after(std.time.millis(40), .Listen) }
         }
-        .Save(rev) => { if rev == s.ed.rev { s.save() } }
+        .Save(rev) => { if rev == s.ed.rev { s.save(); s.warm_r(true) } }
         .Pick(at) => {
             let items = s.items()
             if at < items.len() { s.act(items[at].act, mut cmds) }
