@@ -67,12 +67,15 @@ pub fn main() -> u8 {
         let _ = sh.font(FACE_ITALIC, "HelveticaNeue-Italic", 0)
         let _ = sh.font(FACE_BOLD_ITALIC, "HelveticaNeue-BoldItalic", 2)
         let window = sh.host_handle()
+        if (std.os.env("BLOCKS_R_FOLDER") catch { _ => "" }).is_empty() { move_r(old_r_folder(), r_folder()) }
         provide { WindowRuler(window) } {
             with_r { runs, given =>
             with_drawer { wants, drawn =>
             with_substance { todo, words, halt =>
                 with_claude { calls, news, stop =>
                     let s = State.start(folder(), window)
+                    // R is there by the time the first block is run, on any page.
+                    if script.is_empty() && r_was_used(r_folder()) { let _ = runs.send(.Warm { code: "" }) }
                     s.drop_old_plots()
                     s.load_drawn()
                     for face in 0..18 {

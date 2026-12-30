@@ -148,3 +148,28 @@ test "lines that name packages, and names that can be packages" {
     assert !blocks.is_package("") && !blocks.is_package("--r-engine") && !blocks.is_package("a/b") && !blocks.is_package("é")
     assert blocks.r_line(.Warm { code: "a\"b" }) == "{\"id\":0,\"warm\":true,\"code\":\"a\\\"b\"}"
 }
+
+test "R is taken along from where it was kept before" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("blocks")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let old = td.join("Caches/local.blood.blocks/r")?
+        let new = td.join("Application Support/Blocks/R")?
+        blocks.move_r(old, new)
+        assert !std.sys.Fs.exists(new)?
+        assert !blocks.r_was_used(new)
+        std.sys.Fs.make_dir_all("$old/repo")?
+        std.sys.write_text("$old/session", "s")?
+        blocks.move_r(old, new)
+        assert !std.sys.Fs.exists(old)?
+        assert std.sys.Fs.read_text("$new/session")? == "s"
+        assert std.sys.Fs.exists("$new/repo")?
+        assert blocks.r_was_used(new)
+        // What is at the new place stays, even when the old place fills again.
+        std.sys.Fs.make_dir_all(old)?
+        std.sys.write_text("$old/session", "older")?
+        blocks.move_r(old, new)
+        assert std.sys.Fs.read_text("$new/session")? == "s"
+        assert std.sys.Fs.exists(old)?
+    }
+}

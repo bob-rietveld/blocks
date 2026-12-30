@@ -103,4 +103,4 @@ R blocks are run by webR 0.6.1 (R 4.6), the version Substance uses.
 Delete `session` in that folder to measure a first start. When webR gets a new version, check `rfast.blood`: it uses
 functions inside `R.js` (`loadDynamicLibrary`, `getMemory`, `addFunction`) that are nobody's promise.
 
-`BLOCKS_R_FOLDER` moves the downloaded files, so that tests don't touch `~/Library/Caches/local.blood.blocks`.
+`BLOCKS_R_FOLDER` moves the downloaded files, so that tests don't touch `~/Library/Application Support/Blocks/R`.
