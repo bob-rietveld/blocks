@@ -8,7 +8,8 @@ final="Blocks.app"
 work="$(mktemp -d ./.build.XXXXXX)"
 trap 'rm -rf "$work"' EXIT
 app="$work/$final"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp icon.icns "$app/Contents/Resources/icon.icns"
 blood build blocks.main -o "$app/Contents/MacOS/blocks"
 cat > "$app/Contents/Info.plist" <<'P'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -18,9 +19,10 @@ cat > "$app/Contents/Info.plist" <<'P'
 <key>CFBundleDisplayName</key><string>Blocks</string>
 <key>CFBundleIdentifier</key><string>local.blood.blocks</string>
 <key>CFBundleExecutable</key><string>blocks</string>
+<key>CFBundleIconFile</key><string>icon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.3.0</string>
-<key>CFBundleVersion</key><string>3</string>
+<key>CFBundleShortVersionString</key><string>0.3.1</string>
+<key>CFBundleVersion</key><string>4</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
