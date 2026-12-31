@@ -168,19 +168,23 @@ pub fn Reply.finish(r: Reply, run: u64) -> News {
     .Done { run, cut_off: r.stop == "max_tokens" }
 }
 
-/// The key saved in the keychain. For tests, BLOCKS_TEST_URL and BLOCKS_TEST_KEY replace the service and the key together.
-pub fn access() -> Option<(str, str)> needs { ui.desktop.CredentialHost, std.sys.Env } {
+/// The key saved in the keychain. It is read once and then kept in `held` while Blocks is open, because macOS can ask
+/// for the password at every read. For tests, BLOCKS_TEST_URL and BLOCKS_TEST_KEY replace the service and the key together.
+pub fn access(mut held: str) -> Option<(str, str)> needs { ui.desktop.CredentialHost, std.sys.Env } {
     let url = std.os.env("BLOCKS_TEST_URL") catch { _ => "" }
     if !url.is_empty() { return .Some((move url, std.os.env("BLOCKS_TEST_KEY") catch { _ => "" })) }
-    let raw = ui.desktop.CredentialHost.get(KEYCHAIN, ACCOUNT) catch { _ => return .None }
-    let key = std.text.from_utf8(raw) catch { _ => return .None }
-    .Some((API.clone(), move key))
+    if held.is_empty() {
+        let raw = ui.desktop.CredentialHost.get(KEYCHAIN, ACCOUNT) catch { _ => return .None }
+        held = std.text.from_utf8(raw) catch { _ => return .None }
+    }
+    .Some((API.clone(), held.clone()))
 }
 
-/// Saves the key in the keychain. Answers whether that worked.
-pub fn save_key(key: str) -> bool needs { ui.desktop.CredentialHost } {
+/// Saves the key in the keychain and in `held`. Answers whether that worked.
+pub fn save_key(key: str, mut held: str) -> bool needs { ui.desktop.CredentialHost } {
     let ok = true
     ui.desktop.CredentialHost.set(KEYCHAIN, ACCOUNT, key) catch { _ => { ok = false } }
+    if ok { held = key.clone() }
     ok
 }
 

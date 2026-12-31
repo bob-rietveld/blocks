@@ -37,7 +37,7 @@ pub struct Desk {
     pub asked: i64 = 0
     /// The print of the page as it is now.
     pub print: str = ""
-    /// The sign-in in a test, which leaves the keychain alone.
+    /// The sign-in while Blocks is open: see `login_to`. In a test it is only here, and the keychain is left alone.
     pub login: Option<Login> = .None
     /// The address of the service.
     pub server: str = ""
@@ -134,11 +134,20 @@ priv fn State.send_page(mut s: State, overwrite: bool, fresh: bool) needs { std.
     s.jobs.push(.Desk { want: .Send { overwrite, fresh } })
 }
 
+/// The sign-in to `server`. The keychain is read once and the sign-in is kept while Blocks is open, because macOS can
+/// ask for the password at every read.
+pub fn State.login_to(mut s: State, server: str) -> Option<Login> needs { ui.desktop.CredentialHost } {
+    if s.desk.login is .Some(l) && l.server == server { return .Some(l.clone()) }
+    if is_trial(server) { return .None }
+    s.desk.login = kept_login(server)
+    s.desk.login.clone()
+}
+
 /// Does what needs the keychain, and hands the rest to the worker.
 pub fn State.do_want(mut s: State, want: Want, todo: std.sync.Channel<Errand>) needs { std.sys.Env, ui.desktop.CredentialHost } {
     let server = s.server()
     let trial = is_trial(server)
-    let login = if trial { s.desk.login.clone() } else { kept_login(server) }
+    let login = s.login_to(server)
     s.desk.server = server.clone()
     match want {
         .Look => { s.desk.connected = login.is_some() }
@@ -149,7 +158,8 @@ pub fn State.do_want(mut s: State, want: Want, todo: std.sync.Channel<Errand>) n
         }
         .Connect => { let _ = todo.send(.Connect { server: move server }) }
         .Leave => {
-            if trial { s.desk.login = .None } else { forget_login(server) }
+            s.desk.login = .None
+            if !trial { forget_login(server) }
             s.desk.connected = false
             if move login is .Some(l) { let _ = todo.send(.Leave { login: move l }) }
         }
@@ -167,7 +177,7 @@ pub fn State.do_chores(mut s: State, todo: std.sync.Channel<Errand>) needs { std
     // One thing at a time: a sign-in that is renewed twice at once ends.
     if s.desk.step is .Sending && s.sync.next is .Some(c) && c is .List { return }
     let server = s.server()
-    let login = if is_trial(server) { s.desk.login.clone() } else { kept_login(server) }
+    let login = s.login_to(server)
     let next = std.mem.replace(mut s.sync.next, .None)
     let .Some(l) = move login else { s.desk.connected = false; return }
     if move next is .Some(c) { s.sync.busy = true; let _ = todo.send(.Do { login: move l, chore: move c }) }
@@ -187,8 +197,8 @@ pub fn State.take_word(mut s: State, move w: Word, mut cmds: ui.Cmds<Msg>) needs
             }
         }
         .Login { login } => {
-            if is_trial(login.server) { s.desk.login = .Some(move login) }
-            else if !keep_login(login) { s.desk.note = "The keychain didn't take the sign-in, so you'll have to connect again next time." }
+            if !is_trial(login.server) && !keep_login(login) { s.desk.note = "The keychain didn't take the sign-in, so you'll have to connect again next time." }
+            s.desk.login = .Some(move login)
         }
         .Connected => {
             s.desk.connected = true
@@ -212,6 +222,7 @@ pub fn State.take_word(mut s: State, move w: Word, mut cmds: ui.Cmds<Msg>) needs
             if s.sync.base is .Some(b) && b.doc.is_empty() { s.sync.base = .None }
             s.desk.step = .Ready
             s.desk.connected = false
+            s.desk.login = .None
             s.desk.note = "Your sign-in to Substance has ended. Connect again to go on."
         }
         .Conflict => { s.desk.step = .Conflict }

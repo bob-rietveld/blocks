@@ -203,6 +203,8 @@ pub struct State {
     pub front: Front = Front {}
     pub help: Help = Help {}
     pub voice: Voice = Voice {}
+    /// The Claude key while Blocks is open: see `access`.
+    pub held_key: str = ""
     /// The logo on the graphics card; 0 when it isn't there.
     pub logo: u32 = 0
     /// Pictures of equations and diagrams that have to be made.
@@ -642,6 +644,8 @@ pub fn State.hear(mut s: State, move n: News, mut cmds: ui.Cmds<Msg>) {
             if s.ai.first.is_empty() { s.fail(why) } else { s.first_again() }
         }
         .NeedKey { run, why } => {
+            // A key that was refused is read again next time.
+            s.held_key = ""
             if run != s.ai.run || !(s.ai.phase is .Writing) { return }
             s.key_open = true
             s.key_note = why.clone()
