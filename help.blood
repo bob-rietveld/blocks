@@ -368,9 +368,12 @@ pub fn State.take_help(mut s: State, move n: HelpNews, mut cmds: ui.Cmds<Msg>) n
             }
             s.help.rounds += 1
             s.help.given = []
+            // What was meant for a page that didn't open would end up on the one before it.
+            let astray = false
             for u in uses {
                 s.help.doing = doing_words(u.name)
-                let g = if !u.ok { Given { id: u.id.clone(), said: "The input wasn't JSON. Try again.", ok: false } } else if s.help.rounds > HELP_ROUNDS { Given { id: u.id.clone(), said: "No more tools for this question. Answer with what you have.", ok: false } } else { s.use_tool(u, mut cmds) }
+                let g = if !u.ok { Given { id: u.id.clone(), said: "The input wasn't JSON. Try again.", ok: false } } else if s.help.rounds > HELP_ROUNDS { Given { id: u.id.clone(), said: "No more tools for this question. Answer with what you have.", ok: false } } else { if astray && on_open_page(u.name) { Given { id: u.id.clone(), said: "Not done: the page that this was meant for isn't open. Look at the answers of the tools before this one.", ok: false } } else { s.use_tool(u, mut cmds) } }
+                if g.astray(u.name) { astray = true }
                 s.help.given.push(move g)
             }
             s.settle_help()

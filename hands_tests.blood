@@ -80,3 +80,18 @@ test "a picture goes to Claude as one" {
     let c = std.json.Cursor.new(g.json())
     assert c.field("content")?.index(0)?.field("source")?.str_or("media_type", "")? == "image/png"
 }
+
+test "work for a page that didn't open doesn't land on another one" {
+    assert (blocks.Given { id: "a", said: "", ok: false }).astray("make_page")
+    assert (blocks.Given { id: "a", said: "", wait: .Document { id: "d" } }).astray("substance")
+    assert !(blocks.Given { id: "a", said: "" }).astray("make_page") && !(blocks.Given { id: "a", said: "", ok: false }).astray("run_code")
+    assert blocks.on_open_page("edit_page") && !blocks.on_open_page("list_pages")
+}
+
+test "only a path that was written whole counts as named" {
+    let said = "Import ~/Docs/notes.md, and look in /tmp/data/. Then https://a.org/x.csv"
+    for p in ["~/Docs/notes.md", "/tmp/data", "https://a.org/x.csv"] { assert blocks.is_named(said, p) }
+    for p in ["~/Docs", "/Docs/notes.md", "/tmp", "https://a.org", "", "/"] { assert !blocks.is_named(said, p) }
+    assert blocks.is_named("“/tmp/é.csv” of", "/tmp/é.csv") && !blocks.is_named("/tmp/café.csv", "/tmp/caf")
+    assert blocks.is_named("“/tmp/é.csv” of \"/tmp/b c.csv\"", "/tmp/b c.csv")
+}

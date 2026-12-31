@@ -38,9 +38,19 @@ Blocks is the companion of Substance on the Mac: write in blocks, run R, and pub
 - R doesn't have to be installed. The first run downloads it, and packages come when `library()` asks for them; with the tidyverse that is about 100 MB. After that it works without internet.
 - R can't go on the web, and reads only the data files of the page. Interactive charts, maps and Shiny apps don't run in Blocks; they do in Substance.
 
+## The design of plots and diagrams
+
+- A document of Substance has the design that was chosen there, under Settings or in its own design panel. Plots and diagrams in Blocks follow it: colours, letters, grid lines and the size of the text.
+- Pages that are only on this Mac follow the design of the person's publication, or what they choose in Blocks: **Settings**, "Plots and diagrams…".
+- Diagrams follow at once, and plots when their code runs again. In code, leave themes, fonts and colours out.
+
 ## Claude
 
-- Cmd+J asks Claude to write or change text on the page. You see the answer first, and choose whether to keep it.
+- Cmd+J asks Claude to write or change text on the page. You see the answer first, and choose whether to keep it. R code that you keep runs at once.
+- It knows the page, the names and columns of its data files, its references and labels, its design, and what the person told the AI in the settings of Substance. It can write everything a page can have: R code, captions, references, citations, equations, diagrams, notes, tabs, columns and controls. What it writes is checked first; when a label, citation or data file doesn't exist, Claude mends it by itself.
+- With the caret in R code that gave an error, Cmd+J offers **Fix this code**.
+- This chat can do what a person can do in the app: read and change the open page, make, move and delete pages and folders, import documents, add data files and pictures, run R code and look at the plots, choose the design, open documents of Substance, export and print. Cmd+Z takes back what it changed on a page. It can't send or publish: the person presses that button.
+- To let this chat use a file, write its path in the question, or say "import a document" or "add a data file" and choose it in the window. It opens no other files.
 - Claude and this chat need the person's own Claude API key: **Settings**, "Claude API key…". It is kept in the Mac's keychain. Anthropic bills its use to that key.
 
 ## Speaking
@@ -61,4 +71,4 @@ Blocks is the companion of Substance on the Mac: write in blocks, run R, and pub
 
 ## Settings
 
-At the bottom left, or Cmd+,: the Claude key, speaking, the connection with Substance, light or dark, and which server is used. The dev server is for trying new things.
+At the bottom left, or Cmd+,: the Claude key, speaking, the connection with Substance, light or dark, the design of plots and diagrams, and which server is used. The dev server is for trying new things.

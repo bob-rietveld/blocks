@@ -18,6 +18,8 @@ pub enum Wait {
     Files { file: str, keys: Vec<u64> }
     Document { id: str }
     Documents
+    /// A picture that is still being made, of a block with this id.
+    Picture { block: str }
 }
 
 /// What a tool answered, or will.
@@ -222,10 +224,38 @@ pub fn gave_words(blocks: [Block], ids: [str]) -> str {
 
 // --- Doing it -----------------------------------------------------------------------
 
+/// Whether a word is over at a place in a text.
+priv fn ends_there(text: str, at: u64) -> bool {
+    if at >= text.len() { return true }
+    for mark in [" ", "\n", "\t", ",", ";", ":", "!", "?", ")", "\"", "'", ">", "`", "”", "’", "»"] {
+        if at + mark.len() > text.len() { continue }
+        let same = true
+        for i in 0..mark.len() { if text.byte(at + i) != mark.byte(i) { same = false } }
+        if same { return true }
+    }
+    false
+}
+
+/// Whether a path or an address stands in a text, whole: a folder above a file that was named isn't named.
+pub fn is_named(text: str, words: str) -> bool {
+    if words.trim().len() < 2 { return false }
+    let from: u64 = 0
+    while true {
+        let at = text.find_from(words, from) catch { _ => return false }
+        let end = at + words.len()
+        if end < text.len() && text.byte(end) == '/' && !words.ends_with("/") { end += 1 }
+        if end < text.len() && text.byte(end) == '.' { end += 1 }
+        let before = at == 0 || !(is_alnum(text.byte(at - 1)) || text.byte(at - 1) == '/' || text.byte(at - 1) == '.' || text.byte(at - 1) == '~')
+        if before && ends_there(text, end) { return true }
+        from = at + 1
+        while from < text.len() && !text.is_char_boundary(from) { from += 1 }
+    }
+    false
+}
+
 /// Whether the person wrote this in the chat.
 priv fn State.person_said(s: State, words: str) -> bool {
-    if words.trim().len() < 2 { return false }
-    for t in s.help.turns { if t.mine && t.text.contains(words) { return true } }
+    for t in s.help.turns { if t.mine && is_named(t.text, words) { return true } }
     false
 }
 
@@ -235,7 +265,8 @@ priv fn State.files_at(s: State, path: str, kinds: [str]) -> Result<Vec<str>, st
     let t = path.trim().clone()
     while t.len() > 1 && t.ends_with("/") { t = t[0..(t.len() - 1)].clone() }
     let short = if !home.is_empty() && t.starts_with("$home/") { "~${t[home.len()..t.len()]}" } else { t.clone() }
-    if !s.person_said(t) && !s.person_said(short) { return .Err("The person didn't write that path in the chat, so it can't be used. Leave the path out, and they choose in a window.") }
+    let long = if !home.is_empty() && t.starts_with("~/") { "$home${t[1..t.len()]}" } else { t.clone() }
+    if !s.person_said(t) && !s.person_said(short) && !s.person_said(long) { return .Err("The person didn't write that path in the chat, so it can't be used. Leave the path out, and they choose in a window.") }
     let full = if t.starts_with("~/") { "$home${t[1..t.len()]}" } else { t }
     if !full.starts_with("/") || full.contains("/../") || full.ends_with("/..") { return .Err("That isn't a whole path. Leave it out, and the person chooses in a window.") }
     let st = std.sys.Fs.stat(full) catch { _ => return .Err("There is nothing at that path, or Blocks may not read it. Leave it out, and the person chooses in a window.") }
@@ -320,6 +351,8 @@ priv fn wrong_words(wrong: [str]) -> str { let l: Vec<str> = ["- $w" for w in wr
 
 priv fn State.edit_page(mut s: State, u: Use, mut cmds: ui.Cmds<Msg>) -> Given needs { Ruler, std.sys.Clock } {
     if s.is_covered() { return no(u.id, COVERED) }
+    // Also for what goes at the top or the end: it must be the page that Claude thinks it is.
+    if !s.is_open(s.help.parts_of) { return no(u.id, "Call read_page first: the page that is open now is another one than you read. Nothing was changed.") }
     let swaps: Vec<Swap> = []
     let last = s.help.parts.len().to_i64()
     for c in list_in(u.input, "changes") {
@@ -368,7 +401,7 @@ priv fn State.edit_page(mut s: State, u: Use, mut cmds: ui.Cmds<Msg>) -> Given n
     s.run_fresh(u.id, said, fresh, mut cmds)
 }
 
-priv fn State.make_a_page(mut s: State, u: Use, mut cmds: ui.Cmds<Msg>) -> Given needs { Ruler, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+priv fn State.make_a_page(mut s: State, u: Use, mut cmds: ui.Cmds<Msg>) -> Given needs { Ruler, std.sys.Fs, std.sys.Clock } {
     let (title, text, folder) = (folder_name(attr_in(u.input, "title")), attr_in(u.input, "text"), attr_in(u.input, "folder"))
     if s.is_covered() { return no(u.id, COVERED) }
     if !folder.is_empty() && !s.has_folder(folder) { return no(u.id, "There is no folder with that id. Call list_pages.") }
@@ -392,6 +425,9 @@ priv fn State.make_a_page(mut s: State, u: Use, mut cmds: ui.Cmds<Msg>) -> Given
     }
     s.save()
     s.layout()
+    let (_, parts) = numbered(s.ed.blocks)
+    s.help.parts = move parts
+    s.help.parts_of = s.pages[s.open].file.clone()
     s.run_fresh(u.id, "Made and opened, with the id ${s.pages[s.open].file}.", fresh, mut cmds)
 }
 
@@ -605,19 +641,30 @@ priv fn State.run_code(mut s: State, u: Use, mut cmds: ui.Cmds<Msg>) -> Given ne
     s.wait_runs(u.id, "The code ran.", ids)
 }
 
-priv fn State.look_at(s: State, u: Use) -> Given needs { std.sys.Fs } {
+priv fn State.look_at(s: State, u: Use) -> Given needs { std.sys.Fs, std.sys.Clock } {
     let n = whole_in(u.input, "part", 0)
     let (from, to) = match s.found_parts(n, n) { .Ok(r) => r, .Err(why) => return no(u.id, why) }
     for i in from..to {
         let b = s.ed.blocks[i]
-        let src = if b.kind is .R { if b.gave is .Some(g) && !g.plots.is_empty() { g.plots[g.plots.len() - 1].src.clone() } else { "" } } else { b.src.clone() }
-        if src.is_empty() || !is_picture_name(src) { continue }
-        let kind = if src.ends_with(".png") { "png" } else if src.ends_with(".jpg") { "jpeg" } else if src.ends_with(".gif") { "gif" } else if src.ends_with(".webp") { "webp" } else { return no(u.id, "This kind of picture can't be looked at.") }
-        let .Some(bytes) = read_file("${s.dir}/images/$src") else { return no(u.id, "The picture isn't on this Mac.") }
-        if bytes.len() > 3_500_000 { return no(u.id, "The picture is too large to look at.") }
-        return Given { id: u.id.clone(), said: "This is how it looks on the page.", pic: std.enc.base64_str(bytes, .Standard), mime: "image/$kind" }
+        if shown_file(b).is_empty() && (b.job != 0 || (b.kind is .Diagram || b.kind is .Math) && b.lead.is_empty()) { return Given { id: u.id.clone(), said: "", wait: .Picture { block: b.id.clone() }, since: std.time.wall_ns() / 1_000_000 } }
+        if !shown_file(b).is_empty() || b.kind is .Diagram || b.kind is .Math { return s.picture_of(u.id, b) }
     }
     no(u.id, "There is no picture in that part, or its code hasn't run yet.")
+}
+
+/// The file of the picture that a block shows.
+priv fn shown_file(b: Block) -> str {
+    let src = if b.kind is .R { if b.gave is .Some(g) && !g.plots.is_empty() { g.plots[g.plots.len() - 1].src.clone() } else { "" } } else { b.src.clone() }
+    if is_picture_name(src) { src } else { "" }
+}
+
+priv fn State.picture_of(s: State, id: str, b: Block) -> Given needs { std.sys.Fs } {
+    let src = shown_file(b)
+    if src.is_empty() { return no(id, if b.lead.is_empty() { "There is no picture." } else { b.lead.clone() }) }
+    let kind = if src.ends_with(".png") { "png" } else if src.ends_with(".jpg") { "jpeg" } else if src.ends_with(".gif") { "gif" } else if src.ends_with(".webp") { "webp" } else { return no(id, "This kind of picture can't be looked at.") }
+    let .Some(bytes) = read_file("${s.dir}/images/$src") else { return no(id, "The picture isn't on this Mac.") }
+    if bytes.len() > 3_500_000 { return no(id, "The picture is too large to look at.") }
+    Given { id: id.clone(), said: "This is how it looks on the page.", pic: std.enc.base64_str(bytes, .Standard), mime: "image/$kind" }
 }
 
 priv fn State.choose_design(mut s: State, u: Use) -> Given needs { std.sys.Fs } {
@@ -676,6 +723,12 @@ priv fn State.show_thing(mut s: State, u: Use, mut cmds: ui.Cmds<Msg>) -> Given 
     cmds.send(move msg)
     yes(u.id, match what { "publish" => "The panel is open. The person takes it from there.", "export_web" | "export_markdown" => "A window opens in which the person chooses where the file goes.", "print" => "The browser opens with its print window.", "voice" => "The panel is open. The person turns it on there.", _ => "Done." })
 }
+
+/// Whether a tool works on the page that is open.
+pub fn on_open_page(name: str) -> bool { is_among(["edit_page", "add_data", "change_data", "add_picture", "run_code", "undo", "look_at"], name) }
+
+/// Whether a tool was to open another page and didn't, or not yet.
+pub fn Given.astray(g: Given, name: str) -> bool { is_among(["make_page", "open_page", "import_documents", "substance"], name) && (!g.ok || g.wait is .Document { .. }) }
 
 /// Does what Claude asked for.
 pub fn State.use_tool(mut s: State, u: Use, mut cmds: ui.Cmds<Msg>) -> Given needs { Ruler, ui.desktop.Host, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
@@ -759,6 +812,14 @@ pub fn State.came_back(s: State, g: Given, now: i64) -> Option<Given> needs { st
             let list = "The data files of the page are now:\n${data_words(s.data.list.shown())}"
             if left { return .Some(yes(g.id, "It is still coming in, and shows under Data once it is there. $list")) }
             .Some(Given { id: g.id.clone(), said: if why.is_empty() { list } else { "$why $list" }, ok: why.is_empty() || s.data.list.shown().len() > 0 })
+        }
+        .Picture { block } => {
+            for b in s.ed.blocks {
+                if b.id != block { continue }
+                if shown_file(b).is_empty() && !late && (b.job != 0 || !(b.kind is .R) && b.lead.is_empty()) { return .None }
+                return .Some(s.picture_of(g.id, b))
+            }
+            .Some(no(g.id, "That part isn't on the page any more."))
         }
         .Document { id } => {
             if s.pages.len() > s.open && s.pages[s.open].doc == id { return .Some(yes(g.id, "Opened.")) }
