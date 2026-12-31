@@ -45,6 +45,7 @@ test "what is sent" {
     p.doc = "d1"
     assert blocks.target_body(p) == "{\"documentId\":\"d1\",\"publish\":false}"
     assert blocks.file_name("...") == "untitled.qmd"
+    assert blocks.picture_kind("plot-a.svg") == "image/svg+xml"
 }
 
 test "a page remembers where it went, and pages from before still open" {

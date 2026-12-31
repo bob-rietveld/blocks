@@ -1343,7 +1343,7 @@ pub fn State.load_pictures(mut s: State) needs { ui.WindowHost, std.sys.Fs } {
     for name in s.shown.keys_view() {
         let used = false
         for b in s.ed.blocks { for a in b.arts { if a.src == name { used = true; break } } }
-        for b in s.ed.blocks { if !b.src.is_empty() && b.src == name || b.gave is .Some(g) && g.shows(name) { used = true; break } }
+        for b in s.ed.blocks { if !b.src.is_empty() && plot_face(b.src, s.front.dark) == name || b.gave is .Some(g) && g.shows(name, s.front.dark) { used = true; break } }
         if !used { gone.push(name.clone()) }
     }
     for name in gone { if s.shown.remove(name) is .Some(id) { if id != 0 { let _ = ui.WindowHost.release_image(s.window, id.to_u64()) } } }
@@ -1359,8 +1359,10 @@ pub fn State.load_pictures(mut s: State) needs { ui.WindowHost, std.sys.Fs } {
         if line.block >= s.ed.blocks.len() || line.y > s.scroll + s.page_h * 2.0 || line.y + line.h < s.scroll - s.page_h || s.ed.blocks[line.block].arts.is_empty() { continue }
         for a in s.ed.blocks[line.block].arts { if !a.src.is_empty() { wanted.push(a.src.clone()) } }
     }
-    for name in wanted {
+    for src in wanted {
+        let name = plot_face(src, s.front.dark)
         if name.is_empty() || s.shown.contains(name) { continue }
+        if name != src && !(std.sys.Fs.exists("${s.dir}/images/$name") catch { _ => false }) { s.draw.faces.push(src.clone()); continue }
         let id: u32 = 0
         if read_file("${s.dir}/images/$name") is .Some(bytes) {
             if pixels_of(bytes) is .Some(pic) { id = ui.WindowHost.image(s.window, 0, pic.pixels, pic.w.to_u64(), pic.h.to_u64()).to_u32() }

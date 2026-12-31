@@ -661,7 +661,7 @@ priv fn shown_file(b: Block) -> str {
 }
 
 priv fn State.picture_of(s: State, id: str, b: Block) -> Given needs { std.sys.Fs } {
-    let src = shown_file(b)
+    let src = plot_face(shown_file(b), s.front.dark)
     if src.is_empty() { return no(id, if b.lead.is_empty() { "There is no picture." } else { b.lead.clone() }) }
     let kind = if src.ends_with(".png") { "png" } else if src.ends_with(".jpg") { "jpeg" } else if src.ends_with(".gif") { "gif" } else if src.ends_with(".webp") { "webp" } else { return no(id, "This kind of picture can't be looked at.") }
     let .Some(bytes) = read_file("${s.dir}/images/$src") else { return no(id, "The picture isn't on this Mac.") }

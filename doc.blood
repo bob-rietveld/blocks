@@ -74,6 +74,8 @@ pub struct Outcome {
     /// Whether it ran here, and when. What came from Substance has its own word on that.
     pub ours: bool = false
     @std.Json(omit_empty) pub at: str = ""
+    /// The design the plots are in, when Substance can put them in another one.
+    @std.Json(omit_empty) pub note: str = ""
 }
 
 @derive(Eq, Show)
@@ -112,8 +114,9 @@ pub struct Block {
     pub shut: bool = false
 }
 
-pub fn Outcome.shows(g: Outcome, name: str) -> bool {
-    for p in g.plots { if p.src == name { return true } }
+/// Whether the picture file `name` is on the page for what R gave.
+pub fn Outcome.shows(g: Outcome, name: str, dark: bool) -> bool {
+    for p in g.plots { if plot_face(p.src, dark) == name { return true } }
     false
 }
 

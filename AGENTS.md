@@ -45,7 +45,8 @@ unless `BLOCKS_TEST_TRASH` names another folder.
   "Out of bounds memory access" or "Maximum call stack size exceeded", and after it nothing works. Why isn't known: memory, the
   table of functions and the linker's state come back exactly. `heal` in `rpage.blood` then starts a clean R, does again what was
   run before, and saves a session with the package.
-- `design.blood` has the design of plots and diagrams, with Substance's three presets (`convex/docStyleConfig.ts` there).
+- `design.blood` has the design of plots and diagrams. R draws in the light form of it, and `lookOf` in `tools/plots.mjs` marks
+  the SVG with it, which is how the dark picture and Substance get their colours. It has Substance's three presets (`convex/docStyleConfig.ts` there).
 
 ## Voice
 
@@ -151,6 +152,13 @@ R blocks are run by webR 0.6.1 (R 4.6), the version Substance uses.
   worker. When a run or a page uses a package that the session lacks, `blocks --r-pack FOLDER PACKAGE...` saves a new one in
   the background, tries it, and puts it in place for the next start. A session only fits the same program, time zone and
   language; otherwise R loads packages the slow way and a new session is saved. `session.failed` says why saving went wrong.
+- Plots are drawn by svglite as Substance does it. `rplots.blood` is **made from Substance's own code** by
+  `node tools/plots.mjs PATH_TO_SUBSTANCE`: how R draws, and how a plot is recoloured. Run that when plots change
+  there; never edit the file. A plot is `plot-HASH.svg` in the light form of the page's design with a mark that says so, and beside it are its
+  pictures `plot-HASH.light.png` and `plot-HASH.dark.png`, since the app can't draw SVG. `plot_face` picks one. One that is
+  missing, as for a plot from Substance, is made by the drawing helper (`State.wish_faces`). Web pages, the preview and
+  Substance get the SVG. Larger than 1 MB, or without svglite (no internet at the first start), a plot is only a PNG.
+- WebKit draws an SVG before the fonts inside it are there. `face` in `tools/plots.mjs` waits until it sees them.
 - `State.warm_r` has R started, and packages loaded, as soon as a page with an R block is open.
 - `rpage.blood` is the page in the web view. It finds the packages that code names, has them and all they need downloaded
   side by side, and runs the code. `rsetup.blood` is the R that makes tables of results, taken from Substance: keep the two alike.

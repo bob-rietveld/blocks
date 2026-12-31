@@ -429,7 +429,9 @@ priv fn r_attrs(b: Block, attrs: str) -> str {
     put_text(mut out, "output", g.text)
     put_text(mut out, "images", if plots.is_empty() { "" } else { std.json.encode(plots) })
     put_text(mut out, "charts", "")
-    put_text(mut out, "plotStyle", "")
+    let live = !g.plots.is_empty()
+    for p in g.plots { if !p.src.ends_with(".svg") { live = false } }
+    put_text(mut out, "plotStyle", if live { if g.note.is_empty() { PLOT_NOTE } else { g.note } } else { "" })
     put_text(mut out, "status", if g.failed { "error" } else { "done" })
     put_text(mut out, "ranAt", g.at)
     put_text(mut out, "sentFor", code_print(g.code))

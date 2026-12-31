@@ -251,6 +251,14 @@ const hooks = {
     const before = HEAPU8.slice();
     if (HEAPU8.length < m.size && !growMemory(m.size)) throw new Error('There is not enough memory.');
     follow();
+    // Some parts ask others for something while they are loaded, such as textshaping of systemfonts, and fail
+    // because R doesn't know those yet. What they do then doesn't matter: the saved memory replaces it.
+    const relocate = globalThis.relocateExports;
+    globalThis.relocateExports = (...a) => {
+      const all = relocate(...a), begin = all.__wasm_call_ctors;
+      if (begin) all.__wasm_call_ctors = () => { const at = stackSave(); try { begin(); } catch { stackRestore(at); } };
+      return all;
+    };
     for (const e of m.log) {
       if (e.op === 'fn') {
         if (addFunction(LDSO.loadedLibsByName[e.lib].exports[e.sym], e.sig) !== e.at) throw new Error(`${e.sym} moved.`);
@@ -263,6 +271,7 @@ const hooks = {
       depth++;
       try { loadDynamicLibrary(e.name, { ...e.flags }, e.scope === 0 ? null : e.scope === 1 ? undefined : {}, e.handle); } finally { depth--; forced = null; }
     }
+    globalThis.relocateExports = relocate;
     HEAPU8.set(before);
     HEAPU8.fill(0, before.length);
     // In small pieces, so that little is left lying about: nothing tidies up while R waits for work.

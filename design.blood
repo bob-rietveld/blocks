@@ -111,7 +111,7 @@ pub fn Design.r_code(d: Design) -> str {
     let grid = if d.gridlines == "faint" { "panel.grid.major = ggplot2::element_line(colour = @border@, linewidth = 0.3 * zoom), panel.grid.major.x = ggplot2::element_blank()," } else { "panel.grid.major = ggplot2::element_blank()," }
     let out = R_STYLE.replace("@grid@", grid)
     for (name, value) in [("ink", c.ink.clone()), ("muted", c.muted.clone()), ("paper", c.paper.clone()), ("surface", c.surface.clone()), ("border", c.border.clone()), ("accent", c.accent.clone())
-        ("family", if d.chartFont == "sans" { "Inter Tight" } else { "Newsreader" }), ("heading", "Inter Tight")] { out = out.replace("@$name@", std.json.encode(value)) }
+        ("family", if d.chartFont == "sans" { "Inter Tight" } else { "Newsreader" }), ("generic", if d.chartFont == "sans" { "sans" } else { "serif" }), ("heading", "Inter Tight")] { out = out.replace("@$name@", std.json.encode(value)) }
     out.replace("@palette@", r_words(c.palette)).replace("@sequential@", r_words(c.sequential)).replace("@diverging@", r_words(c.diverging)).replace("@size@", "${d.points()}")
 }
 
@@ -144,8 +144,10 @@ const R_STYLE: str = r##"local({
     sequential = @sequential@,
     diverging = @diverging@
   )
-  .family <- @family@
-  .heading <- @heading@
+  # svglite has the letters inside the plot, under names of its own.
+  .svg <- isTRUE(getOption("blocks.svg"))
+  .family <- if (.svg) @generic@ else @family@
+  .heading <- if (.svg) "sans" else @heading@
   assign("doc_colors", function(which = "palette") {
     if (!which %in% names(.style)) {
       stop("doc_colors() knows: ", paste(names(.style), collapse = ", "))

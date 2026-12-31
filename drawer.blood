@@ -2,11 +2,16 @@
 /// runs R (see `engine.blood`), started once more as `blocks --draw-engine FOLDER`.
 namespace blocks
 
-/// The two programs, by the path the page asks for: where they come from, and what they have to be.
+/// The programs and the fonts of plots, by the path the page asks for: where they come from, and what they have to be.
 pub fn drawing_program(path: str) -> Option<(str, str)> {
     match path {
         "draw/mathjax.js" => .Some(("https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg-full.js", "pDVP+U/YaK6gzG6qp5pX/aBYhkb8Ru43AKNJ7goRy+Y="))
         "draw/mermaid.js" => .Some(("https://cdn.jsdelivr.net/npm/mermaid@13.0.0/dist/mermaid.min.js", "v4VTMtkJyKXsmUwXPgEhEN6gCf8fxdVizXNqdtSXG8U="))
+        // The fonts that Substance's plots have.
+        "plot-fonts/Inter-Regular.woff" => .Some(("https://cdn.jsdelivr.net/npm/@fontsource/inter@5.3.2/files/inter-latin-400-normal.woff", "4g+gtP0t0m5NFLOsPMkiUJw6Y/pekQ6QxhRUSqBC3UU="))
+        "plot-fonts/Inter-Bold.woff" => .Some(("https://cdn.jsdelivr.net/npm/@fontsource/inter@5.3.2/files/inter-latin-700-normal.woff", "fF7VZVcw3jN3BNP8lGKFFc1+PY0yNohxcJv1asA5fno="))
+        "plot-fonts/Newsreader-Regular.woff" => .Some(("https://cdn.jsdelivr.net/npm/@fontsource/newsreader@5.3.1/files/newsreader-latin-400-normal.woff", "duYAMYzrsR3THZF/5iHSt5z6S+CDDQNfyxJfnbROack="))
+        "plot-fonts/Newsreader-Bold.woff" => .Some(("https://cdn.jsdelivr.net/npm/@fontsource/newsreader@5.3.1/files/newsreader-latin-700-normal.woff", "qQYzQmZU7E23KOSNq34CNCDJCN5TKr/qCMMF+iA+rms="))
         _ => .None
     }
 }
@@ -100,6 +105,10 @@ async function diagram(text) {
 async function run({ id, page, code }) {
   const out = { id, state: 'done', text: '', plots: [], error: '' };
   try {
+    if (page === 'plot-light' || page === 'plot-dark') {
+      out.plots.push(await (await import('./plots.js')).face(code, page.slice(5)));
+      return await say(out);
+    }
     const { svg, w, h, deep } = page === 'mermaid' ? await diagram(code) : await equation(code, page === 'math');
     out.plots.push(await picture(svg, w, h));
     out.text = [w, h, deep].map((n) => n.toFixed(2)).join(' ');
@@ -132,6 +141,8 @@ pub struct Drawing {
     pub next: u64 = 1
     /// The block that shows its source.
     pub at: u64 = 0
+    /// Plots whose picture is missing.
+    pub faces: Vec<str> = []
 }
 
 priv fn number_of(text: str) -> f32 { (std.num.parse_f64(text) catch { _ => 0.0 }).to_f32() }
@@ -172,6 +183,27 @@ pub fn State.wish(mut s: State, wishes: [Wish]) -> Vec<RAsk> {
     out
 }
 
+/// Stands before the name of the picture of a plot in what the helper is asked for.
+const FACE_KEY: str = "plot "
+
+/// Asks for the pictures of plots that are only there as SVG, such as those that came from Substance.
+pub fn State.wish_faces(mut s: State) -> Vec<RAsk> needs { std.sys.Fs } {
+    let out: Vec<RAsk> = []
+    let waiting: Set<str> = Set.new()
+    for k in s.draw.asked.keys_view() { if s.draw.asked.lookup(k) is .Some(key) { let _ = waiting.insert(key.clone()) } }
+    for src in std.mem.replace(mut s.draw.faces, []) {
+        let name = plot_face(src, s.front.dark)
+        let key = "$FACE_KEY$name"
+        if !waiting.insert(key.clone()) { continue }
+        let svg = std.sys.Fs.read_text("${s.dir}/images/$src") catch { _ => "" }
+        if svg.is_empty() { s.shown.insert(name.clone(), 0); continue }
+        s.draw.asked.insert(s.draw.next, move key)
+        out.push(.Run { call: RCall { id: s.draw.next, page: if s.front.dark { "plot-dark" } else { "plot-light" }, code: move svg } })
+        s.draw.next += 1
+    }
+    out
+}
+
 /// Takes in a picture. Answers whether the page looks different now.
 pub fn State.take_drawn(mut s: State, move n: RNews) -> bool needs { std.sys.Fs } {
     match move n {
@@ -180,12 +212,18 @@ pub fn State.take_drawn(mut s: State, move n: RNews) -> bool needs { std.sys.Fs 
             let any = s.draw.asked.len() > 0
             let keys: Vec<str> = []
             for k in s.draw.asked.keys_view() { if s.draw.asked.lookup(k) is .Some(key) { keys.push(key.clone()) } }
-            for k in keys { s.draw.made.insert(k.clone(), Drawn { why: "This couldn't be drawn." }) }
+            for k in keys { if k.starts_with(FACE_KEY) { s.shown.insert(k[FACE_KEY.len()..k.len()].clone(), 0); continue }; s.draw.made.insert(k.clone(), Drawn { why: "This couldn't be drawn." }) }
             s.draw.asked = Map.new()
             any
         }
         .Done { id, text, plots, .. } => {
             let .Some(key) = s.draw.asked.remove(id) else { return false }
+            if key.starts_with(FACE_KEY) {
+                let name = key[FACE_KEY.len()..key.len()].clone()
+                // One that couldn't be made isn't asked for again until the app starts anew.
+                if plots.len() != 1 || !write_file("${s.dir}/images/$name", plots[0]) { s.shown.insert(name.clone(), 0) }
+                return false
+            }
             let d = Drawn { why: if text.starts_with("! Error: ") { text[9..text.len()].clone() } else { "" } }
             let size = text.split(" ")
             if d.why.is_empty() && plots.len() == 1 && size.len() == 3 {

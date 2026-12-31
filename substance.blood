@@ -344,7 +344,8 @@ pub fn document_body(p: Parcel, ids: [str]) -> str {
 /// The kind of a picture file by its name, or an empty text when Substance doesn't take it.
 pub fn picture_kind(name: str) -> str {
     if name.ends_with(".png") { "image/png" } else if name.ends_with(".jpg") || name.ends_with(".jpeg") { "image/jpeg" }
-    else if name.ends_with(".gif") { "image/gif" } else if name.ends_with(".webp") { "image/webp" } else { "" }
+    else if name.ends_with(".gif") { "image/gif" } else if name.ends_with(".webp") { "image/webp" }
+    else if name.ends_with(".svg") { "image/svg+xml" } else { "" }
 }
 
 /// Uploads one picture and answers its id. One of another kind, or a very large one, goes as a copy.
