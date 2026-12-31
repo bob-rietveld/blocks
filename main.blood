@@ -4,7 +4,7 @@ namespace blocks
 /// Hands what the window wants done to the worker, and takes in its answers.
 priv fn turn(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, calls: std.sync.Channel<Call>, news: std.sync.Channel<News>, stop: std.sync.Channel<u64>,
     todo: std.sync.Channel<Errand>, words: std.sync.Channel<Word>, halt: std.sync.Channel<u64>, runs: std.sync.Channel<RAsk>, given: std.sync.Channel<RNews>, wants: std.sync.Channel<RAsk>, drawn: std.sync.Channel<RNews>, files: std.sync.Channel<FileJob>, kept: std.sync.Channel<FileNews>, peeks: std.sync.Channel<Peek>, shut: std.sync.Channel<u64>, helps: std.sync.Channel<HelpCall>, told: std.sync.Channel<HelpNews>, hush: std.sync.Channel<u64>,
-    loads: std.sync.Channel<LoadAsk>, ears: std.sync.Channel<EarAsk>, says: std.sync.Channel<SayAsk>, spoken: std.sync.Channel<VoiceNews>)
+    loads: std.sync.Channel<LoadAsk>, ears: std.sync.Channel<EarAsk>, says: std.sync.Channel<SayAsk>, spoken: std.sync.Channel<VoiceNews>, looks: std.sync.Channel<str>, found: std.sync.Channel<UpdateNews>)
     needs { Ruler, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, ui.desktop.CredentialHost, ui.desktop.Host } {
     if msg is .Listen {
         while given.try_recv().ok() is .Some(n) { s.take_r(move n, mut cmds) }
@@ -15,6 +15,7 @@ priv fn turn(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, calls: std.syn
         while told.try_recv().ok() is .Some(n) { s.take_help(move n, mut cmds) }
         s.settle_help()
         while spoken.try_recv().ok() is .Some(n) { s.take_voice(move n, mut cmds) }
+        while found.try_recv().ok() is .Some(n) { s.take_update(move n, std.time.wall_ns() / 1_000_000) }
         while kept.try_recv().ok() is .Some(n) { s.take_file(move n) }
         let any = false
         while news.try_recv().ok() is .Some(n) { s.hear(move n, mut cmds); any = true }
@@ -59,6 +60,7 @@ priv fn turn(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, calls: std.syn
     s.voice.ears.clear()
     for a in s.voice.says { let _ = says.send(a.clone()) }
     s.voice.says.clear()
+    if s.update.asked { s.update.asked = false; let _ = looks.send(s.dir.clone()) }
     s.do_chores(todo)
     let coming = std.mem.replace(mut s.data.jobs, [])
     for j in coming { let _ = files.send(j.clone()) }
@@ -105,6 +107,7 @@ pub fn main() -> u8 {
             with_preview { peeks, shut =>
             with_help { helps, told, hush =>
             with_voice { loads, ears, says, spoken =>
+            with_update { looks, found =>
             with_substance { todo, words, halt =>
                 with_claude { calls, news, stop =>
                     let main = folder()
@@ -115,6 +118,7 @@ pub fn main() -> u8 {
                     s.set.dev = dev
                     s.front = Front.of(prefs)
                     s.voice.have = has_voice(voice_folder())
+                    s.update.live = script.is_empty() || !update_trial().is_empty()
                     s.look_again()
                     s.logo = load_logo(window)
                     // R is there by the time the first block is run, on any page.
@@ -128,7 +132,7 @@ pub fn main() -> u8 {
                     s.layout()
                     let w = ui.Scene.open<Msg>(4096, 1120.0, 780.0)
                     ui.dispatch_with(mut w, mut s, .Refocus, draw) { mut s, move m, move c =>
-                        turn(mut s, move m, mut c, calls, news, stop, todo, words, halt, runs, given, wants, drawn, files, kept, peeks, shut, helps, told, hush, loads, ears, says, spoken)
+                        turn(mut s, move m, mut c, calls, news, stop, todo, words, halt, runs, given, wants, drawn, files, kept, peeks, shut, helps, told, hush, loads, ears, says, spoken, looks, found)
                         move c
                     }
                     // No display sends ticks to a test script, so each event is followed by some.
@@ -140,7 +144,7 @@ pub fn main() -> u8 {
                             if tick { std.time.sleep(std.time.millis(16)) }
                             let now = ui.engine.HostEvent { kind: ev.kind, mods: ev.mods, a: ev.a, b: ev.b, t_ns: ui.WindowHost.now_ns() }
                             let _ = sh.route_event_with(now, mut w, mut s, draw) { mut s, move m, move c =>
-                                turn(mut s, move m, mut c, calls, news, stop, todo, words, halt, runs, given, wants, drawn, files, kept, peeks, shut, helps, told, hush, loads, ears, says, spoken)
+                                turn(mut s, move m, mut c, calls, news, stop, todo, words, halt, runs, given, wants, drawn, files, kept, peeks, shut, helps, told, hush, loads, ears, says, spoken, looks, found)
                                 move c
                             }
                             let kind = w.step_host_with(s, mut sh, draw)
@@ -149,7 +153,7 @@ pub fn main() -> u8 {
                     }
                     if script.is_empty() {
                         sh.run_with(mut w, mut s, 16, draw) { mut s, move m, move c =>
-                            turn(mut s, move m, mut c, calls, news, stop, todo, words, halt, runs, given, wants, drawn, files, kept, peeks, shut, helps, told, hush, loads, ears, says, spoken)
+                            turn(mut s, move m, mut c, calls, news, stop, todo, words, halt, runs, given, wants, drawn, files, kept, peeks, shut, helps, told, hush, loads, ears, says, spoken, looks, found)
                             move c
                         }
                     }
@@ -167,8 +171,10 @@ pub fn main() -> u8 {
                         while words.try_recv().ok() is .Some(w) { let c: ui.Cmds<Msg> = ui.Cmds.new(); s.take_word(move w, mut c) }
                     }
                     // Leave at once, even when a request is still running.
+                    s.end_update()
                     std.os.exit(0)
                 }
+            }
             }
             }
             }

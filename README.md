@@ -108,6 +108,15 @@ Help and Cmd+J have skills of their own, in [resources/skills](resources/skills)
 
 Questions go to Claude with your own key, together with the title of the open page, the names and columns of its data files, its references and its design. The text of a page goes along when the question needs it.
 
+## Updates
+
+Blocks looks for a new version when it starts and every six hours after that. It downloads it in the background, checks it, and puts it in place when you quit. "Restart to update" at the bottom left does that at once. Your pages aren't touched.
+
+- Under Settings you can turn "Update by itself" off, and check whenever you like. Blocks then only updates when you press "Restart to update".
+- Looking asks GitHub for one small file. Nothing about you or your pages goes along.
+- Blocks has to be in a place it may change, such as Applications. Otherwise it says that there is a new version, and opens the page to download it.
+- A copy you built yourself without a certificate doesn't update.
+
 ## Build it
 
 You need a Mac with Apple silicon, macOS 15 or later, Apple's command line tools (`xcode-select --install`) and Blood 0.0.26.
@@ -117,7 +126,15 @@ You need a Mac with Apple silicon, macOS 15 or later, Apple's command line tools
 open Blocks.app
 ```
 
-The build is signed for local use only. Run `tools/certificate.sh` once to make a certificate for that in your keychain; without it, macOS asks for your password again after every build, before Blocks can read your Claude key. `tools/release.sh` makes a zip of it, about 3.5 MB. To give that to other people without a warning from macOS, it has to be signed and notarized with an Apple developer account.
+Run `tools/certificate.sh` once to make a certificate in your keychain that the build is signed with. Without it, macOS asks for your password again after every build, before Blocks can read your Claude key.
+
+### Releases
+
+`tools/release.sh` makes `Blocks-VERSION.zip`, about 4 MB, and `latest.json`, which tells the Blocks of other people that there is a new version. Both go in a release of [bob-rietveld/blocks-releases](https://github.com/bob-rietveld/blocks-releases), a public repository without the code, since this one is private; the script prints the command. The release has to be the latest one there, and not a draft or a pre-release.
+
+Blocks only updates to a version that is signed with the same certificate as itself. So every release has to be signed with that certificate, and the script stops when there is none. Without it, or with another one, people have to download the new version by hand, once.
+
+The build is signed for local use only. To give it to other people without a warning from macOS, it has to be signed and notarized with an Apple developer account.
 
 ## Not there yet
 

@@ -11,3 +11,4 @@ Blocks.app/
 .DS_Store
 .build.*
 Blocks-*.zip
+/latest.json

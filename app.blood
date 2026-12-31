@@ -96,6 +96,8 @@ pub enum Msg {
     HelpText { text: str }
     /// Speaking to Blocks: see `voicedesk.blood`.
     Voice { press: VoicePress }
+    /// A new version of Blocks: see `update.blood`.
+    Update { press: UpdatePress }
 }
 
 pub enum Drag {
@@ -203,6 +205,7 @@ pub struct State {
     pub front: Front = Front {}
     pub help: Help = Help {}
     pub voice: Voice = Voice {}
+    pub update: Update = Update {}
     /// The Claude key while Blocks is open: see `access`.
     pub held_key: str = ""
     /// The logo on the graphics card; 0 when it isn't there.
@@ -1211,8 +1214,9 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler
             if turn != s.sync.beat { return }
             s.beat()
             s.beat_front()
+            s.beat_update(std.time.wall_ns() / 1_000_000)
             if turn == s.sync.beat { s.look_again() }
-            if s.sync.next.is_some() || s.sync.busy || !s.data.jobs.is_empty() || !s.runs.is_empty() { cmds.send(.Listen) }
+            if s.sync.next.is_some() || s.sync.busy || !s.data.jobs.is_empty() || !s.runs.is_empty() || s.update.busy { cmds.send(.Listen) }
             cmds.after(std.time.millis(1000), .Beat { turn })
         }
         .FormText { at, text } => { if s.form is .Some(f) { let g = f.clone(); if at < g.rows.len() { g.rows[at].value = move text }; s.form = .Some(move g) } }
@@ -1256,6 +1260,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler
         .Help(press) => s.on_help(press, mut cmds)
         .HelpText(text) => { s.help.text = move text }
         .Voice(press) => s.on_voice(press, mut cmds)
+        .Update(press) => { s.on_update(press, std.time.wall_ns() / 1_000_000, mut cmds); if s.set.open { cmds.focus(settings_id()) }; cmds.send(.Listen) }
         .Code(show) => { s.front.over = .None; s.show_code(show); cmds.focus(page_id()) }
         .FoldFolder(id) => {
             if s.shelf.tree.find(id) is .Some(i) { s.shelf.tree.folders[i].folded = !s.shelf.tree.folders[i].folded; s.save_tree() }

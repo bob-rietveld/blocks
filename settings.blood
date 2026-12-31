@@ -5,7 +5,7 @@ namespace blocks
 pub const SUBSTANCE: str = "https://api.substance.page"
 pub const SUB_DEV: str = "https://academic-civet-538.convex.site"
 
-pub const VERSION: str = "1.3.0"
+pub const VERSION: str = "1.4.0"
 
 @derive(std.Json)
 pub struct Prefs {
@@ -17,6 +17,8 @@ pub struct Prefs {
     /// Whether speaking to Blocks is on, and whether answers to what was asked out loud stay silent.
     pub voice: bool = false
     pub silent: bool = false
+    /// Whether Blocks leaves updates to the person; see `update.blood`.
+    pub stale: bool = false
     /// The design of plots; see `design.blood`.
     pub look: str = ""
     pub house: str = ""
@@ -137,6 +139,7 @@ pub fn State.turn_over(mut s: State) -> bool needs { std.sys.Env, std.sys.Fs, st
     next.front.gone = .None
     next.help = std.mem.replace(mut s.help, Help {})
     next.voice = std.mem.replace(mut s.voice, Voice {})
+    next.update = std.mem.replace(mut s.update, Update {})
     next.ascents = s.ascents.clone()
     next.page_w = s.page_w
     next.page_h = s.page_h

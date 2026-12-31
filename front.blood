@@ -36,6 +36,8 @@ pub struct Front {
     /// Whether speaking to Blocks is on, and whether the help chat then answers aloud.
     pub voice: bool = false
     pub aloud: bool = true
+    /// Whether Blocks updates by itself.
+    pub fresh: bool = true
     /// The design of plots that was chosen here, and the one this person has in Substance, as JSON.
     pub look: str = ""
     pub house: str = ""
@@ -57,9 +59,9 @@ pub struct Front {
     pub peeked: str = ""
 }
 
-pub fn Front.of(p: Prefs) -> Front { Front { shades: shades_of(p.shades), narrow: p.narrow, voice: p.voice, aloud: !p.silent, look: p.look.clone(), house: p.house.clone(), wishes: p.wishes.clone() } }
+pub fn Front.of(p: Prefs) -> Front { Front { shades: shades_of(p.shades), narrow: p.narrow, voice: p.voice, aloud: !p.silent, fresh: !p.stale, look: p.look.clone(), house: p.house.clone(), wishes: p.wishes.clone() } }
 
-pub fn Front.prefs(f: Front, dev: bool) -> Prefs { Prefs { dev, shades: f.shades.name(), narrow: f.narrow, voice: f.voice, silent: !f.aloud, look: f.look.clone(), house: f.house.clone(), wishes: f.wishes.clone() } }
+pub fn Front.prefs(f: Front, dev: bool) -> Prefs { Prefs { dev, shades: f.shades.name(), narrow: f.narrow, voice: f.voice, silent: !f.aloud, stale: !f.fresh, look: f.look.clone(), house: f.house.clone(), wishes: f.wishes.clone() } }
 
 /// Notes the design that this person's documents have in Substance, and how they want Claude to write.
 pub fn State.take_house(mut s: State, design: str, wishes: Option<str>) needs { std.sys.Fs } {
