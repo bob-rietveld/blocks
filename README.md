@@ -14,6 +14,7 @@ A small Mac app for writing in blocks, with Claude built in. It is the companion
 - **Claude:** press Cmd+J to ask for text or changes. You need your own Claude API key, which is kept in the Mac's keychain.
 - **Preview:** a window with the page as readers get it, which follows what you type. Nothing leaves your Mac.
 - **Help:** a chat that knows Substance's own guide and this app, and can do things for you. It uses the same Claude key.
+- **Voice:** dictate on the page with Cmd+Shift+D, and ask Claude and the help chat out loud. It is off until you turn it on, and then downloads a speech model that runs on your Mac.
 - **Search:** Cmd+P finds pages by their title and by what is on them, and everything the app can do. Cmd+F finds words on the page.
 - **Export:** Markdown, a web page in one file, or print and PDF.
 - **Import:** Word, Excel, PowerPoint, OpenDocument, RTF, EPUB, PDF, web pages, CSV and Markdown.
@@ -73,6 +74,19 @@ This needs a Substance that has the addresses for it ([bob-rietveld/substance#25
 ![The preview of a page](docs/preview.png)
 
 "Preview" at the top right, or Cmd+Shift+P, shows the page the way Substance shows an article, with the same type, tables and tabs. It changes as you type. The name and colours of your publication aren't in it, and sliders don't move there.
+
+## Voice
+
+![Turning on speaking](docs/voice.png)
+
+Choose "Speaking to Blocks…" in Settings. Blocks then downloads Rumble-2-Flash, the open speech model of [Reson8](https://huggingface.co/Reson8/Rumble-2-Flash) (1 GB, Apache 2.0). It isn't part of the app, and the same panel deletes it again.
+
+- Cmd+Shift+D, or the microphone at the top, starts and stops dictating. The words come at the caret after each pause, with capitals and punctuation.
+- In the panel of Cmd+J and in the help chat, press the microphone and talk. Blocks sends the question when you stop talking. What Claude writes on the page still waits for "Keep".
+- The help chat reads its answer aloud when you asked out loud, with a voice of macOS. You can turn that off.
+- It knows 45 languages and hears by itself which one you speak. The model only listens: it writes down what you say.
+- Your voice stays on this Mac and isn't kept. Only the text of a question goes to Claude.
+- It takes about 1 GB of memory, which is free again ten minutes after you last spoke. It was tried on a Mac with an M4.
 
 ## Help
 

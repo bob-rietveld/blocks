@@ -33,6 +33,9 @@ pub struct Front {
     pub shades: Shades = .System
     pub dark: bool = false
     pub narrow: bool = false
+    /// Whether speaking to Blocks is on, and whether the help chat then answers aloud.
+    pub voice: bool = false
+    pub aloud: bool = true
     pub over: Over = .None
     /// What is typed in the search, or to find on the page, and the row or place that was chosen.
     pub text: str = ""
@@ -49,9 +52,9 @@ pub struct Front {
     pub peeked: str = ""
 }
 
-pub fn Front.of(p: Prefs) -> Front { Front { shades: shades_of(p.shades), narrow: p.narrow } }
+pub fn Front.of(p: Prefs) -> Front { Front { shades: shades_of(p.shades), narrow: p.narrow, voice: p.voice, aloud: !p.silent } }
 
-pub fn Front.prefs(f: Front, dev: bool) -> Prefs { Prefs { dev, shades: f.shades.name(), narrow: f.narrow } }
+pub fn Front.prefs(f: Front, dev: bool) -> Prefs { Prefs { dev, shades: f.shades.name(), narrow: f.narrow, voice: f.voice, silent: !f.aloud } }
 
 /// The width of the side bar.
 pub fn Front.side(f: Front) -> f32 { if f.narrow { 0.0 } else { SIDE } }
@@ -116,10 +119,11 @@ priv fn State.show_place(mut s: State) needs { Ruler } {
 }
 
 /// The things that the search can do besides opening a page.
-const DEEDS: [(str, str, str); 13] = [
+const DEEDS: [(str, str, str); 15] = [
     ("New page", "square.and.pencil", "⌘N"), ("New folder", "folder.badge.plus", ""), ("Import a document", "square.and.arrow.down", "⌘O"), ("Open from Substance", "icloud", "")
     ("Preview this page", "eye", "⇧⌘P"), ("Publish this page", "paperplane", ""), ("Data files of this page", "tablecells", ""), ("Find in this page", "magnifyingglass", "⌘F")
     ("Help", "questionmark.circle", "⌘/"), ("Keyboard shortcuts", "keyboard", ""), ("Settings", "gearshape", "⌘,"), ("Light or dark", "circle.lefthalf.filled", ""), ("Hide or show the side bar", "sidebar.left", "⌘\\")
+    ("Dictate", "mic", "⇧⌘D"), ("Speaking to Blocks", "waveform", "")
 ]
 
 priv fn deed(what: u64, dark: bool) -> Msg {
@@ -136,7 +140,9 @@ priv fn deed(what: u64, dark: bool) -> Msg {
         9 => .Front { press: .Keys }
         10 => .SettingsOpen
         11 => .Front { press: .Shade { to: if dark { .Light } else { .Dark } } }
-        _ => .Front { press: .Side }
+        12 => .Front { press: .Side }
+        13 => .Voice { press: .Talk { to: .Page } }
+        _ => .Voice { press: .Open }
     }
 }
 
@@ -232,7 +238,7 @@ pub fn State.front_text(mut s: State, move text: str) needs { Ruler } {
 }
 
 /// Whether a panel is open that the page has to wait for.
-pub fn State.is_covered(s: State) -> bool { !(s.ai.phase is .Off) || s.key_open || s.desk.open || s.data.open || s.sync.picking || s.shelf.asking.is_some() }
+pub fn State.is_covered(s: State) -> bool { !(s.ai.phase is .Off) || s.key_open || s.desk.open || s.data.open || s.sync.picking || s.shelf.asking.is_some() || s.voice.open }
 
 pub fn State.on_front(mut s: State, press: FrontPress, mut cmds: ui.Cmds<Msg>) needs { Ruler, ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     match press {

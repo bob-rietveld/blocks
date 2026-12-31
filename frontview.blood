@@ -19,7 +19,7 @@ priv fn flat(mut v: ui.View<Msg>, name: str, label: str, color: ui.Color, move m
 }
 
 /// A button with only a symbol.
-priv fn dot(mut v: ui.View<Msg>, name: str, symbol: str, label: str, on: bool, move msg: Msg) needs { Paint } {
+pub fn dot(mut v: ui.View<Msg>, name: str, symbol: str, label: str, on: bool, move msg: Msg) needs { Paint } {
     let look = v.style(ui.Style { bg: .Some(if on { border() } else { paper() }), hover_bg: .Some(surface()), pad: ui.Insets.xy(5.0, 5.0) })
     v.stack(name, ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), style: look }) { mut v => v.system_symbol("i", symbol, 20.0, 14.0, 1, .Color { color: soft() }) }
     v.on_click(move msg)
@@ -40,7 +40,7 @@ pub fn draw_bar(s: State, mut v: ui.View<Msg>, w: f32) needs { Paint } {
         let n = s.ed.word_count()
         let count = "$n ${if n == 1 { "word" } else { "words" }}"
         let f = ui.Font.sized(12.5, SANS)
-        let left = w - (if s.front.side() > 0.0 { 396.0 } else { 464.0 }) - v.measure_text(note, f)
+        let left = w - (if s.front.side() > 0.0 { 396.0 } else { 464.0 }) - (if s.can_talk() { 30.0 } else { 0.0 }) - v.measure_text(note, f)
         let wide = v.measure_text(count, f)
         let counted = left > wide + 170.0
         let room = std.num.max(left - (if counted { wide + 8.0 } else { 0.0 }), 0.0)
@@ -49,6 +49,7 @@ pub fn draw_bar(s: State, mut v: ui.View<Msg>, w: f32) needs { Paint } {
         v.space()
         if counted { v.text("count", count, quiet) }
         v.row("tools", ui.Box { w: .Hug, h: .Fixed(BAR), align: .Center }) { mut v =>
+            if s.can_talk() { mic_dot(s, mut v, "mic", .Page) }
             dot(mut v, "more", "ellipsis", "More for this page", s.front.over is .More, .Front { press: if s.front.over is .More { .Shut } else { .More } })
             dot(mut v, "ask", "questionmark.circle", "Help", s.help.open, .Help { press: if s.help.open { .Close } else { .Open } })
             v.spacer("g", .Fixed(8.0), .Fixed(1.0))
@@ -82,6 +83,7 @@ pub fn draw_chords(s: State, mut v: ui.View<Msg>) {
     let more = ui.Mods { cmd: true, shift: true }
     v.key(.Char { ch: 'p' }, cmd, .Front { press: .Quick })
     v.key(.Char { ch: 'p' }, more, .Front { press: .Look })
+    v.key(.Char { ch: 'd' }, more, .Voice { press: .Talk { to: .Page } })
     v.key(.Char { ch: 'f' }, cmd, .Front { press: .Find })
     v.key(.Char { ch: '/' }, cmd, .Help { press: if s.help.open { .Close } else { .Open } })
     v.key(.Char { ch: '\\' }, cmd, .Front { press: .Side })
@@ -188,10 +190,11 @@ pub fn draw_find(s: State, mut v: ui.View<Msg>, w: f32) needs { Paint } {
     }
 }
 
-const CHORDS: [(str, str); 26] = [
+const CHORDS: [(str, str); 28] = [
     ("Search pages and actions", "⌘P"), ("New page", "⌘N"), ("Import a document", "⌘O"), ("Preview the page", "⇧⌘P"), ("Find on the page", "⌘F"), ("Next, one before", "⌘G  ⇧⌘G")
-    ("Ask Claude", "⌘J"), ("Help", "⌘/"), ("Settings", "⌘,"), ("Side bar", "⌘\\"), ("Undo, redo", "⌘Z  ⇧⌘Z"), ("Copy the block below", "⌘D"), ("Paste as plain text", "⇧⌘V")
-    ("Choose a block", "/"), ("Bold, italic", "⌘B  ⌘I"), ("Code, strikethrough", "⌘E  ⇧⌘S"), ("Heading", "#  ##  ###"), ("List, numbers", "-   1."), ("To-do", "[]"), ("Quote", ">"), ("Code block, R code", "```   ```{r}"), ("Divider", "---")
+    ("Ask Claude", "⌘J"), ("Dictate", "⇧⌘D"), ("Help", "⌘/"), ("Settings", "⌘,"), ("Side bar", "⌘\\"), ("Undo, redo", "⌘Z  ⇧⌘Z")
+    ("Copy the block below", "⌘D"), ("Paste as plain text", "⇧⌘V")
+    ("Choose a block", "/"), ("Insert a link", "⌘K"), ("Bold, italic", "⌘B  ⌘I"), ("Code, strikethrough", "⌘E  ⇧⌘S"), ("Heading", "#  ##  ###"), ("List, numbers", "-   1."), ("To-do", "[]"), ("Quote", ">"), ("Code block, R code", "```   ```{r}"), ("Divider", "---")
     ("Put an item under another", "tab"), ("Run an R block", "⌘↩"), ("Run all R blocks", "⇧⌘↩"), ("Close what is open", "esc")
 ]
 
@@ -199,7 +202,7 @@ priv fn draw_keys(mut v: ui.View<Msg>, vw: f32, vh: f32) needs { Paint } {
     under(mut v, "keysveil", true, "Close the shortcuts")
     let over = v.style(ui.Style { overlay: true, blocks_input: false })
     let w: f32 = 640.0
-    let h: f32 = 24.0 + 40.0 + 13.0 * 28.0 + 20.0
+    let h: f32 = 24.0 + 40.0 + 14.0 * 28.0 + 20.0
     v.stack("over", ui.Box { w: .Fill, h: .Fill, style: over, pad: ui.Insets { left: (vw - w) / 2.0, top: std.num.max((vh - h) / 2.5, 6.0) } }) { mut v =>
         let look = small_card(mut v, 22.0)
         v.col("panel", ui.Box { w: .Fixed(w), h: .Fixed(h), style: look }) { mut v =>
@@ -211,10 +214,10 @@ priv fn draw_keys(mut v: ui.View<Msg>, vw: f32, vh: f32) needs { Paint } {
             }
             let name = v.style(ui.Style { font: ui.Font.sized(13.5, SANS), color: .Some(ink()) })
             let keys = v.style(ui.Style { font: ui.Font.sized(13.0, SANS_MEDIUM), color: .Some(soft()) })
-            for i in 0..13 {
+            for i in 0..14 {
                 v.row_at("line", i, ui.Box { h: .Fixed(28.0), align: .Center, gap: 32.0 }) { mut v =>
                     for k in 0..2 {
-                        let c = CHORDS[i + k * 13]
+                        let c = CHORDS[i + k * 14]
                         v.row_at("half", k, ui.Box { w: .Fixed(282.0), h: .Fixed(28.0), align: .Center }) { mut v => v.text("n", c.0, name); v.space(); v.text("k", c.1, keys) }
                     }
                 }
@@ -286,6 +289,7 @@ pub fn draw_help(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) needs { Paint 
         v.stack("foot", spot_box(16.0, vh - 56.0, HELP_W - 32.0, 42.0)) { mut v =>
             v.row("r", ui.Box { w: .Fixed(HELP_W - 32.0), h: .Fixed(40.0), align: .Center }) { mut v =>
                 v.space()
+                if s.can_talk() && !s.help.busy { mic_dot(s, mut v, "mic", .Help); v.spacer("g", .Fixed(4.0), .Fixed(1.0)) }
                 if s.help.busy { push(mut v, "stop", "Stop", false, .Help { press: .Stop }) } else { push(mut v, "send", "Send", true, .Help { press: .Send }) }
             }
         }
@@ -296,9 +300,9 @@ pub fn draw_help(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) needs { Paint 
 pub fn draw_help_field(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) needs { Paint } {
     if !s.help.open { return }
     let clear = v.style(ui.Style { overlay: true, blocks_input: false })
-    v.col("helpfield", ui.Box { w: .Fixed(vw - 16.0 - 74.0), h: .Fixed(vh - 14.0), style: clear, pad: ui.Insets { left: vw - HELP_W + 16.0, top: vh - 55.0 } }) { mut v =>
+    v.col("helpfield", ui.Box { w: .Fixed(vw - 16.0 - 74.0 - (if s.can_talk() { 34.0 } else { 0.0 })), h: .Fixed(vh - 14.0), style: clear, pad: ui.Insets { left: vw - HELP_W + 16.0, top: vh - 55.0 } }) { mut v =>
         type_field(mut v, "words", if s.help.turns.is_empty() { "Ask a question" } else { "Ask something else" }, s.help.text, 14.0, true) { t => .HelpText { text: t.clone() } }
-        v.on_key(.Escape, ui.Mods {}, .Help { press: .Close })
+        v.on_key(.Escape, ui.Mods {}, if s.voice.active() || s.voice.reading { .Voice { press: .Cancel } } else { .Help { press: .Close } })
         v.on_key(.Enter, ui.Mods {}, .Help { press: .Send })
     }
 }

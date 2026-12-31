@@ -669,13 +669,16 @@ priv fn draw_ai(s: State, l: Layout, mut v: ui.View<Msg>, h: f32) needs { Paint 
                     v.text("n", if s.ai.answer.is_empty() { "Claude is thinking…" } else { "Claude is writing…" }, st)
                 }
             } else {
-                let field = v.style(ui.Style { overlay: true, blocks_input: false, font: ui.Font.sized(14.5, SANS), color: if s.ai.prompt.is_empty() { .None } else { .Some(ink()) }, caret_ink: .Some(ink()), pad: ui.Insets.xy(10.0, 8.0), bg: .Some(paper()), border_w: 0.0 })
+                let field = v.style(ui.Style { overlay: true, blocks_input: false, font: ui.Font.sized(14.5, SANS), color: if s.ai.prompt.is_empty() { .None } else { .Some(ink()) }, caret_ink: .Some(ink()), pad: ui.Insets { left: 10.0, right: 10.0, top: 8.0, bottom: 8.0 }, bg: .Some(paper()), border_w: 0.0 })
                 let hint = if s.ai.phase is .Ready { "Tell Claude what to change" } else if s.ed.selecting() { "Ask Claude to change the selection" } else { "Ask Claude to write something" }
-                v.field("prompt", hint, s.ai.prompt, ui.FieldSpec { h: .Fixed(40.0), style: field }) { move t => .Prompt { text: move t } }
-                v.on_key(.Enter, ui.Mods {}, .Send)
-                v.on_key(.Escape, ui.Mods {}, .Close)
-                v.on_key(.Down, ui.Mods {}, .Choose { step: 1 })
-                v.on_key(.Up, ui.Mods {}, .Choose { step: -1 })
+                v.row("say", ui.Box { h: .Fixed(40.0), align: .Center }) { mut v =>
+                    v.field("prompt", hint, s.ai.prompt, ui.FieldSpec { w: .Fixed(w - 10.0 - (if s.can_talk() { 38.0 } else { 0.0 })), h: .Fixed(40.0), style: field }) { move t => .Prompt { text: move t } }
+                    v.on_key(.Enter, ui.Mods {}, .Send)
+                    v.on_key(.Escape, ui.Mods {}, .Close)
+                    v.on_key(.Down, ui.Mods {}, .Choose { step: 1 })
+                    v.on_key(.Up, ui.Mods {}, .Choose { step: -1 })
+                    if s.can_talk() { mic_dot(s, mut v, "mic", .Ask) }
+                }
             }
             for i in 0..offers.len() {
                 let o = offers[i]
@@ -955,7 +958,7 @@ priv fn draw_side_menu(s: State, mut v: ui.View<Msg>, vh: f32) needs { Paint } {
 /// What the whole app is set to, over the row at the bottom left.
 priv fn draw_settings(s: State, mut v: ui.View<Msg>, vh: f32) needs { Paint } {
     if !s.set.open { return }
-    let h: f32 = 12.0 + 8.0 * ROW + 4.0 * 25.0 + 2.0 * 34.0 + (if s.set.say.is_empty() { 0.0 } else { 38.0 })
+    let h: f32 = 12.0 + 9.0 * ROW + 5.0 * 25.0 + 2.0 * 34.0 + (if s.set.say.is_empty() { 0.0 } else { 38.0 })
     let clear = v.style(ui.Style { overlay: true, blocks_input: true })
     v.stack("setveil", ui.Box { w: .Fill, h: .Fill, style: clear }) { mut _v => {} }
     v.on_click(.SettingsClose)
@@ -969,6 +972,8 @@ priv fn draw_settings(s: State, mut v: ui.View<Msg>, vh: f32) needs { Paint } {
             let small = v.style(ui.Style { font: ui.Font.sized(12.0, SANS), color: .Some(soft()), pad: ui.Insets.xy(8.0, 1.0) })
             v.col("h1", ui.Box { h: .Fixed(25.0), style: lead }) { mut v => v.text("t", "Claude", head) }
             row(mut v, 0, "key", "Claude API key…", "", false, soft(), .KeyOpen)
+            v.col("h5", ui.Box { h: .Fixed(25.0), style: lead }) { mut v => v.text("t", "Voice", head) }
+            row(mut v, 8, "mic", "Speaking to Blocks…", if s.can_talk() { "On" } else if s.voice.loading { "${s.voice.bytes * 100 / voice_size()}%" } else { "Off" }, false, soft(), .Voice { press: .Open })
             v.col("h2", ui.Box { h: .Fixed(25.0), style: lead }) { mut v => v.text("t", "Substance", head) }
             if s.desk.connected { row(mut v, 1, "icloud.slash", "Disconnect", "Connected", false, soft(), .Desk { press: .Leave }) }
             else { row(mut v, 1, "icloud", "Connect to Substance…", "", false, soft(), .Desk { press: .Join }) }
@@ -1062,6 +1067,7 @@ priv fn draw_all(s: State, mut v: ui.View<Msg>) needs { Paint, Ruler } {
         draw_help(s, mut v, vw, h)
         draw_help_field(s, mut v, vw, h)
         draw_find_field(s, mut v, left, w)
+        draw_hearing(s, mut v, left, w, h)
         draw_key(s, mut v, vw, h)
         draw_desk(s, mut v, vw, h)
         draw_data(s, mut v, vw, h)
@@ -1070,6 +1076,7 @@ priv fn draw_all(s: State, mut v: ui.View<Msg>) needs { Paint, Ruler } {
         draw_settings(s, mut v, h)
         draw_shelf(s, mut v, vw, h)
         draw_front(s, mut v, vw, h)
+        draw_voice(s, mut v, vw, h)
     }
     draw_chords(s, mut v)
 }

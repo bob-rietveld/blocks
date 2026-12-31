@@ -43,6 +43,15 @@ Blocks is the companion of Substance on the Mac: write in blocks, run R, and pub
 - Cmd+J asks Claude to write or change text on the page. You see the answer first, and choose whether to keep it.
 - Claude and this chat need the person's own Claude API key: **Settings**, "Claude API key…". It is kept in the Mac's keychain. Anthropic bills its use to that key.
 
+## Speaking
+
+- **Settings**, "Speaking to Blocks…" turns it on. It is off at first, and needs a speech model of 1 GB, which the same panel downloads and can delete: Rumble-2-Flash, the open model of Reson8.
+- Cmd+Shift+D, `/dictate` or the microphone at the top starts dictating on the page, and stops it. Words come at the caret after each pause. Escape stops too.
+- In the panel of Cmd+J and in this chat, the microphone takes a question and sends it when the person stops talking. An answer here to a spoken question is read aloud; the panel can turn that off.
+- It hears by itself which of 45 languages is spoken. There are no spoken commands such as "new line".
+- The voice stays on this Mac and isn't kept. Only the text of a question goes to Claude.
+- When nothing is heard, macOS may not allow it: System Settings, Privacy & Security, Microphone.
+
 ## With Substance
 
 - **Open from Substance** in the side bar lists the documents of the account. The page and the document stay the same from then on: changes go about three seconds after typing stops, and changes from elsewhere come in every 30 seconds while the page is open.
@@ -52,4 +61,4 @@ Blocks is the companion of Substance on the Mac: write in blocks, run R, and pub
 
 ## Settings
 
-At the bottom left, or Cmd+,: the Claude key, the connection with Substance, light or dark, and which server is used. The dev server is for trying new things.
+At the bottom left, or Cmd+,: the Claude key, speaking, the connection with Substance, light or dark, and which server is used. The dev server is for trying new things.

@@ -1,0 +1,392 @@
+/// Speaking to Blocks, as the person has it: dictating on the page, saying what Claude should do, asking
+/// the help chat out loud and hearing its answer. `voice.blood` has the workers.
+namespace blocks
+
+/// Where the words go.
+@derive(Copy, Eq, Show)
+pub enum VoiceFor { Page, Ask, Help }
+
+@derive(Copy, Eq, Show)
+pub enum VoiceStep {
+    Off
+    /// The microphone is on its way, or macOS asks whether it may be used.
+    Opening
+    Hearing
+    /// The microphone is closed and the last words are written down.
+    Writing
+}
+
+pub enum VoicePress {
+    /// Starts speaking, or ends it when it runs.
+    Talk { to: VoiceFor }
+    Stop
+    /// Drops what was said, or ends the reading.
+    Cancel
+    Open, Close
+    /// Fetches the model when it isn't here, and turns speaking on.
+    Get
+    Halt
+    Off
+    Aloud
+    /// Deletes the model. The first press only asks.
+    Drop
+    /// The place in System Settings where the microphone is allowed.
+    Allow
+}
+
+pub struct Voice {
+    /// Whether the model is on this Mac.
+    pub have: bool = false
+    pub open: bool = false
+    /// Whether the model is being fetched, how much came, and whether it is being checked.
+    pub loading: bool = false
+    pub bytes: u64 = 0
+    pub checking: bool = false
+    pub say: str = ""
+    /// macOS doesn't let Blocks hear.
+    pub refused: bool = false
+    pub sure: bool = false
+    pub to: VoiceFor = .Page
+    pub step: VoiceStep = .Off
+    pub waits: bool = false
+    pub run: u64 = 0
+    pub level: u64 = 0
+    /// What was heard so far of a question.
+    pub heard: str = ""
+    pub language: str = ""
+    /// Words for the page while a panel covers it.
+    pub held: str = ""
+    /// The question in the help chat that was asked out loud, and the language it was in.
+    pub asked: u64 = 0
+    pub asked_in: str = ""
+    pub reading: bool = false
+    /// For the workers.
+    pub loads: Vec<LoadAsk> = []
+    pub ears: Vec<EarAsk> = []
+    pub says: Vec<SayAsk> = []
+}
+
+pub fn voice_id() -> ui.Id { ui.key("root").child("voice").child("panel") }
+
+pub fn Voice.active(v: Voice) -> bool { !(v.step is .Off) }
+
+/// Whether there is news to look for.
+pub fn Voice.busy(v: Voice) -> bool { v.active() || v.loading || v.reading || !v.loads.is_empty() || !v.ears.is_empty() || !v.says.is_empty() }
+
+/// Whether the person can speak now, so that there are buttons for it.
+pub fn State.can_talk(s: State) -> bool { s.front.voice && s.voice.have }
+
+pub fn State.on_voice(mut s: State, press: VoicePress, mut cmds: ui.Cmds<Msg>) needs { Ruler, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match press {
+        .Talk { to } => s.talk(to, mut cmds)
+        .Stop => { if s.voice.reading { s.end_reading() } else { s.stop_talk() } }
+        .Cancel => { if s.voice.reading { s.end_reading() } else { s.drop_talk() } }
+        .Open => {
+            if s.is_covered() && !s.voice.open { return }
+            s.open_voice(mut cmds)
+        }
+        .Close => { s.voice.open = false; s.voice.say = ""; s.voice.refused = false; s.voice.sure = false; cmds.focus(page_id()); s.flush_held(mut cmds) }
+        .Get => {
+            s.voice.say = ""
+            s.voice.sure = false
+            s.voice.have = has_voice(voice_folder())
+            if s.voice.have { s.turn_voice(true) } else if !s.voice.loading { s.voice.loading = true; s.voice.checking = false; s.voice.loads.push(.Fetch { dir: voice_folder() }) }
+            cmds.focus(voice_id())
+        }
+        .Halt => { if s.voice.loading { s.voice.loads.push(.Halt); s.voice.loading = false }; cmds.focus(voice_id()) }
+        .Off => { s.drop_talk(); s.end_reading(); s.voice.ears.push(.Quit); s.turn_voice(false); cmds.focus(voice_id()) }
+        .Aloud => { s.front.aloud = !s.front.aloud; if !s.front.aloud { s.end_reading() }; let _ = write_prefs(folder(), s.front.prefs(s.set.dev)); cmds.focus(voice_id()) }
+        .Drop => {
+            cmds.focus(voice_id())
+            if !s.voice.sure { s.voice.sure = true; return }
+            s.voice.sure = false
+            s.drop_talk()
+            s.end_reading()
+            s.voice.ears.push(.Quit)
+            s.turn_voice(false)
+            s.voice.have = false
+            s.voice.loads.push(.Drop { dir: voice_folder() })
+        }
+        .Allow => {
+            let cmd = std.sys.command("/usr/bin/open")
+            cmd.args = ["x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"]
+            let _done: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        }
+    }
+    if s.voice.busy() { cmds.send(.Listen) }
+}
+
+priv fn State.turn_voice(mut s: State, on: bool) needs { std.sys.Env, std.sys.Fs } {
+    s.front.voice = on
+    let _ = write_prefs(folder(), s.front.prefs(s.set.dev))
+}
+
+priv fn State.open_voice(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs } {
+    s.menu = .None
+    s.link_open = false
+    s.set.open = false
+    s.front.over = .None
+    s.voice.open = true
+    s.voice.sure = false
+    s.voice.have = has_voice(voice_folder())
+    cmds.focus(voice_id())
+}
+
+priv fn State.talk(mut s: State, to: VoiceFor, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs } {
+    // The keys for dictating work for a question too.
+    let to: VoiceFor = if to is .Page && !(s.ai.phase is .Off) { .Ask } else { to }
+    // The same button ends it.
+    if s.voice.active() {
+        if s.voice.step is .Writing && !(s.voice.to == to) { return }
+        if s.voice.to == to { s.stop_talk(); return }
+        s.drop_talk()
+    }
+    if to is .Page && s.is_covered() { return }
+    if to is .Ask && (s.ai.phase is .Off || s.ai.phase is .Writing) { return }
+    if to is .Help && (!s.help.open || s.help.busy) { return }
+    if !s.can_talk() {
+        // The panel for Claude has to go for the one that explains this.
+        if !s.is_covered() { s.open_voice(mut cmds) }
+        return
+    }
+    s.end_reading()
+    if to is .Page { s.front.over = .None; s.menu = .None }
+    cmds.focus(match to { .Page => page_id(), .Ask => prompt_id(), .Help => help_id() })
+    s.voice.run += 1
+    s.voice.to = to
+    s.voice.step = .Opening
+    s.voice.waits = false
+    s.voice.level = 0
+    s.voice.heard = ""
+    s.voice.language = ""
+    s.voice.ears.push(.Start { run: s.voice.run, ask: !(to is .Page) })
+}
+
+/// Closes the microphone. What was said is still written down.
+priv fn State.stop_talk(mut s: State) {
+    match s.voice.step {
+        // Nothing was said yet.
+        .Opening => s.drop_talk()
+        .Hearing => { s.voice.step = .Writing; s.voice.ears.push(.Stop) }
+        _ => {}
+    }
+}
+
+/// Ends it and forgets what was said and isn't written yet.
+pub fn State.drop_talk(mut s: State) {
+    if !s.voice.active() { return }
+    s.voice.ears.push(.Cancel { run: s.voice.run })
+    s.voice.step = .Off
+    s.voice.heard = ""
+}
+
+pub fn State.end_reading(mut s: State) {
+    s.voice.asked = 0
+    if s.voice.reading { s.voice.reading = false; s.voice.says.push(.Hush) }
+}
+
+/// Ends a question when the panel it was for is gone.
+pub fn State.check_talk(mut s: State) {
+    if !s.voice.active() { return }
+    let gone = match s.voice.to { .Page => false, .Ask => s.ai.phase is .Off || s.ai.phase is .Writing, .Help => !s.help.open || s.help.busy }
+    if gone { s.drop_talk() }
+}
+
+/// Words with the space they need after what is already there.
+pub fn spaced(before: str, words: str) -> str {
+    if before.is_empty() || words.is_empty() { return words.clone() }
+    let last = before.byte(before.len() - 1)
+    let joined = last == ' ' || last == '\n' || last == '(' || last == '"' || last == '/' || last == '-' || before.ends_with(CELL) || before.ends_with(ROW_END)
+    if joined { words.clone() } else { " $words" }
+}
+
+/// Puts words at the caret, as if they were typed.
+priv fn State.put_words(mut s: State, words: str, mut cmds: ui.Cmds<Msg>) needs { Ruler } {
+    s.menu = .None
+    let at = s.ed.range().0
+    let before = s.ed.blocks[at.block].text[0..at.at].clone()
+    s.ed.type_text(spaced(before, words))
+    s.edited(mut cmds)
+}
+
+/// Writes what was said while a panel was open.
+priv fn State.flush_held(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Ruler } {
+    if s.voice.held.is_empty() || s.is_covered() { return }
+    let words = std.mem.replace(mut s.voice.held, "")
+    s.put_words(words, mut cmds)
+}
+
+pub fn State.take_voice(mut s: State, move n: VoiceNews, mut cmds: ui.Cmds<Msg>) needs { Ruler, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let now = s.voice.run
+    match n {
+        .Got { bytes } => { s.voice.bytes = bytes; s.voice.checking = false }
+        .Checking => { s.voice.checking = true }
+        .Fetched => {
+            // The person may have pressed Stop just before the end.
+            let wanted = s.voice.loading
+            s.voice.loading = false
+            s.voice.checking = false
+            s.voice.have = has_voice(voice_folder())
+            if s.voice.have && !wanted { return }
+            if s.voice.have { s.turn_voice(true); if !s.voice.open { s.note = "You can speak to Blocks now" } } else { s.voice.say = "The model couldn't be read back from the disk. Try again." }
+        }
+        .Missed { why } => { s.voice.loading = false; s.voice.checking = false; s.voice.say = why.clone(); if !s.voice.open { s.note = "The speech model didn't arrive" } }
+        .Dropped { ok } => { s.voice.bytes = 0; if !ok { s.voice.say = "Not everything could be deleted." } }
+        .Asking { run } => { if run == now && s.voice.step is .Opening { s.voice.waits = true } }
+        .Hearing { run } => { if run == now && s.voice.step is .Opening { s.voice.step = .Hearing; s.voice.waits = false } }
+        .Level { run, level } => { if run == now { s.voice.level = level } }
+        .Closed { run } => { if run == now && s.voice.active() { s.voice.step = .Writing; s.voice.level = 0 } }
+        .Words { run, language, text } => {
+            if run != now || !s.voice.active() { return }
+            s.voice.language = language.clone()
+            if s.voice.to is .Page {
+                if s.is_covered() { s.voice.held.push(spaced(s.voice.held, text)) } else { s.flush_held(mut cmds); s.put_words(text, mut cmds) }
+            } else { s.voice.heard.push(spaced(s.voice.heard, text)) }
+        }
+        .Heard { run } => {
+            if run != now || !s.voice.active() { return }
+            s.voice.step = .Off
+            let words = std.mem.replace(mut s.voice.heard, "")
+            if words.trim().is_empty() { if !(s.voice.to is .Page) { s.note = "Heard nothing" }; return }
+            match s.voice.to {
+                .Page => {}
+                .Ask => { if !(s.ai.phase is .Off) && !(s.ai.phase is .Writing) { let all = "${s.ai.prompt}${spaced(s.ai.prompt, words)}"; s.ask_words(all, mut cmds) } }
+                .Help => {
+                    s.help.text = "${s.help.text}${spaced(s.help.text, words)}"
+                    let was = s.help.run
+                    s.on_help(.Send, mut cmds)
+                    if s.help.run != was { s.voice.asked = s.help.run; s.voice.asked_in = code_of(s.voice.language) }
+                }
+            }
+        }
+        .Deaf { run, why } => {
+            if run != now || !s.voice.active() { return }
+            s.voice.step = .Off
+            s.voice.heard = ""
+            s.voice.refused = why is .Refused
+            s.voice.say = match why {
+                .Refused => "macOS doesn't let Blocks use the microphone. Allow it in System Settings, under Privacy & Security, Microphone. Then try again."
+                .NoMicrophone => "There is no microphone that works. Connect one and try again."
+                .NoModel => "The speech model can't be read. Delete it and download it again."
+                .Broken => "Listening stopped unexpectedly. Try again."
+            }
+            if s.is_covered() || s.help.open { s.note = if why is .Refused { "Blocks may not use the microphone" } else { "Couldn't listen" } }
+            if !s.is_covered() { s.open_voice(mut cmds) }
+        }
+        .Said => { s.voice.reading = false }
+    }
+}
+
+/// Reads an answer of the help chat when its question was spoken.
+pub fn State.read_answer(mut s: State, run: u64, text: str) {
+    if s.voice.asked != run || run == 0 { return }
+    s.voice.asked = 0
+    let words = aloud(text)
+    if !s.front.aloud || !s.can_talk() || words.is_empty() { return }
+    s.voice.says.push(.Say { text: move words, code: s.voice.asked_in.clone() })
+    s.voice.reading = true
+}
+
+// --- How it looks -------------------------------------------------------------
+
+pub fn mic_dot(s: State, mut v: ui.View<Msg>, name: str, to: VoiceFor) needs { Paint } {
+    let on = s.voice.active() && s.voice.to == to
+    dot(mut v, name, if on { "mic.fill" } else { "mic" }, if on { "Stop listening" } else { match to { .Page => "Dictate", .Ask => "Say it to Claude", .Help => "Ask out loud" } }, on, .Voice { press: .Talk { to } })
+}
+
+pub fn megabytes(n: u64) -> str { if n >= 1_000_000_000 { "${n / 1_000_000_000}.${n / 100_000_000 % 10} GB" } else { "${n / 1_000_000} MB" } }
+
+/// What Blocks hears, at the bottom of the window.
+pub fn draw_hearing(s: State, mut v: ui.View<Msg>, left: f32, w: f32, vh: f32) needs { Paint } {
+    if !s.voice.active() && !s.voice.reading { return }
+    let clear = v.style(ui.Style { overlay: true, blocks_input: false })
+    let wide: f32 = 330.0
+    let up: f32 = if s.front.gone.is_some() { 112.0 } else { 62.0 }
+    v.stack("hearing", ui.Box { w: .Fill, h: .Fill, style: clear, pad: ui.Insets { left: left + std.num.max((w - wide) / 2.0, 0.0), top: std.num.max(vh - up, 0.0) } }) { mut v =>
+        let look = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ink()), pad: ui.Insets { left: 14.0, right: 6.0 } })
+        v.row("panel", ui.Box { w: .Fixed(wide), h: .Fixed(42.0), align: .Center, gap: 10.0, style: look }) { mut v =>
+            v.row("bars", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, gap: 2.0 }) { mut v =>
+                for i in 0..5 {
+                    let part: [f32; 5] = [0.5, 0.8, 1.0, 0.7, 0.45]
+                    let tall = if s.voice.step is .Hearing { 3.0 + s.voice.level.to_f32() / 100.0 * 19.0 * part[i] } else { 3.0 }
+                    let bar = v.style(ui.Style { bg: .Some(orange()) })
+                    v.stack_at("b", i, ui.Box { w: .Fixed(3.0), h: .Fixed(tall), style: bar }) { mut _v => {} }
+                }
+            }
+            let st = v.style(ui.Style { font: ui.Font.sized(13.5, SANS), color: .Some(paper()) })
+            v.text("t", if s.voice.reading { "Reading the answer" } else { match s.voice.step {
+                .Opening => if s.voice.waits { "Allow the microphone" } else { "One moment…" }
+                .Hearing => match s.voice.to { .Page => "Listening", .Ask => "Say what Claude should do", .Help => "Ask your question" }
+                _ => "Writing it down…"
+            } }, st)
+            v.space()
+            if !(s.voice.step is .Writing) {
+                let back = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(ink()), hover_bg: .Some(ui.Color.over_srgb(ink(), paper(), 0.15)), pad: ui.Insets.xy(12.0, 0.0) })
+                let label = if s.voice.step is .Hearing && !(s.voice.to is .Page) { "Done" } else { "Stop" }
+                v.row("stop", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, style: back }) { mut v =>
+                    let b = v.style(ui.Style { font: ui.Font.sized(13.5, SANS_BOLD), color: .Some(orange()) })
+                    v.text("n", label, b)
+                }
+                v.on_click(.Voice { press: .Stop })
+                v.describe_click_label(label)
+            }
+        }
+    }
+}
+
+priv fn voice_reply(move e: ui.InputEvent) -> ui.Reply<Msg> {
+    if e.kind is .Key { key } {
+        if key is .Escape { return .Send(.Voice { press: .Close }) }
+        if e.mods.cmd { return .Pass }
+    }
+    if e.kind is .Key { .. } || e.kind is .Text { .. } { .Take } else { .Pass }
+}
+
+/// The panel that explains speaking, fetches the model and turns it off again.
+pub fn draw_voice(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) needs { Paint } {
+    if !s.voice.open { return }
+    let on = s.can_talk()
+    let w: f32 = 460.0
+    let h: f32 = (if on { 318.0 } else { 262.0 }) + (if s.voice.say.is_empty() { 0.0 } else { 58.0 })
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(veil()) })
+    v.stack("voice", ui.Box { w: .Fill, h: .Fill, style: scrim, pad: ui.Insets { left: std.num.max((vw - w) / 2.0, 0.0), top: std.num.max((vh - h) / 2.5, 0.0) } }) { mut v =>
+        let look = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(paper()), border: .Some(edge()), border_w: 1.0, shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.08, pad: ui.Insets.all(22.0) })
+        v.col("panel", ui.Box { w: .Fixed(w), h: .Fixed(h), gap: 11.0, style: look }) { mut v =>
+            let title = v.style(ui.Style { font: ui.Font.sized(20.0, TITLE_FACE), color: .Some(ink()) })
+            let body = v.style(ui.Style { font: ui.Font.sized(13.0, SANS), color: .Some(soft()) })
+            let bad = v.style(ui.Style { font: ui.Font.sized(13.0, SANS), color: .Some(red()) })
+            v.text("title", "Speak to Blocks", title)
+            if on {
+                v.text("about", "Press ⇧⌘D and talk: the words come at the caret after each pause. In the panel of ⌘J and in the help chat, the microphone sends what you say to Claude.", body)
+                v.text("more", "Your voice stays on this Mac. Only the text of a question goes to Claude.", body)
+            } else {
+                v.text("about", "Dictate on a page, and ask Claude and the help chat out loud. Your voice is written down on this Mac and never leaves it.", body)
+                v.text("more", "This needs a speech model: Rumble-2-Flash, the open model of Reson8. It knows 45 languages, Dutch and English among them. It takes 1 GB on the disk, and about as much memory while you use it.", body)
+            }
+            if !s.voice.say.is_empty() { v.col("say", ui.Box { h: .Fixed(47.0) }) { mut v => v.text("t", s.voice.say, bad) } }
+            if on {
+                v.col("rows", ui.Box { w: .Fill, h: .Fixed(3.0 * ROW) }) { mut v =>
+                    row(mut v, 0, if s.front.aloud { "checkmark.circle.fill" } else { "circle" }, "Read answers aloud in the help chat", "When you asked out loud", false, if s.front.aloud { accent() } else { soft() }, .Voice { press: .Aloud })
+                    row(mut v, 1, "mic.slash", "Turn speaking off", "Keeps the model", false, soft(), .Voice { press: .Off })
+                    row(mut v, 2, "trash", if s.voice.sure { "Press again to delete the model" } else { "Turn off and delete the model" }, megabytes(voice_size()), false, if s.voice.sure { red() } else { soft() }, .Voice { press: .Drop })
+                }
+            } else if s.voice.loading {
+                let all = w - 44.0
+                let part = std.num.min(s.voice.bytes.to_f32() / voice_size().to_f32(), 1.0)
+                let rail = v.style(ui.Style { bg: .Some(border()) })
+                let fill = v.style(ui.Style { bg: .Some(accent()) })
+                v.row("bar", ui.Box { w: .Fixed(all), h: .Fixed(6.0), style: rail }) { mut v => v.stack("fill", ui.Box { w: .Fixed(std.num.max(all * part, 1.0)), h: .Fixed(6.0), style: fill }) { mut _v => {} } }
+                v.text("far", if s.voice.checking { "Checking what came…" } else { "${megabytes(s.voice.bytes)} of ${megabytes(voice_size())}. You can close this and go on writing." }, body)
+            }
+            v.space()
+            v.row("foot", ui.Box { align: .Center, gap: 8.0, h: .Fixed(30.0) }) { mut v =>
+                if s.voice.refused { push(mut v, "allow", "Open System Settings", true, .Voice { press: .Allow }) }
+                if !on && s.voice.loading { push(mut v, "halt", "Stop the download", false, .Voice { press: .Halt }) }
+                if !on && !s.voice.loading { push(mut v, "get", if s.voice.have { "Turn on" } else if s.voice.bytes > 0 { "Go on with the download" } else { "Download and turn on" }, true, .Voice { press: .Get }) }
+                push(mut v, "close", if on || s.voice.loading { "Close" } else { "Not now" }, false, .Voice { press: .Close })
+            }
+        }
+        v.on_input { move e => voice_reply(move e) }
+        v.describe_label("Speak to Blocks")
+    }
+}

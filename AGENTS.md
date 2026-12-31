@@ -32,6 +32,25 @@ isn't in an app. A script that opens the preview shows a real window. Deleting a
   added to (`past`), and answers go back as they came, or Claude refuses them. Tools may only do what can be undone and
   stays on this Mac.
 
+## Voice
+
+- The model is Rumble-2-Flash of Reson8, which only turns speech into text. It is never in the app or the repository:
+  `voice.blood` downloads it at a fixed version, goes on where a download stopped, and uses a file only when its SHA-256 is the
+  one written there. A new version of the model needs new sums, and a look at `vendor/qwen-asr/README.md`.
+- `native/voice.c` is the helper, the same program started as `blocks --voice-engine FOLDER`. It records, finds speech and
+  silence, and runs the model with the C code in `vendor/qwen-asr`. The lines it takes and gives are at its top. It ends when
+  its input does. Nothing of the sound is written to disk or to a log.
+- `voicedesk.blood` is what the person sees: `VoiceFor` says where words go. A spoken request to Claude is sent at once, but
+  its text still waits for "Keep". Listening never starts by itself.
+- Answers are read by `/usr/bin/say`, with the text on its standard input.
+- Blood allows no `-ffast-math` in `c_flags`; the model is about 3% slower without it.
+- A release with the hardened runtime needs the entitlement `com.apple.security.device.audio-input`, or macOS gives silence.
+  A build signed with `-` is a new app to macOS each time, so it asks for the microphone again.
+
+To test without a microphone, set `BLOCKS_TEST_SOUND=file.wav` (16 kHz, mono, 16 bits; `say -o` and `afconvert` make one),
+`BLOCKS_VOICE_FOLDER` for the model, and `BLOCKS_TEST_SAY=file`, which takes what would be said.
+`BLOCKS_TEST_VOICE_URL=http://127.0.0.1:PORT` is a server to download from.
+
 ## Importing
 
 `import/` (`blocks.importer`) reads documents, modelled on Firecrawl's anydoc (https://github.com/firecrawl/anydoc): one

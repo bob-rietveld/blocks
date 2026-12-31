@@ -1,0 +1,104 @@
+/// Speaking to Blocks, without a microphone or the model.
+namespace blocks.voice_tests
+
+test "lines of the helper become news" {
+    assert blocks.ear_news("hear\t3") is .Some(.Hearing { run: 3 })
+    assert blocks.ear_news("level\t3\t41") is .Some(.Level { run: 3, level: 41 })
+    let .Some(.Words { run, language, text }) = blocks.ear_news("text\t4\tDutch\tGoede morgen.") else { assert false; return }
+    assert run == 4 && language == "Dutch" && text == "Goede morgen."
+    assert blocks.ear_news("fail\t4\tmic") is .Some(.Deaf { run: 4, why: .Refused })
+    for bad in ["", "hear", "hear\tx", "text\t4\tDutch", "level\t1\tloud", "other\t1"] { assert blocks.ear_news(bad) is .None }
+}
+
+test "words get a space only where one belongs" {
+    assert blocks.spaced("", "Hi.") == "Hi."
+    assert blocks.spaced("One.", "Two.") == " Two."
+    assert blocks.spaced("One. ", "Two.") == "Two."
+    assert blocks.spaced("(", "two") == "two"
+    assert blocks.spaced("één", "twee") == " twee"
+}
+
+test "an answer is read without marks and code" {
+    assert blocks.aloud("Press **Publish**.\n\n- Choose\n- Go!\n\n```\nplot(1)\n```\n") == "Press Publish.\nChoose.\nGo!\n"
+    assert blocks.aloud("```\nx\n```\n") == ""
+}
+
+test "the voice fits the language, and is a person's" {
+    let list = "Bells               en_US    # Hello!\nDaniel              en_GB    # Hello!\nEddy (Dutch (Netherlands)) nl_NL  # Hallo!\nEllen               nl_BE    # Hallo!\nSamantha            en_US    # Hello!\nXander (Premium)    nl_NL    # Hallo!\n"
+    assert blocks.voice_for(list, "nl") == "Xander (Premium)"
+    assert blocks.voice_for(list, "en") == "Samantha"
+    assert blocks.voice_for(list, "fr") == ""
+    assert blocks.voice_for(list, "") == ""
+    assert blocks.code_of("Dutch") == "nl"
+    assert blocks.code_of("Klingon") == ""
+}
+
+test "the model comes over https, from where it stopped" {
+    let c = blocks.voice_config("https://a.example/x", 500, false)
+    assert c.contains("continue-at = 500\n")
+    assert c.contains("proto = \"=https\"") && c.contains("proto-redir = \"=https\"")
+    assert !blocks.voice_config("https://a.example/x", 0, false).contains("continue-at")
+}
+
+priv fn talking(dir: str) -> blocks.State needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, blocks.Ruler } {
+    let s = blocks.State.start(dir, blocks.SUBSTANCE, 0)
+    s.front.voice = true
+    s.voice.have = true
+    s
+}
+
+test "dictated words go to the caret, and undo takes them out" {
+    provide { std.sys.Host, blocks.FlatRuler } {
+        let td = std.r#test.TempDir.with_prefix("blocks")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let s = talking(td.join("pages")?)
+        s.add_page()
+        let c: ui.Cmds<blocks.Msg> = ui.Cmds.new()
+        s.on_voice(.Talk { to: .Page }, mut c)
+        assert s.voice.step is .Opening
+        let run = s.voice.run
+        s.take_voice(.Hearing { run }, mut c)
+        s.take_voice(.Words { run, language: "English", text: "One." }, mut c)
+        s.take_voice(.Words { run, language: "English", text: "Two." }, mut c)
+        assert s.ed.blocks[0].text == "One. Two."
+        // What comes after it was dropped isn't written.
+        s.drop_talk()
+        s.take_voice(.Words { run, language: "English", text: "Three." }, mut c)
+        assert s.ed.blocks[0].text == "One. Two."
+        s.ed.do_undo()
+        assert s.ed.blocks[0].text.is_empty()
+    }
+}
+
+test "words said while a panel is open wait for it" {
+    provide { std.sys.Host, blocks.FlatRuler } {
+        let td = std.r#test.TempDir.with_prefix("blocks")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let s = talking(td.join("pages")?)
+        s.add_page()
+        let c: ui.Cmds<blocks.Msg> = ui.Cmds.new()
+        s.on_voice(.Talk { to: .Page }, mut c)
+        let run = s.voice.run
+        s.take_voice(.Hearing { run }, mut c)
+        s.key_open = true
+        s.take_voice(.Words { run, language: "English", text: "One." }, mut c)
+        assert s.ed.blocks[0].text.is_empty()
+        assert s.voice.held == "One."
+        s.key_open = false
+        s.take_voice(.Words { run, language: "English", text: "Two." }, mut c)
+        assert s.ed.blocks[0].text == "One. Two."
+    }
+}
+
+test "without the model nothing listens" {
+    provide { std.sys.Host, blocks.FlatRuler } {
+        let td = std.r#test.TempDir.with_prefix("blocks")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let s = blocks.State.start(td.join("pages")?, blocks.SUBSTANCE, 0)
+        let c: ui.Cmds<blocks.Msg> = ui.Cmds.new()
+        s.on_voice(.Talk { to: .Page }, mut c)
+        assert s.voice.step is .Off
+        assert s.voice.open
+        assert s.voice.ears.is_empty()
+    }
+}
