@@ -1,0 +1,328 @@
+/// Keeping Blocks up to date: looking for a new version, fetching and checking it, and putting it in place
+/// of this one when Blocks quits.
+///
+/// Who may give an update is decided by its signature. A new version is only used when it meets the rule that
+/// macOS made from the certificate of the app that is running, so whoever gets hold of the server can't
+/// send something else. A copy that was built without a certificate has no such rule, and stays as it is.
+namespace blocks
+
+/// The newest release, as `tools/release.sh` describes it. The zip is beside it. The code is in a private
+/// repository, which nobody can download from; this one has only the releases.
+const UPDATES: str = "https://github.com/bob-rietveld/blocks-releases/releases/latest/download/latest.json"
+pub const UPDATES_PAGE: str = "https://github.com/bob-rietveld/blocks-releases/releases/latest"
+
+/// How often Blocks looks, and when it tries again after that went wrong, in milliseconds.
+const LOOK_EVERY: i64 = 21_600_000
+const LOOK_AGAIN: i64 = 1_800_000
+/// More than this is something else than Blocks.
+const MOST: u64 = 200_000_000
+
+@derive(std.Json)
+pub struct Release {
+    pub version: str = ""
+    pub file: str = ""
+    pub sha256: str = ""
+    pub size: u64 = 0
+    /// The oldest macOS it runs on.
+    pub macos: str = ""
+}
+
+pub enum UpdateNews {
+    Latest
+    /// It is here, checked, and goes in place when Blocks quits.
+    Ready { version: str }
+    /// There is one, but Blocks can't put it in place.
+    ByHand { version: str, why: str }
+    /// This copy was built without a certificate.
+    Homemade
+    Missed
+}
+
+@derive(Copy, Eq)
+pub enum UpdatePress { Look, Turn, Restart, Page }
+
+@derive(Copy, Eq)
+pub enum UpdateStep { None, Latest, Homemade, Missed, ByHand, Ready }
+
+pub struct Update {
+    /// Whether Blocks looks by itself. Not in a test, unless that has a server of its own.
+    pub live: bool = false
+    pub busy: bool = false
+    pub asked: bool = false
+    pub look_at: i64 = 0
+    pub step: UpdateStep = .None
+    pub version: str = ""
+    pub why: str = ""
+    /// Whether to open the new version after quitting.
+    pub again: bool = false
+}
+
+// --- What is newer, and what is ours ------------------------------------------
+
+/// The three numbers of a version such as 1.12.0.
+pub fn version_of(s: str) -> Option<(u64, u64, u64)> {
+    let p = s.split(".")
+    if p.len() != 3 { return .None }
+    let n: Vec<u64> = []
+    for x in p {
+        if x.is_empty() || x.len() > 6 { return .None }
+        for i in 0..x.len() { if x.byte(i) < '0' || x.byte(i) > '9' { return .None } }
+        n.push(std.num.parse_u64(x) catch { _ => return .None })
+    }
+    .Some((n[0], n[1], n[2]))
+}
+
+pub fn is_newer(a: str, b: str) -> bool {
+    let .Some(x) = version_of(a) else { return false }
+    let .Some(y) = version_of(b) else { return false }
+    if x.0 != y.0 { return x.0 > y.0 }
+    if x.1 != y.1 { return x.1 > y.1 }
+    x.2 > y.2
+}
+
+/// Whether a Mac with macOS `have`, such as 15.6, is new enough for `need`.
+pub fn runs_on(have: str, need: str) -> bool {
+    !is_newer(three(need), three(have))
+}
+
+priv fn three(s: str) -> str { let n = s.split(".").len(); if n == 1 { "$s.0.0" } else if n == 2 { "$s.0" } else { s.clone() } }
+
+/// What the server says about the newest release; none when it makes no sense.
+pub fn release_in(text: str) -> Option<Release> {
+    let r = std.json.decode<Release>(text) catch { _ => return .None }
+    if version_of(r.version) is .None || r.file != "Blocks-${r.version}.zip" { return .None }
+    if r.sha256.len() != 64 || r.size == 0 || r.size > MOST { return .None }
+    for i in 0..64 { let c = r.sha256.byte(i); if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return .None } }
+    .Some(move r)
+}
+
+/// The rule for later versions in what `codesign -d -r-` prints. An app without a certificate only has the
+/// rule that it is itself.
+pub fn rule_in(text: str) -> Option<str> {
+    for line in text.lines() {
+        let l = line.trim()
+        if !l.starts_with("designated => ") { continue }
+        let rule = l[14..l.len()].clone()
+        if rule.contains("identifier ") && rule.contains("certificate ") { return .Some(move rule) }
+    }
+    .None
+}
+
+/// The app that a program is in; empty when it isn't in one.
+pub fn app_in(me: str) -> str {
+    let tail = ".app/Contents/MacOS/blocks"
+    if me.ends_with(tail) { me[0..(me.len() - tail.len() + 4)].clone() } else { "" }
+}
+
+// --- Fetching and checking ----------------------------------------------------
+
+/// What a program prints, or none when it went wrong.
+priv fn told_by(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    let out = std.sys.Process.run(cmd) catch { _ => return .None }
+    .Some(out.stdout.trim().clone())
+}
+
+priv fn did(program: str, args: Vec<str>) -> bool needs { std.sys.Process } { told_by(program, args).is_some() }
+
+priv fn rule_of(app: str) -> Option<str> needs { std.sys.Process } {
+    let .Some(text) = told_by("/usr/bin/codesign", ["-d", "-r-", app.clone()]) else { return .None }
+    rule_in(text)
+}
+
+/// Whether an app is whole, comes from who made this one, and is the version it should be.
+priv fn is_ours(app: str, rule: str, version: str) -> bool needs { std.sys.Process } {
+    if !did("/usr/bin/codesign", ["--verify", "--deep", "--strict", "-R=$rule", app.clone()]) { return false }
+    told_by("/usr/bin/plutil", ["-extract", "CFBundleShortVersionString", "raw", "-o", "-", "$app/Contents/Info.plist"]) is .Some(v) && v == version
+}
+
+/// Settings for curl. They go to its standard input.
+pub fn update_config(url: str, to: str, most: u64, trial: bool) -> str {
+    let how = if trial { "=http" } else { "=https" }
+    "url = ${curl_quote(url)}\noutput = ${curl_quote(to)}\nlocation\nmax-redirs = 5\nproto = \"$how\"\nproto-redir = \"$how\"\nuser-agent = \"Blocks (Mac app)\"\nfail\nsilent\nmax-filesize = $most\nconnect-timeout = 20\nspeed-limit = 1000\nspeed-time = 30\n"
+}
+
+priv fn fetch_to(url: str, to: str, most: u64, trial: bool) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.args = ["-q", "-K", "-"]
+    let how = std.sys.SpawnOptions.piped()
+    how.stderr = .Null
+    let child = std.sys.spawn_io(cmd, how) catch { _ => return false }
+    let ok = true
+    child.write_all(update_config(url, to, most, trial)) catch { _ => { ok = false } }
+    child.close_stdin()
+    if !ok { child.abort(); return false }
+    // It prints nothing, so this only waits for curl to end.
+    let nothing = std.bytes.Bytes.new()
+    let done = false
+    while true {
+        let gone = child.try_wait() catch { _ => break }
+        if gone is .Some(status) { done = status == .Code { code: 0 }; break }
+        let _ = child.read_stdout_within(mut nothing, 200_000_000) catch { _ => 0 }
+    }
+    child.abort()
+    done
+}
+
+priv fn drop_all(path: str) needs { std.sys.Process } { let _ = did("/bin/rm", ["-rf", path.clone()]) }
+
+/// Where a new version waits, beside the pages.
+priv fn waiting(main: str) -> str { "$main/update" }
+
+/// Looks for a new version, and has it ready when there is one.
+priv fn look_for(app: str, main: str, from: str, trial: bool) -> UpdateNews needs { std.sys.Process, std.sys.Fs } {
+    if app.is_empty() { return .Homemade }
+    let .Some(rule) = rule_of(app) else { return .Homemade }
+    let dir = waiting(main)
+    std.sys.Fs.make_dir_all(dir) catch { _ => return .Missed }
+    let note = "$dir/latest.json"
+    if !fetch_to(from, note, 65_536, trial) { return .Missed }
+    let text = std.sys.Fs.read_text(note) catch { _ => return .Missed }
+    let .Some(r) = release_in(text) else { return .Missed }
+    if !is_newer(r.version, VERSION) { drop_all(dir); return .Latest }
+    let mac = told_by("/usr/bin/sw_vers", ["-productVersion"]) ?? ""
+    if !r.macos.is_empty() && !runs_on(mac, r.macos) { return .ByHand { version: r.version.clone(), why: "Blocks ${r.version} needs macOS ${r.macos} or later." } }
+    // macOS runs an app from a hidden place, which can't be changed, until it is moved out of Downloads.
+    let up = std.path.parent(app) catch { _ => return .Missed }
+    if app.contains("/AppTranslocation/") || !did("/bin/test", ["-w", up]) || !did("/bin/test", ["-w", app.clone()]) {
+        return .ByHand { version: r.version.clone(), why: "Blocks can't change itself where it is now. Move it to Applications, or download the new version." }
+    }
+    let ready = "$dir/Blocks.app"
+    if is_ours(ready, rule, r.version) { return .Ready { version: r.version.clone() } }
+    let (zip, open) = ("$dir/new.zip", "$dir/new")
+    for old in [zip.clone(), open.clone(), ready.clone()] { drop_all(old) }
+    let base = from[0..(from.len() - "latest.json".len())].clone()
+    let ok = fetch_to("$base${r.file}", zip, r.size, trial) && told_by("/usr/bin/shasum", ["-a", "256", zip.clone()]) is .Some(sum) && sum.starts_with(r.sha256)
+    if ok { ok = did("/usr/bin/ditto", ["-x", "-k", zip.clone(), open.clone()]) && is_ours("$open/Blocks.app", rule, r.version) }
+    if ok { std.sys.Fs.rename("$open/Blocks.app", ready) catch { _ => { ok = false } } }
+    for old in [move zip, move open] { drop_all(old) }
+    if ok { .Ready { version: r.version.clone() } } else { .Missed }
+}
+
+/// Puts the version that waits in place of this one. The running program doesn't notice: its files stay
+/// until it ends. When something goes wrong, the app that was there is still there.
+priv fn install(app: str, main: str, version: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if app.is_empty() || version_of(version) is .None { return false }
+    let .Some(rule) = rule_of(app) else { return false }
+    let up = std.path.parent(app) catch { _ => return false }
+    // Copied first, since the pages can be on another disk than the app. After that it is only names.
+    let (new, old) = ("$up/.Blocks-new.app", "$up/.Blocks-old.app")
+    drop_all(new)
+    drop_all(old)
+    if !did("/usr/bin/ditto", ["${waiting(main)}/Blocks.app", new.clone()]) || !is_ours(new, rule, version) { drop_all(new); return false }
+    std.sys.Fs.rename(app, old) catch { _ => { drop_all(new); return false } }
+    let ok = true
+    std.sys.Fs.rename(new, app) catch { _ => { ok = false } }
+    if !ok { std.sys.Fs.rename(old, app) catch { _ => {} }; drop_all(new); return false }
+    drop_all(old)
+    drop_all(waiting(main))
+    true
+}
+
+/// The app this program is in.
+priv fn own_app() -> str needs { std.sys.Process } { app_in(std.sys.Process.self_path() catch { _ => "" }) }
+
+/// The last thing Blocks does.
+pub fn State.end_update(s: State) needs { std.sys.Process, std.sys.Fs } {
+    let app = own_app()
+    if s.update.step is .Ready && (s.front.fresh || s.update.again) { let _ = install(app, s.dir, s.update.version) }
+    // Also when it couldn't be put in place: the person asked for Blocks to come back.
+    if s.update.again && !app.is_empty() { let _ = did("/usr/bin/open", ["-n", app]) }
+}
+
+priv fn update_worker(asks: std.sync.Channel<str>, news: std.sync.Channel<UpdateNews>, from: str, trial: bool) needs { std.sys.Process, std.sys.Fs } {
+    let app = own_app()
+    while true {
+        let main = asks.recv() catch { _ => return }
+        let _ = news.send(look_for(app, main, from, trial))
+    }
+}
+
+/// The server of a test, from `BLOCKS_TEST_UPDATE_URL`; empty when there is none.
+pub fn update_trial() -> str needs { std.sys.Env } {
+    let other = std.os.env("BLOCKS_TEST_UPDATE_URL") catch { _ => "" }
+    if other.starts_with("http://127.0.0.1:") && other.ends_with("/latest.json") { other } else { "" }
+}
+
+/// Runs `body` with the worker that looks for updates. Asking it is sending it the folder of the pages.
+@inline
+pub fn with_update(body: |std.sync.Channel<str>, std.sync.Channel<UpdateNews>| -> ()) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let asks = std.sync.Channel.unbounded<str>()
+    let news = std.sync.Channel.unbounded<UpdateNews>()
+    let other = update_trial()
+    let trial = !other.is_empty()
+    let from = if trial { move other } else { UPDATES.clone() }
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        tasks.push_linear(fork { update_worker(asks, news, from, trial) })
+        body(asks, news)
+        std.sync.Channel.close(asks)
+        tasks.drain_with { move task => task.join_ok() }
+    }
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move news)
+}
+
+// --- What the person sees -----------------------------------------------------
+
+/// Looks by itself every few hours. A Mac that slept looks soon after it wakes.
+pub fn State.beat_update(mut s: State, now: i64) {
+    if !s.update.live || !s.front.fresh || s.update.busy || now < s.update.look_at { return }
+    // Starting Blocks goes first.
+    if s.update.look_at == 0 { s.update.look_at = now + 5000; return }
+    s.look_for_update(now)
+}
+
+priv fn State.look_for_update(mut s: State, now: i64) {
+    s.update.busy = true
+    s.update.asked = true
+    s.update.look_at = now + LOOK_EVERY
+}
+
+pub fn State.take_update(mut s: State, move n: UpdateNews, now: i64) {
+    s.update.busy = false
+    match move n {
+        .Latest => { s.update.step = .Latest; s.update.version = "" }
+        .Homemade => { s.update.step = .Homemade }
+        .Ready { version } => { s.update.step = .Ready; s.update.version = move version }
+        .ByHand { version, why } => { s.update.step = .ByHand; s.update.version = move version; s.update.why = move why }
+        // What was found before stays.
+        .Missed => { if !(s.update.step is .Ready) && !(s.update.step is .ByHand) { s.update.step = .Missed }; s.update.look_at = now + LOOK_AGAIN }
+    }
+}
+
+pub fn State.on_update(mut s: State, press: UpdatePress, now: i64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    match press {
+        .Look => { if !s.update.busy { s.look_for_update(now) } }
+        .Turn => {
+            s.front.fresh = !s.front.fresh
+            s.update.look_at = 0
+            if !write_prefs(s.dir, s.front.prefs(s.set.dev)) { s.set.say = "The choice couldn't be saved." }
+        }
+        .Restart => {
+            if !(s.update.step is .Ready) { return }
+            if !s.can_leave() { s.note = "This page couldn't be saved, so Blocks stays open"; return }
+            s.update.again = true
+            cmds.quit()
+        }
+        .Page => {
+            let cmd = std.sys.command("/usr/bin/open")
+            cmd.args = [UPDATES_PAGE.clone()]
+            let _done = std.sys.Process.run(cmd) catch { _ => { s.note = "Couldn't open the link"; return } }
+        }
+    }
+}
+
+/// The row in the settings: its label, what stands at its end, and what it does.
+pub fn Update.row(u: Update) -> (str, str, UpdatePress) {
+    if u.busy { return ("Looking for updates…", "", .Look) }
+    match u.step {
+        .Ready => ("Restart to update", "Blocks ${u.version}", .Restart)
+        .ByHand => ("Download Blocks ${u.version}…", "", .Page)
+        .Latest => ("Check for updates", "Up to date", .Look)
+        .Homemade => ("Check for updates", "Built on this Mac", .Look)
+        .Missed => ("Check for updates", "Couldn't check", .Look)
+        .None => ("Check for updates", "", .Look)
+    }
+}

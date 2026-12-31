@@ -67,6 +67,20 @@ To test without a microphone, set `BLOCKS_TEST_SOUND=file.wav` (16 kHz, mono, 16
 `BLOCKS_VOICE_FOLDER` for the model, and `BLOCKS_TEST_SAY=file`, which takes what would be said.
 `BLOCKS_TEST_VOICE_URL=http://127.0.0.1:PORT` is a server to download from.
 
+## Updates
+
+`update.blood` looks for a release, checks it and puts it in place. The worker `look_for` leaves a checked app in `update/`
+beside the pages; `end_update` is the last thing before Blocks ends, and swaps the two apps by renaming them. It isn't done
+earlier, because helpers are started from the app's own program and files are read from its resources while it runs.
+
+- What may be installed is decided by `rule_of`: the designated requirement that macOS made from the certificate of the app
+  that runs. An app signed with `-` has none and never updates, so builds of your own are left alone. **Another certificate or
+  another `CFBundleIdentifier` cuts off everybody who has Blocks**: they have to download it by hand.
+- The version is in `settings.blood`, `build.sh` and `package.blood`. `tools/release.sh` stops when they differ.
+- `latest.json` has to stay readable for old versions: add fields, never change or remove one.
+- `BLOCKS_TEST_UPDATE_URL=http://127.0.0.1:PORT/latest.json` replaces the server, and lets a script look for updates too.
+  `tools/try-update.sh` plays all of it with a certificate made for the test: an update, and ones that have to be refused.
+
 ## Importing
 
 `import/` (`blocks.importer`) reads documents, modelled on Firecrawl's anydoc (https://github.com/firecrawl/anydoc): one
