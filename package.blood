@@ -1,6 +1,6 @@
 Package {
     name: "blocks"
-    version: "0.8.0"
+    version: "1.0.0"
     entry: "blocks.main"
     ffi: Ffi {
         // For the hidden web view that runs R; see engine.blood.
@@ -8,6 +8,10 @@ Package {
             "NSApplication", "NSString", "NSURL", "NSURLRequest", "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore"
             "sharedApplication", "setActivationPolicy:", "run", "stringWithUTF8String:", "URLWithString:", "requestWithURL:", "new", "alloc"
             "preferences", "setInactiveSchedulingPolicy:", "nonPersistentDataStore", "setWebsiteDataStore:", "initWithFrame:configuration:", "loadRequest:"
+            // For the window of the preview.
+            "NSWindow", "initWithContentRect:styleMask:backing:defer:", "setTitle:", "setContentView:", "setReleasedWhenClosed:", "center"
+            "makeKeyAndOrderFront:", "orderFrontRegardless", "activateIgnoringOtherApps:", "isVisible", "isMiniaturized"
+            "NSDate", "NSAutoreleasePool", "dateWithTimeIntervalSinceNow:", "finishLaunching", "nextEventMatchingMask:untilDate:inMode:dequeue:", "sendEvent:", "drain"
         ]
         macos: Link { frameworks: ["AppKit", "WebKit"] }
     }

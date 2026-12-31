@@ -116,12 +116,17 @@ pub struct Drawing {
 
 priv fn number_of(text: str) -> f32 { (std.num.parse_f64(text) catch { _ => 0.0 }).to_f32() }
 
-pub fn State.load_drawn(mut s: State) needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text("${s.dir}/images/drawn.json") catch { _ => return }
-    for m in std.json.decode<Vec<Made>>(text) catch { _ => return } {
-        if !is_picture_name(m.src) || !(std.sys.Fs.exists("${s.dir}/images/${m.src}") catch { _ => false }) { continue }
-        s.draw.made.insert(m.key.clone(), Drawn { src: m.src.clone(), w: number_of(m.w), h: number_of(m.h), deep: number_of(m.deep) })
+pub fn State.load_drawn(mut s: State) needs { std.sys.Fs } { s.draw.made = read_drawn(s.dir) }
+
+/// The pictures that were made before.
+pub fn read_drawn(dir: str) -> Map<str, Drawn> needs { std.sys.Fs } {
+    let out: Map<str, Drawn> = Map.new()
+    let text = std.sys.Fs.read_text("$dir/images/drawn.json") catch { _ => return out }
+    for m in std.json.decode<Vec<Made>>(text) catch { _ => return out } {
+        if !is_picture_name(m.src) || !(std.sys.Fs.exists("$dir/images/${m.src}") catch { _ => false }) { continue }
+        out.insert(m.key.clone(), Drawn { src: m.src.clone(), w: number_of(m.w), h: number_of(m.h), deep: number_of(m.deep) })
     }
+    out
 }
 
 priv fn State.save_drawn(s: State) needs { std.sys.Fs } {

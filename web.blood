@@ -1,0 +1,578 @@
+/// A page as a web page, the way readers get it from Substance: the same elements and names as its
+/// published document (`PublishedDocument.tsx` there), so the look carries over. The preview shows it
+/// and the export saves it.
+namespace blocks
+
+/// The width of the text of an article there, in points.
+const ARTICLE: u64 = 704
+const WORDS_A_MINUTE: u64 = 230
+
+/// Where pictures come from: their address for a file in the `images` folder.
+pub enum Pictures {
+    /// Beside the page, for the preview.
+    Near
+    /// In the page itself, for a file that stands alone. The folder that has `images`.
+    Inside { dir: str }
+}
+
+/// A block's text goes in a page as text, whatever is in it.
+pub fn html_text(s: str) -> str {
+    let out = ""
+    let plain: u64 = 0
+    for i in 0..s.len() {
+        let name = match s.byte(i) { '&' => "&amp;", '<' => "&lt;", '>' => "&gt;", '"' => "&quot;", _ => continue }
+        out.push(s[plain..i])
+        out.push(name)
+        plain = i + 1
+    }
+    out.push(s[plain..s.len()])
+    out
+}
+
+/// An address that is safe to follow, or nothing.
+priv fn safe_address(url: str) -> str {
+    let low = lower(url.trim())
+    if low.starts_with("https://") || low.starts_with("http://") || low.starts_with("mailto:") { url.trim().clone() } else { "" }
+}
+
+priv fn css_of(t: Tint) -> str { if t is .Rgb { r, g, b } { "rgb($r,$g,$b)" } else { "inherit" } }
+
+/// What a page is made of, while it is written.
+priv struct Web {
+    out: str = ""
+    notes: Vec<str> = []
+    /// The highest heading on the page, which becomes the second level: the title is the first.
+    top: u64 = 1
+    nums: Vec<u64> = []
+}
+
+/// The article: its head with the title, its text and its notes.
+pub fn article_of(page: [Block], made: Map<str, Drawn>, pictures: Pictures, day: str) -> str needs { std.sys.Fs } {
+    let blocks = page.to_vec()
+    // Nothing shows its source, because the caret is nowhere.
+    let _ = dress(mut blocks, blocks.len(), made)
+    let w = Web { nums: numbers(blocks) }
+    let top: u64 = 6
+    let words: u64 = 0
+    for b in blocks {
+        if b.kind.is_heading() { top = std.num.min(top, std.num.max(b.kind.level(), 1)) }
+        if !b.kind.is_code() { words += count_words(b.text) }
+    }
+    w.top = top
+    let first: u64 = 1
+    let under = ""
+    if blocks.len() > 1 && is_subtitle(blocks[1]) { under = html_text(blocks[1].text.trim()); first = 2 }
+    let title = html_text(title_of(blocks))
+    w.out.push("<header class=\"head\"><div class=\"head-text\"><h1 class=\"title\"${if title.len() > 60 { " data-long" } else { "" }}>$title</h1>")
+    if !under.is_empty() { w.out.push("<p class=\"subtitle\">$under</p>") }
+    let minutes = std.num.max((words + WORDS_A_MINUTE / 2) / WORDS_A_MINUTE, 1)
+    w.out.push("<p class=\"meta\">${if day.is_empty() { "" } else { "$day · " }}$minutes min read</p></div>$BAND</header><article class=\"pub-doc\">")
+    w.range(blocks, first, blocks.len(), false, pictures)
+    if !w.notes.is_empty() {
+        w.out.push("<section class=\"pub-notes\" aria-label=\"Notes\"><ol>")
+        for i in 0..w.notes.len() { w.out.push("<li id=\"fn-${i + 1}\">${w.notes[i]} <a class=\"pub-note-back\" href=\"#fnref-${i + 1}\" aria-label=\"Back to the text\">↩</a></li>") }
+        w.out.push("</ol></section>")
+    }
+    w.out.push("</article>")
+    w.out
+}
+
+/// Whether a first line in italics is the article's subtitle, as Substance reads it.
+priv fn is_subtitle(b: Block) -> bool {
+    if !(b.kind is .Text) || b.text.trim().is_empty() || b.depth > 0 || b.col.is_some() { return false }
+    for i in 0..b.text.len() { if (b.marks[i] & ITALIC) == 0 && !is_space(b.text.byte(i)) { return false } }
+    !b.text.contains(OBJECT)
+}
+
+priv fn count_words(s: str) -> u64 {
+    let (n, inside): (u64, bool) = (0, false)
+    for i in 0..s.len() {
+        let gap = is_space(s.byte(i))
+        if !gap && !inside { n += 1 }
+        inside = !gap
+    }
+    n
+}
+
+/// Blocks `from..to`, which are beside each other or nested in one another. `set` says that they are in a column.
+priv fn Web.range(mut w: Web, blocks: [Block], from: u64, to: u64, set: bool, pictures: Pictures) needs { std.sys.Fs } {
+    let i = from
+    while i < to {
+        let b = blocks[i]
+        // What was deleted in Substance or changed there waits for a choice; readers get this Mac's.
+        if b.clash == 2 { i += 1; continue }
+        if !set && b.col is .Some(c) {
+            let end = i
+            while end < to && blocks[end].col is .Some(d) && d.list == c.list { end += 1 }
+            w.columns(blocks, i, end, pictures)
+            i = end
+            continue
+        }
+        if b.is_tab() {
+            let tabs = tab_set(blocks, i)
+            w.tabs(blocks, tabs, set, pictures)
+            i = std.num.max(nest_end(blocks, tabs[tabs.len() - 1]), i + 1)
+            continue
+        }
+        if b.kind.is_list() && !(b.kind is .Toggle) {
+            let tag = if b.kind is .Number { "ol" } else { "ul" }
+            let start = if b.kind is .Number && w.nums[i] != 1 { " start=\"${w.nums[i]}\"" } else { "" }
+            w.out.push("<$tag${if b.kind is .Todo { " class=\"pub-checklist\"" } else { "" }}$start>")
+            let kind = b.kind
+            while i < to && blocks[i].kind == kind && blocks[i].depth == b.depth && blocks[i].col == b.col {
+                let end = std.num.min(nest_end(blocks, i), to)
+                w.out.push("<li${w.side(blocks[i])}>")
+                if kind is .Todo { w.out.push("<input type=\"checkbox\" disabled${if blocks[i].done { " checked" } else { "" }}>") }
+                w.words(blocks[i], pictures)
+                w.range(blocks, i + 1, end, set, pictures)
+                w.out.push("</li>")
+                i = end
+            }
+            w.out.push("</$tag>")
+            continue
+        }
+        let end = std.num.min(nest_end(blocks, i), to)
+        w.block(blocks, i, end, set, pictures)
+        i = end
+    }
+}
+
+priv fn Web.columns(mut w: Web, blocks: [Block], from: u64, to: u64, pictures: Pictures) needs { std.sys.Fs } {
+    w.out.push("<div class=\"pub-columns\"><div>")
+    let i = from
+    while i < to {
+        let end = i
+        while end < to && blocks[end].col == blocks[i].col { end += 1 }
+        let share = if blocks[i].col is .Some(c) { std.num.clamp(std.num.parse_f64(c.width) catch { _ => 1.0 }, 0.1, 20.0) } else { 1.0 }
+        w.out.push("<div style=\"flex-grow:$share\">")
+        w.range(blocks, i, end, true, pictures)
+        w.out.push("</div>")
+        i = end
+    }
+    w.out.push("</div></div>")
+}
+
+priv fn Web.tabs(mut w: Web, blocks: [Block], tabs: [u64], set: bool, pictures: Pictures) needs { std.sys.Fs } {
+    w.out.push("<div class=\"pub-tabs\"><div class=\"pub-tab-row\" role=\"tablist\">")
+    let names: Vec<str> = []
+    for k in 0..tabs.len { let t = blocks[tabs[k]].bare_words().trim().clone(); names.push(html_text(if t.is_empty() { "Tab ${k + 1}" } else { move t })) }
+    for k in 0..tabs.len { w.out.push("<button type=\"button\" role=\"tab\" aria-selected=\"${if k == 0 { "true" } else { "false" }}\">${names[k]}</button>") }
+    w.out.push("</div>")
+    for k in 0..tabs.len {
+        w.out.push("<div class=\"pub-tab\" role=\"tabpanel\"${if k == 0 { "" } else { " data-closed" }}><h4 class=\"pub-tab-name\">${names[k]}</h4>")
+        w.range(blocks, tabs[k] + 1, nest_end(blocks, tabs[k]), set, pictures)
+        w.out.push("</div>")
+    }
+    w.out.push("</div>")
+}
+
+/// The text without what isn't words.
+priv fn Block.bare_words(b: Block) -> str { b.text.replace(OBJECT, "") }
+
+/// Its alignment and its colours.
+priv fn Web.side(w: Web, b: Block) -> str {
+    let out = ""
+    let _ = w
+    match b.attr("textAlignment") { "center" => out.push("text-align:center;"), "right" => out.push("text-align:right;"), "justify" => out.push("text-align:justify;"), _ => {} }
+    if ink_of(b.attr("textColor")) is .Some(t) { out.push("color:${css_of(t)};") }
+    if wash_of(b.attr("backgroundColor")) is .Some(t) { out.push("background:${css_of(t)};") }
+    if out.is_empty() { "" } else { " style=\"$out\"" }
+}
+
+/// One block that isn't in a list, with what is nested under it, up to `end`.
+priv fn Web.block(mut w: Web, blocks: [Block], i: u64, end: u64, set: bool, pictures: Pictures) needs { std.sys.Fs } {
+    let b = blocks[i]
+    let look = w.side(b)
+    let empty = b.text.trim().is_empty()
+    let nested = end > i + 1
+    match b.kind {
+        .Title => {}
+        .Quote => { w.out.push("<blockquote$look>"); w.words(b, pictures); w.range(blocks, i + 1, end, set, pictures); w.out.push("</blockquote>"); return }
+        .Toggle => { w.out.push("<details open$look><summary>"); w.words(b, pictures); w.out.push("</summary><div class=\"pub-children\">"); w.range(blocks, i + 1, end, set, pictures); w.out.push("</div></details>"); return }
+        .Code => w.out.push("<pre class=\"pub-code\"><code>${html_text(b.text)}</code></pre>")
+        .Divider => w.out.push("<hr>")
+        .Table => w.table(b, pictures)
+        .Image => w.picture(b, b.src, b.text, pictures)
+        .R => w.result(b, pictures)
+        .Math => {
+            if empty { return }
+            w.out.push("<div class=\"pub-equation\">")
+            if b.src.is_empty() { w.out.push("<code>${html_text(drawn_equation(b.text))}</code>") }
+            else { w.out.push("<img src=\"${address(b.src, pictures)}\" width=\"${b.px_w}\" alt=\"${html_text(drawn_equation(b.text))}\">") }
+            if !b.lead.is_empty() && b.lead.starts_with("(") { w.out.push("<span>${html_text(b.lead)}</span>") }
+            w.out.push("</div>")
+        }
+        .Diagram => {
+            if empty { return }
+            if b.src.is_empty() { w.out.push("<pre class=\"pub-code\"><code>${html_text(b.text)}</code></pre>") }
+            else { w.out.push("<figure class=\"pub-diagram\"><img src=\"${address(b.src, pictures)}\" width=\"${b.px_w}\" alt=\"Diagram\"></figure>") }
+        }
+        .Caption => {
+            // A table's caption goes above it.
+            w.out.push("<p class=\"pub-caption\"${if b.attr("label").starts_with("tbl-") { " data-above" } else { "" }}>${html_text(b.lead)}")
+            w.words(b, pictures)
+            w.out.push("</p>")
+        }
+        .Refs => { for line in b.lead.split("\n") { if !line.is_empty() { w.out.push("<p class=\"pub-reference\">${html_text(line)}</p>") } } }
+        .Control => {
+            let label = if b.attr("label").is_empty() { b.control_name() } else { b.attr("label") }
+            let value = b.control_value()
+            w.out.push("<p class=\"pub-control\"><strong>${html_text(label)}</strong> ${html_text(if b.attr("kind") == "switch" { if value == "true" { "On" } else { "Off" } } else { value })}</p>")
+        }
+        .Media => {
+            let url = safe_address(b.attr("url"))
+            let name = html_text(if b.media_name().is_empty() { url.clone() } else { b.media_name() })
+            if !name.is_empty() { w.out.push(if url.is_empty() { "<p>$name</p>" } else { "<p><a href=\"${html_text(url)}\">$name</a></p>" }) }
+        }
+        .Dash => w.out.push("<p class=\"pub-stand-in\">A dashboard shows here in Substance.</p>")
+        .App => w.out.push("<p class=\"pub-stand-in\">A Shiny app shows here in Substance.</p>")
+        .Other => w.out.push("<p class=\"pub-stand-in\">Something this app can’t show is here in Substance.</p>")
+        .Part => { w.part(blocks, i, end, set, pictures); return }
+        _ => {
+            if b.kind.is_heading() {
+                let level = std.num.min(b.kind.level() + 2 - std.num.min(w.top, b.kind.level()), 6)
+                if b.folds() { w.out.push("<details open><summary>") }
+                w.out.push("<h$level$look>")
+                w.words(b, pictures)
+                w.out.push("</h$level>")
+                if b.folds() { w.out.push("</summary>"); w.range(blocks, i + 1, end, set, pictures); w.out.push("</details>"); return }
+            } else if !empty { w.out.push("<p$look>"); w.words(b, pictures); w.out.push("</p>") }
+        }
+    }
+    if nested { w.out.push("<div class=\"pub-children\">"); w.range(blocks, i + 1, end, set, pictures); w.out.push("</div>") }
+}
+
+/// A layout part of Substance: a note, a button, a picture beside text.
+priv fn Web.part(mut w: Web, blocks: [Block], i: u64, end: u64, set: bool, pictures: Pictures) needs { std.sys.Fs } {
+    let b = blocks[i]
+    let kind = b.attr("kind")
+    let look = html_text(b.attr("look"))
+    let empty = b.text.trim().is_empty()
+    match kind {
+        "note" => {
+            let title = b.attr("title")
+            if title.is_empty() && b.folds() { title = match b.attr("look") { "good" => "Tip", "important" => "Important", "caution" => "Caution", "warning" => "Warning", _ => "Note" } }
+            if b.folds() { w.out.push("<details class=\"pub-note\" data-look=\"$look\"${if b.attr("fold") == "open" { " open" } else { "" }}><summary class=\"pub-note-title\">${html_text(title)}</summary>") }
+            else { w.out.push("<aside class=\"pub-note\" data-look=\"$look\">"); if !title.is_empty() { w.out.push("<p class=\"pub-note-title\">${html_text(title)}</p>") } }
+            if !empty { w.out.push("<p>"); w.words(b, pictures); w.out.push("</p>") }
+            w.range(blocks, i + 1, end, set, pictures)
+            w.out.push(if b.folds() { "</details>" } else { "</aside>" })
+        }
+        "button" => {
+            if empty { return }
+            let url = safe_address(b.attr("url"))
+            w.out.push("<p class=\"pub-buttons\"><a class=\"pub-button\" data-look=\"${if look == "outline" { "outline" } else { "filled" }}\"${if url.is_empty() { "" } else { " href=\"${html_text(url)}\"" }}>${html_text(b.bare_words())}</a></p>")
+            w.range(blocks, i + 1, end, set, pictures)
+        }
+        "beside" => {
+            let words = if empty { "" } else { b.bare_words() }
+            if end == i + 1 { w.picture(b, b.src, words, pictures); return }
+            w.out.push("<div class=\"pub-beside\" data-look=\"$look\"><div class=\"pub-beside-text\">")
+            w.range(blocks, i + 1, end, set, pictures)
+            w.out.push("</div>")
+            w.picture(b, b.src, words, pictures)
+            w.out.push("</div>")
+        }
+        "frame" => {
+            let url = safe_address(b.attr("url"))
+            if !url.is_empty() { w.out.push("<p class=\"pub-stand-in\">A page in a frame shows here: <a href=\"${html_text(url)}\">${html_text(url)}</a></p>") }
+        }
+        // Only for who presents.
+        "speaker" => {}
+        _ => {
+            if !empty { w.out.push("<p class=\"${if kind == "opening" { "pub-lead" } else { "pub-slide-footer" }}\">"); w.words(b, pictures); w.out.push("</p>") }
+            w.range(blocks, i + 1, end, set, pictures)
+            if !b.src.is_empty() { w.picture(b, b.src, "", pictures) }
+        }
+    }
+}
+
+priv fn Web.picture(mut w: Web, b: Block, src: str, caption: str, pictures: Pictures) needs { std.sys.Fs } {
+    if !is_picture_name(src) { return }
+    let wide = std.num.min(ARTICLE * std.num.clamp(b.wide, 10, 100) / 100, std.num.max(b.px_w, 1))
+    w.out.push("<figure class=\"pub-figure\"><img src=\"${address(src, pictures)}\"${if b.px_w > 0 { " width=\"$wide\"" } else { "" }} alt=\"${html_text(caption)}\">")
+    if !caption.trim().is_empty() { w.out.push("<figcaption>${html_text(caption)}</figcaption>") }
+    w.out.push("</figure>")
+}
+
+/// The address of a picture in the page.
+priv fn address(src: str, pictures: Pictures) -> str needs { std.sys.Fs } {
+    if !is_picture_name(src) { return "" }
+    match pictures {
+        .Near => "images/$src"
+        .Inside { dir } => {
+            let data = std.sys.Fs.read("$dir/images/$src") catch { _ => return "" }
+            let kind = if src.ends_with(".jpg") || src.ends_with(".jpeg") { "jpeg" } else if src.ends_with(".gif") { "gif" } else if src.ends_with(".webp") { "webp" } else { "png" }
+            "data:image/$kind;base64,${std.enc.base64_str(data, .Standard)}"
+        }
+    }
+}
+
+priv fn Web.table(mut w: Web, b: Block, pictures: Pictures) needs { std.sys.Fs } {
+    let rows = b.grid()
+    w.out.push("<div class=\"pub-table\"><table><tbody>")
+    for r in 0..rows.len() {
+        w.out.push("<tr>")
+        let tag = if r == 0 { "th" } else { "td" }
+        for c in rows[r] { w.out.push("<$tag>"); w.words(c, pictures); w.out.push("</$tag>") }
+        w.out.push("</tr>")
+    }
+    w.out.push("</tbody></table></div>")
+}
+
+/// What R gave. Readers don't get the code, nor its messages and warnings.
+priv fn Web.result(mut w: Web, b: Block, pictures: Pictures) needs { std.sys.Fs } {
+    let caption = if b.lead.is_empty() { "" } else { html_text(b.lead) }
+    let above = b.lead.starts_with("Table ")
+    let .Some(g) = b.gave else {
+        if !b.text.trim().is_empty() { w.out.push("<p class=\"pub-stand-in\">The result of R code shows here once it has run.</p>") }
+        return
+    }
+    if above { w.out.push("<p class=\"pub-caption\" data-above>$caption</p>") }
+    w.out.push("<figure class=\"pub-r\"${if g.failed { " data-status=\"error\"" } else { "" }}>")
+    let said: Vec<str> = []
+    let red = false
+    for line in g.text.split("\n") {
+        if line.len() > 0 && line.byte(0) == TABLE_MARK {
+            w.said(mut said)
+            if read_table(line[1..line.len()].clone()) is .Some(t) { w.r_table(t) }
+            continue
+        }
+        if line.starts_with("! ") {
+            red = line.starts_with("! Error") || (red && !line.starts_with("! Warning"))
+            if red { said.push(line[2..line.len()].clone()) }
+            continue
+        }
+        red = false
+        said.push(line.clone())
+    }
+    w.said(mut said)
+    for p in g.plots {
+        if !is_picture_name(p.src) { continue }
+        w.out.push("<img class=\"pub-plot\" src=\"${address(p.src, pictures)}\" width=\"${std.num.max(p.w / 2, 1)}\" alt=\"Plot\">")
+    }
+    w.out.push("</figure>")
+    if !above && !caption.is_empty() { w.out.push("<p class=\"pub-caption\">$caption</p>") }
+}
+
+/// Writes the lines that were printed so far.
+priv fn Web.said(mut w: Web, mut lines: Vec<str>) {
+    let text = std.text.join(lines, "\n")
+    lines.clear()
+    if text.trim().is_empty() { return }
+    while text.starts_with("\n") { text = text[1..text.len()].clone() }
+    while text.ends_with("\n") { text = text[0..(text.len() - 1)].clone() }
+    w.out.push("<pre class=\"pub-r-output\"><samp>${html_text(text)}</samp></pre>")
+}
+
+priv fn side_name(a: u8) -> str { match a { 'r' => "right", 'c' => "center", _ => "left" } }
+
+priv fn Web.r_table(mut w: Web, t: RTable) {
+    w.out.push("<div class=\"rt\">")
+    if !t.title.is_empty() { w.out.push("<div class=\"rt-title\">${html_text(t.title)}</div>") }
+    if !t.subtitle.is_empty() { w.out.push("<div class=\"rt-subtitle\">${html_text(t.subtitle)}</div>") }
+    w.out.push("<div class=\"rt-scroll\"><table>")
+    if !t.head.is_empty() { w.out.push("<thead>"); w.r_rows(t, t.head, "th"); w.out.push("</thead>") }
+    w.out.push("<tbody>")
+    w.r_rows(t, t.rows, "td")
+    w.out.push("</tbody></table></div>")
+    if !t.notes.is_empty() || !t.more.is_empty() {
+        w.out.push("<div class=\"rt-notes\">")
+        for n in t.notes { w.out.push("<div>${html_text(n)}</div>") }
+        if !t.more.is_empty() { w.out.push("<div>${html_text(t.more)}</div>") }
+        w.out.push("</div>")
+    }
+    w.out.push("</div>")
+}
+
+priv fn Web.r_rows(mut w: Web, t: RTable, rows: [TableRow], tag: str) {
+    let taken: Vec<u64> = Vec.filled(t.align.len(), 0)
+    for r in 0..rows.len {
+        w.out.push("<tr${if rows[r].kind == "group" || rows[r].kind == "total" { " data-kind=\"${rows[r].kind}\"" } else { "" }}>")
+        let col: u64 = 0
+        for c in rows[r].cells {
+            while col < taken.len() && taken[col] > r { col += 1 }
+            let side = if c.align != 0 { c.align } else if col < t.align.len() && rows[r].kind != "group" { t.align.byte(col) } else { 'l' }
+            let look = "text-align:${side_name(side)}"
+            if c.bold { look.push(";font-weight:600") }
+            if c.italic { look.push(";font-style:italic") }
+            if c.back is .Some(k) { look.push(";background:${css_of(k)}") }
+            if c.ink is .Some(k) { look.push(";color:${css_of(k)}") }
+            w.out.push("<$tag${if c.span > 1 { " colspan=\"${c.span}\"" } else { "" }}${if c.deep > 1 { " rowspan=\"${c.deep}\"" } else { "" }}${if c.missing { " data-missing" } else { "" }}${if c.indent { " data-indent" } else { "" }} style=\"$look\">${html_text(c.text)}</$tag>")
+            for k in col..std.num.min(col + c.span, taken.len()) { taken[k] = r + c.deep }
+            col += c.span
+        }
+        w.out.push("</tr>")
+    }
+}
+
+/// The words of a block with their styles and links, and what stands among them.
+priv fn Web.words(mut w: Web, b: Block, pictures: Pictures) needs { std.sys.Fs } {
+    let i: u64 = 0
+    while i < b.text.len() {
+        let mark = b.marks[i]
+        if b.is_object(i) { w.thing(b, i, pictures); i += OBJECT.len(); continue }
+        let end = i + 1
+        while end < b.text.len() && b.marks[end] == mark && !b.is_object(end) { end += 1 }
+        let url = safe_address(b.url_of(mark))
+        let shut = ""
+        if !url.is_empty() { w.out.push("<a href=\"${html_text(url)}\">"); shut = "</a>" }
+        for (bit, tag) in [(BOLD, "strong"), (ITALIC, "em"), (UNDERLINE, "u"), (STRIKE, "s"), (CODE, "code")] {
+            if (mark & bit) != 0 { w.out.push("<$tag>"); shut = "</$tag>$shut" }
+        }
+        let (front, back) = colors_of(b, mark)
+        if front.is_some() || back.is_some() {
+            w.out.push("<span style=\"${if front is .Some(t) { "color:${css_of(t)};" } else { "" }}${if back is .Some(t) { "background:${css_of(t)};" } else { "" }}\">")
+            shut = "</span>$shut"
+        }
+        w.out.push(html_text(b.text[i..end]).replace("\n", "<br>"))
+        w.out.push(shut)
+        i = end
+    }
+}
+
+/// Something in a sentence that isn't text.
+priv fn Web.thing(mut w: Web, b: Block, at: u64, pictures: Pictures) needs { std.sys.Fs } {
+    let t = thing_of(b.extra(b.marks[at]))
+    let a = b.art(b.marks[at])
+    match t.kind {
+        "footnote" => {
+            let n = w.notes.len() + 1
+            // Its place first, so a note in a note comes after it.
+            w.notes.push("")
+            let own = Web { top: w.top }
+            for one in from_md(t.text) { if !own.out.is_empty() { own.out.push(" ") }; own.words(one, pictures) }
+            w.notes[n - 1] = own.out.clone()
+            w.out.push("<sup class=\"pub-note-mark\" id=\"fnref-$n\"><a href=\"#fn-$n\">$n</a></sup>")
+        }
+        "math" => {
+            if a.src.is_empty() { w.out.push("<code>${html_text(t.text)}</code>") }
+            else { w.out.push("<img class=\"pub-inline\" src=\"${address(a.src, pictures)}\" style=\"width:${a.w / 18.5}em;vertical-align:${0.0 - a.deep / 18.5}em\" alt=\"${html_text(t.text)}\">") }
+        }
+        _ => w.out.push(html_text(a.text))
+    }
+}
+
+/// The fonts of a page that stands alone, in the page itself.
+priv fn own_fonts(from: str) -> str needs { std.sys.Fs } {
+    let out = ""
+    for (family, weight, style, file) in FONT_FILES {
+        let data = std.sys.Fs.read("$from/fonts/$file") catch { _ => continue }
+        out.push("@font-face{font-family:\"$family\";font-weight:$weight;font-style:$style;src:url(data:font/ttf;base64,${std.enc.base64_str(data, .Standard)})}")
+    }
+    out
+}
+
+const FONT_FILES: [(str, str, str, str); 6] = [
+    ("Inter Tight", "400", "normal", "InterTight-Regular.ttf"), ("Inter Tight", "600", "normal", "InterTight-SemiBold.ttf")
+    ("Newsreader", "400", "normal", "Newsreader-Regular.ttf"), ("Newsreader", "400", "italic", "Newsreader-Italic.ttf"), ("Newsreader", "600", "normal", "Newsreader-SemiBold.ttf")
+    ("JetBrains Mono", "400", "normal", "JetBrainsMono-Regular.ttf")
+]
+
+/// The same fonts, from the preview's own server.
+pub fn near_fonts() -> str {
+    let out = ""
+    for (family, weight, style, file) in FONT_FILES { out.push("@font-face{font-family:\"$family\";font-weight:$weight;font-style:$style;src:url(fonts/$file)}") }
+    out
+}
+
+/// A whole page in one file. With `prints`, it asks to be printed as soon as it is open.
+pub fn web_page(title: str, article: str, fonts_from: str, prints: bool) -> str needs { std.sys.Fs } {
+    "<!doctype html>\n<html lang=\"\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>${html_text(title)}</title><style>${own_fonts(fonts_from)}$WEB_STYLE</style></head><body>$article<script>$TAB_SCRIPT${if prints { "addEventListener('load',()=>document.fonts.ready.then(()=>print()));" } else { "" }}</script></body></html>\n"
+}
+
+/// Opens the tab that is clicked.
+pub const TAB_SCRIPT: str = r##"document.addEventListener('click',(e)=>{const b=e.target.closest&&e.target.closest('.pub-tab-row button');if(!b)return;const row=b.parentElement,set=row.parentElement,at=[...row.children].indexOf(b);[...row.children].forEach((x,i)=>x.setAttribute('aria-selected',String(i===at)));[...set.children].filter((x)=>x.classList.contains('pub-tab')).forEach((x,i)=>x.toggleAttribute('data-closed',i!==at));});"##
+
+/// One of the drawings that Substance puts at the head of an article without a picture.
+const BAND: str = r##"<svg class="band" viewBox="0 0 1280 250" preserveAspectRatio="xMaxYMax" aria-hidden="true"><path fill="#c2654f" d="M560 252L740 0h84.5L644.5 252Z"/><path fill="#d98d5b" d="M644 252L824 0h84.5L728.5 252Z"/><path fill="#e2c07c" d="M728 252L908 0h84.5L812.5 252Z"/><path fill="#96a274" d="M812 252L992 0h84.5L896.5 252Z"/><path fill="#93b8c2" d="M896 252L1076 0h84.5L980.5 252Z"/><g fill="#3a3134"><circle cx="590" cy="212" r="7"/><circle cx="640" cy="222" r="7"/><circle cx="688" cy="190" r="7"/><circle cx="742" cy="196" r="7"/><circle cx="790" cy="160" r="7"/><circle cx="846" cy="168" r="7"/><circle cx="900" cy="128" r="7"/><circle cx="952" cy="140" r="7"/><circle cx="1004" cy="96" r="7"/><circle cx="1058" cy="84" r="7"/><circle cx="1108" cy="58" r="7"/></g></svg>"##
+
+/// The styles of a published article (`src/lib/publish/styles.ts` in Substance), for what this app writes.
+pub const WEB_STYLE: str = r##"
+:root{color-scheme:light;--text:#262022;--muted:#4e4446;--rule:#ebe4dd;--surface:#f1ece7;--page:#f8f5f1;--mark:#4e4446;--red:#b8201c;--sans:"Inter Tight","Helvetica Neue",Helvetica,Arial,sans-serif;--serif:"Newsreader",Georgia,"Times New Roman",serif;--mono:"JetBrains Mono",ui-monospace,Menlo,monospace;--gutter:clamp(20px,5vw,56px)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--page);color:var(--text);-webkit-font-smoothing:antialiased}
+.head{overflow:hidden;padding:clamp(28px,5vw,68px) var(--gutter) 0;background:var(--surface);font-family:var(--sans)}
+.head-text{display:flex;flex-direction:column;gap:16px;max-width:44rem;margin:0 auto}
+.title{margin:0;font-size:clamp(36px,5vw,62px);font-weight:600;line-height:1.03;letter-spacing:-.04em;overflow-wrap:break-word;text-wrap:balance}
+.title[data-long]{font-size:clamp(32px,4vw,48px);line-height:1.06;letter-spacing:-.035em}
+.subtitle{margin:0;font-size:20px;line-height:1.35;letter-spacing:-.01em;color:var(--muted)}
+.meta{margin:0;font-size:14px;line-height:1.5;color:var(--muted)}
+.band{display:block;width:calc(100% + 2*var(--gutter));height:clamp(90px,13vw,170px);margin:8px calc(-1*var(--gutter)) 0}
+.pub-doc{max-width:calc(44rem + 2*var(--gutter));margin:0 auto;padding:clamp(28px,4vw,52px) var(--gutter) 96px;font-family:var(--serif);font-size:20px;line-height:1.55;overflow-wrap:break-word}
+.pub-doc h2,.pub-doc h3,.pub-doc h4,.pub-doc h5,.pub-doc h6{margin:1.6em 0 .5em;font-family:var(--sans);line-height:1.2;font-weight:600;letter-spacing:-.02em}
+.pub-doc>:first-child{margin-top:0}
+.pub-doc h2{font-size:1.6em}.pub-doc h3{font-size:1.3em}.pub-doc h4,.pub-doc h5,.pub-doc h6{font-size:1.1em}
+.pub-doc strong{font-weight:600}
+.pub-doc p{margin:0 0 .8em}
+.pub-doc a{color:inherit;text-decoration-line:underline;text-decoration-color:var(--mark);text-decoration-thickness:.08em;text-underline-offset:.18em}
+.pub-doc ul,.pub-doc ol{margin:0 0 .8em;padding-left:1.5em}
+.pub-doc li{margin:.2em 0}.pub-doc li>ul,.pub-doc li>ol{margin:.2em 0 0}
+.pub-doc .pub-checklist{list-style:none;padding-left:.2em}.pub-doc .pub-checklist input{margin:0 .5em 0 0;vertical-align:-.1em}
+.pub-doc .pub-children{padding-left:1.5em}
+.pub-doc blockquote{margin:0 0 .8em;padding-left:1em;border-left:3px solid var(--mark);color:var(--muted)}
+.pub-doc details{margin:0 0 .8em}.pub-doc summary{cursor:pointer}.pub-doc summary>:is(h2,h3,h4,h5,h6){display:inline}
+.pub-doc hr{margin:2em 0;border:0;border-top:1px solid var(--rule)}
+.pub-doc code{font-family:var(--mono);font-size:.82em;padding:.1em .3em;background:var(--surface)}
+.pub-doc :is(code,pre){font-variant-ligatures:none}
+.pub-doc pre{white-space:pre-wrap}
+.pub-doc .pub-code{margin:0 0 1em;padding:.9em 1.1em;background:var(--surface);font-size:15px;line-height:1.5}
+.pub-doc .pub-code code{padding:0;background:none;font-size:inherit}
+.pub-doc .pub-note{margin:1.2em 0;padding:.8em 1.1em;border-left:3px solid var(--mark);background:var(--surface);font-size:.92em}
+.pub-doc .pub-note[data-look=warning]{border-left-color:#c2654f}.pub-doc .pub-note[data-look=good]{border-left-color:#6f8a4a}.pub-doc .pub-note[data-look=important]{border-left-color:#8a5a9e}.pub-doc .pub-note[data-look=caution]{border-left-color:#d08c2c}
+.pub-doc .pub-note>:last-child{margin-bottom:0}
+.pub-doc .pub-note-title{margin-bottom:.35em;font-family:var(--sans);font-weight:600}
+.pub-doc .pub-tabs{margin:1.2em 0 1.6em}
+.pub-doc .pub-tab-row{display:flex;gap:0 1.4em;margin-bottom:1em;overflow-x:auto;border-bottom:1px solid var(--rule)}
+.pub-doc .pub-tab-row button{flex:none;min-height:44px;padding:.4em 0;border:0;border-bottom:3px solid transparent;background:none;color:var(--muted);font:600 .9em var(--sans);cursor:pointer}
+.pub-doc .pub-tab-row button[aria-selected=true]{border-bottom-color:var(--mark);color:var(--text)}
+.pub-doc .pub-tab[data-closed]{display:none}.pub-doc .pub-tab>.pub-tab-name{display:none}
+.pub-buttons{display:inline-flex;margin:1.2em .6em 1.2em 0!important}
+.pub-doc .pub-button{display:inline-block;padding:.5em 1.15em;border:1.5px solid currentColor;font:600 .85em/1.3 var(--sans);text-decoration:none}
+.pub-doc .pub-button[data-look=filled]{border-color:var(--text);background:var(--text);color:var(--page)}
+.pub-doc .pub-beside{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:1.2em 2em;align-items:center;margin:1.6em 0}
+.pub-doc .pub-beside[data-look=left]>.pub-figure{order:-1}.pub-doc .pub-beside>.pub-figure{margin:0}
+.pub-doc .pub-columns{container-type:inline-size;margin:0 0 .8em}
+.pub-doc .pub-columns>div{display:flex;gap:1.6em}.pub-doc .pub-columns>div>div{flex:1 1 0;min-width:0}
+.pub-doc .pub-columns>div>div>:first-child{margin-top:0}
+@container (max-width:540px){.pub-doc .pub-columns>div{flex-direction:column;gap:.8em}}
+@media (max-width:640px){.pub-doc .pub-beside{grid-template-columns:minmax(0,1fr)}}
+.pub-doc .pub-lead{font-size:1.2em;color:var(--muted)}
+.pub-doc .pub-figure{margin:1em 0 1.4em}.pub-doc .pub-figure img{display:block;max-width:100%;height:auto}
+.pub-doc figcaption{margin-top:.4em;color:var(--muted);font-size:.85em}
+.pub-doc .pub-caption{margin:0 0 1.6em;color:var(--muted);font-size:.85em;line-height:1.45}.pub-doc .pub-caption[data-above]{margin:1.4em 0 .5em}
+.pub-doc .pub-note-mark{font-size:.68em;line-height:0;font-family:var(--sans)}.pub-doc .pub-note-mark a{padding:.5em .18em;text-decoration:none;color:#3e7082}
+.pub-doc .pub-notes{margin-top:2.6em;padding-top:1em;border-top:1px solid var(--rule);color:var(--muted);font-size:.82em}.pub-doc .pub-notes ol{margin:0;padding-left:1.6em}.pub-doc .pub-notes li{margin:0 0 .5em}.pub-doc .pub-note-back{text-decoration:none}
+.pub-doc .pub-reference{margin:0 0 .6em;padding-left:1.6em;text-indent:-1.6em;font-size:.9em}
+.pub-doc .pub-table{margin:0 0 1.2em;overflow-x:auto}
+.pub-doc table{border-collapse:collapse;font-size:.9em}
+.pub-doc th,.pub-doc td{padding:.35em .7em;border:1px solid var(--rule);text-align:left;vertical-align:top}.pub-doc th{font-weight:600;background:var(--surface)}
+.pub-doc .pub-r{margin:.6em 0 1.4em}
+.pub-doc .pub-r-output{margin:0 0 .8em;padding:.8em 1em;border-left:2px solid var(--rule);font-family:var(--mono);font-size:14px;line-height:1.5;overflow-x:auto;white-space:pre}
+.pub-doc .pub-r[data-status=error] .pub-r-output{border-left-color:var(--red)}.pub-doc samp{font-family:inherit}
+.pub-doc .pub-plot{display:block;max-width:100%;height:auto;margin:0 0 .8em}
+.pub-doc .pub-diagram{margin:.6em 0 1.4em}.pub-doc .pub-diagram img{display:block;max-width:100%;height:auto;margin:0 auto;padding:12px;box-sizing:content-box;background:#fff}
+.pub-doc .pub-equation{display:flex;align-items:center;justify-content:center;gap:1.5em;margin:1em 0 1.4em;overflow-x:auto}.pub-doc .pub-equation img{max-width:100%}
+.pub-doc .pub-control{padding:14px 20px;background:var(--surface);font-family:var(--sans);font-size:.85em}.pub-doc .pub-control strong{margin-right:.6em}
+.pub-doc .pub-stand-in{padding:1.2em;border:1px dashed #d3c8bf;color:var(--muted);font:400 .75em/1.5 var(--sans);text-align:center}
+.pub-doc .pub-slide-footer{color:var(--muted);font-size:.85em}
+.rt{margin:0 0 1.2em;font-family:var(--sans);font-size:15px;line-height:1.4}.rt-title{margin-bottom:8px;font-size:1.1em;font-weight:600}.rt-subtitle{margin:-6px 0 8px;color:var(--muted)}
+.rt-scroll{width:fit-content;max-width:100%;overflow:auto;border-block:1.5px solid var(--text)}
+.pub-doc .rt table{min-width:min(100%,22em);font:inherit;font-variant-numeric:tabular-nums lining-nums}
+.pub-doc .rt :is(th,td){padding:6px 12px;border:0;background:none;white-space:pre-line}.pub-doc .rt th{font-size:.93em;vertical-align:bottom;white-space:nowrap}
+.pub-doc .rt thead+tbody>tr:first-child>td{border-top:1px solid var(--text)}.pub-doc .rt tbody tr+tr>td{border-top:1px solid var(--rule)}
+.pub-doc .rt td[data-missing]{color:var(--muted);opacity:.65}.pub-doc .rt td[data-indent]{padding-left:1.4em}.pub-doc .rt tr[data-kind]>td{font-weight:600}
+.rt-notes{margin-top:7px;color:var(--muted);font-size:.9em;line-height:1.5}
+@page{margin:18mm 16mm}
+@media print{:root{--page:#fff;--gutter:0px}.head{padding:0;background:none}.band{display:none}.title{font-size:24pt}.pub-doc{max-width:none;padding:18pt 0 0;font-size:11.5pt}.head-text{max-width:none}.pub-doc .pub-tab{display:block!important}.pub-doc .pub-tab>.pub-tab-name{display:block}.pub-doc .pub-tab-row{display:none}.pub-doc .pub-r-output{white-space:pre-wrap;font-size:9pt}.pub-doc :is(h2,h3,h4){break-after:avoid}.pub-doc :is(.pub-r,.pub-diagram,.pub-equation,.pub-figure,tr){break-inside:avoid}}
+"##
+
+/// `blocks --to-html PAGE` writes a saved page as a web page, for a test.
+pub fn show_web(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let dir = std.path.parent(path) catch { _ => "." }
+    let text = std.sys.Fs.read_text(path) catch { _ => { std.sys.Stdio.eprintln("That file can't be read"); return 1 } }
+    let .Some(blocks) = load_page(text) else { std.sys.Stdio.eprintln("That isn't a page"); return 1 }
+    let page = web_page(title_of(blocks), article_of(blocks, read_drawn(dir), .Inside { dir }, ""), resources(), false)
+    std.sys.Stdio.write_out(std.bytes.of_str(page)) catch { _ => return 1 }
+    0
+}

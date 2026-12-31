@@ -5,10 +5,16 @@ namespace blocks
 pub const SUBSTANCE: str = "https://api.substance.page"
 pub const SUB_DEV: str = "https://academic-civet-538.convex.site"
 
-pub const VERSION: str = "0.8.0"
+pub const VERSION: str = "1.0.0"
 
 @derive(std.Json)
-pub struct Prefs { pub dev: bool = false }
+pub struct Prefs {
+    pub dev: bool = false
+    /// `light`, `dark`, or empty to be as macOS is.
+    pub shades: str = ""
+    /// Whether the side bar is hidden.
+    pub narrow: bool = false
+}
 
 /// Whether this is a stand-in on this Mac, for a test. Its sign-in stays out of the keychain.
 pub fn is_trial(server: str) -> bool { server != SUBSTANCE && server != SUB_DEV }
@@ -87,6 +93,7 @@ pub fn State.open_settings(mut s: State, mut cmds: ui.Cmds<Msg>) {
     s.menu = .None
     s.link_open = false
     s.shelf.menu = .None
+    s.front.over = .None
     s.set.open = true
     s.set.say = ""
     s.jobs.push(.Desk { want: .Look })
@@ -108,12 +115,17 @@ pub fn State.turn_over(mut s: State) -> bool needs { std.sys.Env, std.sys.Fs, st
     if !s.can_leave() { s.set.turn_to = .None; s.set.say = "This page couldn't be saved, so nothing was changed."; return false }
     if s.sync.next.is_some() { return true }
     let main = folder()
-    if !write_prefs(main, Prefs { dev }) { s.set.turn_to = .None; s.set.say = "The choice couldn't be saved, so nothing was changed."; return false }
+    if !write_prefs(main, s.front.prefs(dev)) { s.set.turn_to = .None; s.set.say = "The choice couldn't be saved, so nothing was changed."; return false }
     let next = State.start(main, server_of(dev), s.window)
     // The page that was open stays open.
     let file = s.pages[s.open].file.clone()
     for i in 0..next.pages.len() { if next.pages[i].file == file && i != next.open { let _ = next.show(i); break } }
     next.set = Settings { open: true, dev }
+    next.front = s.front.clone()
+    next.front.over = .None
+    // What was deleted belongs to the list of before.
+    next.front.gone = .None
+    next.help = std.mem.replace(mut s.help, Help {})
     next.ascents = s.ascents.clone()
     next.page_w = s.page_w
     next.page_h = s.page_h

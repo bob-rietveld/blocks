@@ -15,7 +15,7 @@ const COL_PAD: f32 = 9.0
 const PLOT_SCALE: f32 = 2.0
 
 @derive(Copy, Eq)
-pub enum Tint { Ink, Soft, Faint, Red, Line, Rgb { r: u8, g: u8, b: u8 } }
+pub enum Tint { Ink, Soft, Faint, Red, Line, Accent, Paper, Surface, Rgb { r: u8, g: u8, b: u8 } }
 
 /// Words at a place in the output.
 @derive(Eq)
@@ -46,7 +46,7 @@ pub struct Under {
 pub fn lay_outcome(g: Outcome, w: f32, most: f32, old: [Under]) -> Under needs { Ruler } {
     for u in old { if u.room == (w, most) && u.of == g { return u.clone() } }
     let u = Under { of: g.clone(), room: (w, most) }
-    let mono = ui.Font.sized(OUT_SIZE, ui.FACE_MONO)
+    let mono = ui.Font.sized(OUT_SIZE, CODE_FACE)
     let per = std.num.max((w / std.num.max(Ruler.width("0", mono), 1.0)).to_u64(), 10)
     let y: f32 = 0.0
     let (shown, left): (u64, u64) = (0, 0)
@@ -67,12 +67,12 @@ pub fn lay_outcome(g: Outcome, w: f32, most: f32, old: [Under]) -> Under needs {
             for piece in pieces {
                 if shown >= MOST_LINES { left += 1; continue }
                 shown += 1
-                if !piece.is_empty() { u.bits.push(Bit { text: piece.clone(), x: 0.0, y, w, h: OUT_LINE, size: OUT_SIZE, face: ui.FACE_MONO, tint: if red { .Red } else if said { .Soft } else { .Ink } }) }
+                if !piece.is_empty() { u.bits.push(Bit { text: piece.clone(), x: 0.0, y, w, h: OUT_LINE, size: OUT_SIZE, face: CODE_FACE, tint: if red { .Red } else if said { .Soft } else { .Ink } }) }
                 y += OUT_LINE
             }
         }
     }
-    if left > 0 { u.bits.push(Bit { text: "$left more lines", x: 0.0, y, w, h: OUT_LINE, size: OUT_SIZE, face: ui.FACE_REGULAR, tint: .Soft }); y += OUT_LINE }
+    if left > 0 { u.bits.push(Bit { text: "$left more lines", x: 0.0, y, w, h: OUT_LINE, size: OUT_SIZE, face: SANS, tint: .Soft }); y += OUT_LINE }
     for p in g.plots {
         if y > 0.0 { y += 6.0 }
         let (pw, ph) = (std.num.max(p.w, 1).to_f32() / PLOT_SCALE, std.num.max(p.h, 1).to_f32() / PLOT_SCALE)
@@ -199,15 +199,15 @@ priv fn fit(text: str, font: ui.Font, room: f32) -> (str, f32) needs { Ruler } {
 }
 
 priv fn face_of(c: OutCell, strong: bool) -> u8 {
-    if c.italic { if strong || c.bold { FACE_BOLD_ITALIC } else { FACE_ITALIC } } else if strong || c.bold { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+    if c.italic { if strong || c.bold { FACE_BOLD_ITALIC } else { FACE_ITALIC } } else if strong || c.bold { SANS_BOLD } else { SANS }
 }
 
 /// Lays out a table from height `y` on, and answers where it ends.
 priv fn Under.lay_rows(mut u: Under, t: RTable, top: f32, w: f32, most: f32) -> f32 needs { Ruler } {
     let y = top
     let cols = t.align.len()
-    if !t.title.is_empty() { u.bits.push(Bit { text: t.title.clone(), x: 0.0, y, w: most, h: 22.0, size: 14.5, face: ui.FACE_SEMIBOLD, tint: .Ink }); y += 22.0 }
-    if !t.subtitle.is_empty() { u.bits.push(Bit { text: t.subtitle.clone(), x: 0.0, y, w: most, h: 20.0, size: CELL_SIZE, face: ui.FACE_REGULAR, tint: .Soft }); y += 20.0 }
+    if !t.title.is_empty() { u.bits.push(Bit { text: t.title.clone(), x: 0.0, y, w: most, h: 22.0, size: 14.5, face: SANS_BOLD, tint: .Ink }); y += 22.0 }
+    if !t.subtitle.is_empty() { u.bits.push(Bit { text: t.subtitle.clone(), x: 0.0, y, w: most, h: 20.0, size: CELL_SIZE, face: SANS, tint: .Soft }); y += 20.0 }
     if y > top { y += 4.0 }
     let head = placed(t.head, cols)
     let body = placed(t.rows, cols)
@@ -265,13 +265,13 @@ priv fn Under.lay_rows(mut u: Under, t: RTable, top: f32, w: f32, most: f32) -> 
     if !t.more.is_empty() { under.push(t.more.clone()) }
     for n in t.notes { under.push(n.clone()) }
     y += 4.0
-    let small = ui.Font.sized(12.0, ui.FACE_REGULAR)
+    let small = ui.Font.sized(12.0, SANS)
     for n in under {
         // Notes are sentences, so they wrap.
         let b = Block.new(.Text, n)
         let per = std.num.max((w / std.num.max(Ruler.width(n.clone(), small) / std.num.max(b.text.len(), 1).to_f32(), 1.0)).to_u64(), 10)
         let pieces = lines_of_words(n, per)
-        for piece in pieces { u.bits.push(Bit { text: piece.clone(), x: 0.0, y, w, h: 17.0, size: 12.0, face: ui.FACE_REGULAR, tint: .Soft }); y += 17.0 }
+        for piece in pieces { u.bits.push(Bit { text: piece.clone(), x: 0.0, y, w, h: 17.0, size: 12.0, face: SANS, tint: .Soft }); y += 17.0 }
     }
     y
 }

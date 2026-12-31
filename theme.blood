@@ -1,0 +1,128 @@
+/// The colours and fonts, which are those of Substance (`src/styles/globals.css` there), light and dark.
+namespace blocks
+
+/// Whether the window is drawn dark. `draw` answers it for everything under it.
+pub service Paint { fn dark() -> bool }
+
+pub layer Hue(is_dark: bool): Paint { fn dark() -> bool { is_dark } }
+
+/// Italic text.
+pub const FACE_ITALIC: u8 = 16
+pub const FACE_BOLD_ITALIC: u8 = 17
+/// Inter Tight, for headings and everything around the page.
+pub const SANS: u8 = 18
+pub const SANS_MEDIUM: u8 = 19
+pub const SANS_BOLD: u8 = 20
+/// Newsreader, for what is written.
+pub const SERIF: u8 = 21
+pub const SERIF_BOLD: u8 = 22
+pub const CODE_FACE: u8 = 23
+/// Inter Tight with the letters closer together, for large headings.
+pub const TITLE_FACE: u8 = 24
+
+/// The font files, and what macOS has instead when one isn't there.
+const FACES: [(u8, str, str, u8); 9] = [
+    (FACE_ITALIC, "Newsreader-Italic.ttf", "NewYork-RegularItalic", 0), (FACE_BOLD_ITALIC, "Newsreader-SemiBoldItalic.ttf", "Georgia-BoldItalic", 2)
+    (SANS, "InterTight-Regular.ttf", "HelveticaNeue", 0), (SANS_MEDIUM, "InterTight-Medium.ttf", "HelveticaNeue-Medium", 1), (SANS_BOLD, "InterTight-SemiBold.ttf", "HelveticaNeue-Bold", 2)
+    (SERIF, "Newsreader-Regular.ttf", "Georgia", 0), (SERIF_BOLD, "Newsreader-SemiBold.ttf", "Georgia-Bold", 2)
+    (CODE_FACE, "JetBrainsMono-Regular.ttf", "Menlo-Regular", 0), (TITLE_FACE, "InterTight-Title.ttf", "HelveticaNeue-Bold", 2)
+]
+
+/// Where the files that come with the app are: in its bundle, or beside a binary that was built by hand.
+pub fn resources() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let given = std.os.env("BLOCKS_RESOURCES") catch { _ => "" }
+    if !given.is_empty() { return given }
+    let me = std.sys.Process.self_path() catch { _ => return "" }
+    let near = std.path.parent(me) catch { _ => return "" }
+    for place in ["$near/../Resources", "$near/resources"] {
+        if std.sys.Fs.exists("$place/fonts") catch { _ => false } { return std.path.normalize(place) }
+    }
+    ""
+}
+
+pub fn load_fonts(mut sh: ui.Window, from: str) needs { ui.WindowHost } {
+    for (face, file, other, weight) in FACES {
+        if from.is_empty() || !sh.font(face, "$from/fonts/$file", 0) { let _ = sh.font(face, other, weight) }
+    }
+}
+
+/// How the colours are chosen: as macOS is, or always the same.
+@derive(Copy, Eq)
+pub enum Shades { System, Light, Dark }
+
+pub fn shades_of(name: str) -> Shades { match name { "light" => .Light, "dark" => .Dark, _ => .System } }
+pub fn Shades.name(s: Shades) -> str { match s { .System => "", .Light => "light", .Dark => "dark" } }
+
+/// Whether macOS is set to dark. The settings hold a text of 19 letters, `AppleInterfaceStyle`, only then.
+pub fn mac_is_dark() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let home = std.os.env("HOME") catch { _ => return false }
+    let data = std.sys.Fs.read("$home/Library/Preferences/.GlobalPreferences.plist") catch { _ => return false }
+    says_dark(data)
+}
+
+/// Whether a binary list of settings has the text `AppleInterfaceStyle`, and not only the longer one that starts with it.
+pub fn says_dark(data: [u8]) -> bool {
+    let name = "AppleInterfaceStyle"
+    if data.len < name.len() + 3 { return false }
+    for i in 0..(data.len - name.len() - 2) {
+        if data[i] != 0x5F || data[i + 1] != 0x10 || data[i + 2] != 19 { continue }
+        let same = true
+        for k in 0..name.len() { if data[i + 3 + k] != name.byte(k) { same = false; break } }
+        if same { return true }
+    }
+    false
+}
+
+priv fn either(light: (u8, u8, u8), dark: (u8, u8, u8)) -> ui.Color needs { Paint } {
+    let (r, g, b) = if Paint.dark() { dark } else { light }
+    ui.Color.srgb(r, g, b, 1.0)
+}
+
+pub fn ink() -> ui.Color needs { Paint } { either((38, 32, 34), (248, 245, 241)) }
+pub fn soft() -> ui.Color needs { Paint } { either((98, 88, 90), (184, 181, 178)) }
+pub fn faint() -> ui.Color needs { Paint } { either((138, 127, 126), (134, 130, 129)) }
+pub fn paper() -> ui.Color needs { Paint } { either((248, 245, 241), (20, 16, 18)) }
+/// Boxes in the page and the side bar.
+pub fn surface() -> ui.Color needs { Paint } { either((241, 236, 231), (35, 29, 32)) }
+/// A row that the mouse is on or that is chosen, and thin lines.
+pub fn border() -> ui.Color needs { Paint } { either((235, 228, 221), (55, 47, 51)) }
+pub fn edge() -> ui.Color needs { Paint } { either((211, 200, 191), (90, 79, 84)) }
+/// What is chosen, switched on or focused.
+pub fn accent() -> ui.Color needs { Paint } { either((62, 112, 130), (147, 184, 194)) }
+/// Claude, and R.
+pub fn magenta() -> ui.Color needs { Paint } { either((165, 80, 106), (214, 160, 171)) }
+pub fn orange() -> ui.Color { ui.Color.srgb(217, 141, 91, 1.0) }
+pub fn red() -> ui.Color needs { Paint } { either((184, 32, 28), (248, 113, 113)) }
+/// The page with some ink over it.
+pub fn shade(a: f32) -> ui.Color needs { Paint } { ui.Color.over_srgb(paper(), ink(), a) }
+pub fn picked() -> ui.Color needs { Paint } { ui.Color.over_srgb(paper(), accent(), 0.3) }
+/// Over the window behind a panel.
+pub fn veil() -> ui.Color needs { Paint } { ui.Color.srgb(0, 0, 0, if Paint.dark() { 0.5 } else { 0.25 }) }
+
+/// How light a colour is, from 0 to 1.
+priv fn light_of(r: u8, g: u8, b: u8) -> f32 { (r.to_f32() * 0.3 + g.to_f32() * 0.59 + b.to_f32() * 0.11) / 255.0 }
+
+/// A colour of what is written.
+pub fn tint_color(t: Tint) -> ui.Color needs { Paint } {
+    match t {
+        .Ink => ink()
+        .Soft => soft()
+        .Faint => faint()
+        .Red => red()
+        .Line => border()
+        .Accent => accent()
+        .Paper => paper()
+        .Surface => surface()
+        // Dark letters would not be seen on the dark page.
+        .Rgb { r, g, b } => if Paint.dark() && light_of(r, g, b) < 0.55 { ui.Color.over_srgb(ui.Color.srgb(r, g, b, 1.0), paper_white(), 0.5) } else { ui.Color.srgb(r, g, b, 1.0) }
+    }
+}
+
+priv fn paper_white() -> ui.Color { ui.Color.srgb(248, 245, 241, 1.0) }
+
+/// A colour behind what is written.
+pub fn fill_color(t: Tint) -> ui.Color needs { Paint } {
+    if t is .Rgb { r, g, b } { if Paint.dark() && light_of(r, g, b) > 0.7 { return ui.Color.over_srgb(paper(), ui.Color.srgb(r, g, b, 1.0), 0.16) } }
+    if t is .Rgb { r, g, b } { return ui.Color.srgb(r, g, b, 1.0) }
+    tint_color(t)
+}

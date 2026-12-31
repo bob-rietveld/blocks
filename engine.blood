@@ -43,6 +43,25 @@ pub extern service WebKit {
     @objc("setWebsiteDataStore:") priv fn set_store(c: Obj, s: Obj)
     @objc("initWithFrame:configuration:") priv fn view(v: Obj, move f: Frame, c: Obj) -> Obj
     @objc("loadRequest:") priv fn load(v: Obj, r: Obj) -> Option<Obj>
+    // The window of the preview; see preview.blood.
+    @objc_class("NSWindow") priv fn window_class() -> Obj
+    @objc("initWithContentRect:styleMask:backing:defer:") priv fn window(w: Obj, move f: Frame, look: u64, backing: u64, later: bool) -> Obj
+    @objc("setTitle:") priv fn set_title(w: Obj, s: Obj)
+    @objc("setContentView:") priv fn set_content(w: Obj, v: Obj)
+    @objc("setReleasedWhenClosed:") priv fn set_released(w: Obj, on: bool)
+    @objc("center") priv fn center(w: Obj)
+    @objc("makeKeyAndOrderFront:") priv fn to_front(w: Obj, from: Option<Obj>)
+    @objc("orderFrontRegardless") priv fn over_others(w: Obj)
+    @objc("activateIgnoringOtherApps:") priv fn activate(a: Obj, on: bool)
+    @objc("isVisible") priv fn is_visible(w: Obj) -> bool
+    @objc("isMiniaturized") priv fn is_small(w: Obj) -> bool
+    @objc_class("NSDate") priv fn date_class() -> Obj
+    @objc_class("NSAutoreleasePool") priv fn pool_class() -> Obj
+    @objc("dateWithTimeIntervalSinceNow:") priv fn in_seconds(d: Obj, s: f64) -> Obj
+    @objc("finishLaunching") priv fn launched(a: Obj)
+    @objc("nextEventMatchingMask:untilDate:inMode:dequeue:") priv fn next_event(a: Obj, what: u64, until: Obj, mode: Obj, take: bool) -> Option<Obj>
+    @objc("sendEvent:") priv fn send_event(a: Obj, e: Obj)
+    @objc("drain") priv fn drain(p: Obj)
 }
 
 /// Shows the page at `address` until the program ends.
@@ -59,6 +78,44 @@ priv fn show_page(address: str) needs { WebKit, std.mem.Arena } {
     let .Some(u) = WebKit.url(WebKit.url_class(), WebKit.text(WebKit.text_class(), where)) else { return }
     let _ = WebKit.load(v, WebKit.request(WebKit.request_class(), u))
     WebKit.run(a)
+}
+
+/// Shows the page at `address` in a window of its own, until that is closed. It comes to the front each time
+/// `raised` goes up.
+pub fn show_window(address: str, name: str, raised: std.sync.Atomic<u64>) needs { WebKit, std.mem.Arena } {
+    let a = WebKit.shared(WebKit.app_class())
+    // In front, but not in the Dock: it belongs to Blocks.
+    let _ = WebKit.set_policy(a, 1)
+    WebKit.launched(a)
+    let c = WebKit.make(WebKit.setup_class())
+    WebKit.set_schedule(WebKit.preferences(c), 2)
+    WebKit.set_store(c, WebKit.no_store(WebKit.store_class()))
+    let w = WebKit.window(WebKit.alloc(WebKit.window_class()), Frame { x: 0.0, y: 0.0, w: 1000.0, h: 800.0 }, 15, 2, false)
+    WebKit.set_released(w, false)
+    let v = WebKit.view(WebKit.alloc(WebKit.view_class()), Frame { x: 0.0, y: 0.0, w: 1000.0, h: 800.0 }, c)
+    WebKit.set_content(w, v)
+    let title = std.ffi.CStr.from_str(name) catch { _ => return }
+    WebKit.set_title(w, WebKit.text(WebKit.text_class(), title))
+    let where = std.ffi.CStr.from_str(address) catch { _ => return }
+    let .Some(u) = WebKit.url(WebKit.url_class(), WebKit.text(WebKit.text_class(), where)) else { return }
+    let _ = WebKit.load(v, WebKit.request(WebKit.request_class(), u))
+    WebKit.center(w)
+    WebKit.to_front(w, .None)
+    WebKit.activate(a, true)
+    let mode = std.ffi.CStr.from_str("kCFRunLoopDefaultMode") catch { _ => return }
+    let seen = raised.load(.Relaxed)
+    while WebKit.is_visible(w) || WebKit.is_small(w) {
+        let pool = WebKit.make(WebKit.pool_class())
+        let until = WebKit.in_seconds(WebKit.date_class(), 0.25)
+        if WebKit.next_event(a, 0xFFFF_FFFF_FFFF_FFFF, until, WebKit.text(WebKit.text_class(), mode), true) is .Some(e) { WebKit.send_event(a, e) }
+        let now = raised.load(.Relaxed)
+        if now != seen {
+            // The first page that comes in is no reason to go in front of what was opened since.
+            if seen > 0 { WebKit.to_front(w, .None); WebKit.over_others(w); WebKit.activate(a, true) }
+            seen = now
+        }
+        WebKit.drain(pool)
+    }
 }
 
 /// Where a file for the page comes from, by its path after the secret: its address, and its place
@@ -213,7 +270,7 @@ priv fn download(url: str, file: str, serial: u64) -> u64 needs { std.sys.Fs, st
 }
 
 /// Reads one request: its first line and its body.
-priv fn read_request(fd: std.os.Fd) -> Option<(str, Vec<u8>)> needs { std.sys.Net } {
+pub fn read_request(fd: std.os.Fd) -> Option<(str, Vec<u8>)> needs { std.sys.Net } {
     let got = std.bytes.Bytes.new()
     let (seen, head, size): (u64, u64, u64) = (0, 0, 0)
     let first = ""

@@ -35,8 +35,8 @@ priv fn data_reply(move e: ui.InputEvent) -> ui.Reply<Msg> {
     if e.kind is .Key { .. } || e.kind is .Text { .. } { .Take } else { .Pass }
 }
 
-priv fn data_field(s: State, mut v: ui.View<Msg>, hint: str, go: str) {
-    let field = v.style(ui.Style { overlay: true, blocks_input: false, font: ui.Font.sized(13.5, REGULAR), color: if s.data.text.is_empty() { .None } else { .Some(ink()) }, caret_ink: .Some(clay()), pad: ui.Insets.xy(10.0, 7.0), bg: .Some(shade(0.035)), radius: 7.0, border_w: 0.0 })
+priv fn data_field(s: State, mut v: ui.View<Msg>, hint: str, go: str) needs { Paint } {
+    let field = v.style(ui.Style { overlay: true, blocks_input: false, font: ui.Font.sized(13.5, SANS), color: if s.data.text.is_empty() { .None } else { .Some(ink()) }, caret_ink: .Some(ink()), pad: ui.Insets.xy(10.0, 7.0), bg: .Some(paper()), border: .Some(edge()), border_w: 1.0 })
     v.field("text", hint, s.data.text, ui.FieldSpec { h: .Fixed(34.0), style: field }) { move t => .DataText { text: move t } }
     v.on_key(.Escape, ui.Mods {}, .Data { press: .Back })
     v.on_key(.Enter, ui.Mods {}, .Data { press: .Go })
@@ -46,23 +46,23 @@ priv fn data_field(s: State, mut v: ui.View<Msg>, hint: str, go: str) {
     }
 }
 
-priv fn data_row(s: State, mut v: ui.View<Msg>, ix: u64, f: DataFile) {
+priv fn data_row(s: State, mut v: ui.View<Msg>, ix: u64, f: DataFile) needs { Paint } {
     let on = s.data.at == f.key
-    let look = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(if on { shade(0.045) } else { paper() }), hover_bg: .Some(shade(0.05)), radius: 7.0, pad: ui.Insets.xy(9.0, 0.0) })
+    let look = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(if on { shade(0.045) } else { paper() }), hover_bg: .Some(shade(0.05)), pad: ui.Insets.xy(9.0, 0.0) })
     let says = s.copy_says(f)
     v.row_at("file", ix, ui.Box { h: .Fixed(DATA_ROW), align: .Center, gap: 10.0, style: look }) { mut v =>
         glyph(mut v, "tablecells", 20.0, soft())
-        let small = ui.Font.sized(12.0, REGULAR)
+        let small = ui.Font.sized(12.0, SANS)
         let room = DATA_W - 124.0 - v.measure_text(says, small)
         v.col("words", ui.Box { gap: 2.0, w: .Fixed(room) }) { mut v =>
-            let name = v.style(ui.Style { font: ui.Font.sized(13.5, MEDIUM), color: .Some(ink()) })
+            let name = v.style(ui.Style { font: ui.Font.sized(13.5, SANS_MEDIUM), color: .Some(ink()) })
             let more = v.style(ui.Style { font: small, color: .Some(soft()) })
             v.text("n", f.name, name)
             v.text("m", clip(mut v, about_data(f), small, room), more)
         }
         v.space()
         if !says.is_empty() {
-            let st = v.style(ui.Style { font: small, color: .Some(if says == "Your copy differs" { clay() } else { soft() }) })
+            let st = v.style(ui.Style { font: small, color: .Some(if says == "Your copy differs" { magenta() } else { soft() }) })
             v.text("s", says, st)
         }
     }
@@ -78,8 +78,8 @@ priv fn data_note(f: DataFile) -> str {
 }
 
 /// What can be done with the file that is opened.
-priv fn data_tools(s: State, mut v: ui.View<Msg>, f: DataFile) {
-    let small = ui.Font.sized(12.0, REGULAR)
+priv fn data_tools(s: State, mut v: ui.View<Msg>, f: DataFile) needs { Paint } {
+    let small = ui.Font.sized(12.0, SANS)
     let st = v.style(ui.Style { font: small, color: .Some(soft()) })
     let note = data_note(f)
     let inside = v.style(ui.Style { pad: ui.Insets { left: 39.0, right: 8.0 } })
@@ -100,12 +100,12 @@ priv fn data_tools(s: State, mut v: ui.View<Msg>, f: DataFile) {
     }
 }
 
-priv fn lines_high(mut v: ui.View<Msg>, t: str) -> f32 { (v.measure_text(t, ui.Font.sized(13.0, REGULAR)) / (DATA_W - 64.0)).ceil() * 17.0 }
+priv fn lines_high(mut v: ui.View<Msg>, t: str) -> f32 needs { Paint } { (v.measure_text(t, ui.Font.sized(13.0, SANS)) / (DATA_W - 64.0)).ceil() * 17.0 }
 
-priv fn draw_data(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
+priv fn draw_data(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) needs { Paint } {
     if !s.data.open { return }
     let files = s.data.list.shown()
-    let small = ui.Font.sized(13.0, REGULAR)
+    let small = ui.Font.sized(13.0, SANS)
     let about = s.data_says()
     let list_h: f32 = files.len().to_f32() * (DATA_ROW + 2.0)
     for f in files { if f.key == s.data.at { list_h += if data_note(f).is_empty() { 38.0 } else { 62.0 } } }
@@ -115,11 +115,11 @@ priv fn draw_data(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
     let rest: f32 = 121.0 + lines_high(mut v, about) + (if say.is_empty() { 0.0 } else { lines_high(mut v, say) + 11.0 }) + (if s.data.ask is .None { 0.0 } else { 45.0 })
     list_h = std.num.min(list_h, std.num.max(vh - 60.0 - rest, 100.0))
     let h = rest + list_h
-    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0, 0, 0, 0.3)) })
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(veil()) })
     v.stack("data", ui.Box { w: .Fill, h: .Fill, style: scrim, pad: ui.Insets { left: (vw - DATA_W) / 2.0, top: (vh - h) / 2.5 } }) { mut v =>
-        let look = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(paper()), radius: 12.0, shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.25, pad: ui.Insets.all(22.0) })
+        let look = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(paper()), border: .Some(edge()), border_w: 1.0, shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.08, pad: ui.Insets.all(22.0) })
         v.col("panel", ui.Box { w: .Fixed(DATA_W), h: .Fixed(h), gap: 11.0, style: look }) { mut v =>
-            let big = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD), color: .Some(ink()) })
+            let big = v.style(ui.Style { font: ui.Font.sized(20.0, TITLE_FACE), color: .Some(ink()) })
             let body = v.style(ui.Style { font: small, color: .Some(soft()) })
             v.row("top", ui.Box { w: .Fill, h: .Fixed(24.0), align: .Center }) { mut v => v.text("title", "Data files", big) }
             v.on_input { move e => data_reply(move e) }

@@ -12,7 +12,25 @@ The built program plays a script when it is started like this, and saves a pictu
 `~/Library/Application Support/Blocks`. `BLOCKS_TEST_URL` and `BLOCKS_TEST_KEY` together replace the Claude service and the
 key with a local stand-in. Scripts with Cmd+C, X or V touch the real clipboard.
 
-`BLOCKS_TEST_PICK=file:file` answers the panels that ask for a picture or documents.
+`BLOCKS_TEST_PICK=file:file` answers the panels that ask for a picture or documents. `BLOCKS_TEST_SAVE=/tmp/out` answers the
+panel to export, and keeps printing from opening the browser. `BLOCKS_RESOURCES` is the folder `resources` when the program
+isn't in an app. A script that opens the preview shows a real window. Deleting a page puts its file in the real Trash.
+
+## Look, bar, search and help
+
+- `theme.blood` has the colours, light and dark, and the typefaces, both from Substance. Colours come from the service `Paint`:
+  never write one in a view. `tools/fonts.py` makes the files in `resources/fonts`.
+- `front.blood` has what is around the page: search, find, the menu, export, print, and the undo of a deleted page.
+  `frontview.blood` draws it, the bar and the help chat.
+- `web.blood` writes a page as the HTML that Substance gives readers, with its class names. Text goes through `html_text` and
+  addresses through `web_address`, always. `blocks --to-html PAGE.json` shows it. When an article looks different in
+  Substance, change `WEB_STYLE`.
+- `preview.blood` is the window: the same program started as `blocks --preview FOLDER RESOURCES`, with a server behind a secret
+  path. Pages go in as lines of JSON. With a fourth word there is no window, and the address goes to standard output.
+- `help.blood` is the chat. `resources/help` has Substance's guide, copied by `tools/guide.sh PATH_TO_SUBSTANCE`, and
+  `blocks.md` about this app: **when a feature changes, change `blocks.md` in the same pull request.** What was said is only
+  added to (`past`), and answers go back as they came, or Claude refuses them. Tools may only do what can be undone and
+  stays on this Mac.
 
 ## Importing
 

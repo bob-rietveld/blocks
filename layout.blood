@@ -19,15 +19,15 @@ pub layer WindowRuler(window: u64): Ruler needs { ui.WindowHost } {
     }
 }
 
-pub const FACE_ITALIC: u8 = 16
-pub const FACE_BOLD_ITALIC: u8 = 17
-
 /// Height of the bar over the page.
 pub const BAR: f32 = 48.0
-const COLUMN: f32 = 700.0
+const COLUMN: f32 = 704.0
 const GUTTER: f32 = 64.0
 const STEP: f32 = 26.0
 const CODE_PAD: f32 = 14.0
+/// The size of plain text, and the height of its lines.
+pub const TEXT: f32 = 18.5
+pub const TEXT_LINE: f32 = 29.0
 /// Height of the strip over R code, with its button.
 pub const R_HEAD: f32 = 24.0
 pub const CELL_PAD: f32 = 10.0
@@ -58,7 +58,7 @@ pub enum Shape { Fill, Word, Icon }
 /// Something drawn that isn't the block's own text: a panel, a label or a symbol.
 @derive(Eq)
 pub struct Deco {
-    pub block: u64, pub shape: Shape, pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub text: str = "", pub size: f32 = 13.0, pub face: u8 = 0
+    pub block: u64, pub shape: Shape, pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub text: str = "", pub size: f32 = 13.0, pub face: u8 = SANS
     pub tint: Tint = .Ink, pub round: f32 = 0.0, pub edge: Option<Tint> = .None
 }
 
@@ -99,35 +99,36 @@ pub struct Look { pub size: f32, pub face: u8, pub line_h: f32, pub above: f32 }
 
 pub fn Kind.look(k: Kind) -> Look {
     match k {
-        .Title => Look { size: 36.0, face: ui.FACE_BOLD, line_h: 44.0, above: 0.0 }
-        .H1 => Look { size: 27.0, face: ui.FACE_SEMIBOLD, line_h: 35.0, above: 26.0 }
-        .H2 => Look { size: 21.0, face: ui.FACE_SEMIBOLD, line_h: 29.0, above: 20.0 }
-        .H3 => Look { size: 17.5, face: ui.FACE_SEMIBOLD, line_h: 26.0, above: 14.0 }
-        .H4 => Look { size: 16.0, face: ui.FACE_SEMIBOLD, line_h: 25.0, above: 12.0 }
-        .H5 => Look { size: 15.5, face: ui.FACE_SEMIBOLD, line_h: 25.0, above: 10.0 }
-        .H6 => Look { size: 14.0, face: ui.FACE_SEMIBOLD, line_h: 23.0, above: 10.0 }
-        .Caption => Look { size: 13.5, face: ui.FACE_REGULAR, line_h: 21.0, above: 4.0 }
-        .Math => Look { size: 13.0, face: ui.FACE_MONO, line_h: 20.0, above: 8.0 + CODE_PAD }
-        .Diagram => Look { size: 13.0, face: ui.FACE_MONO, line_h: 20.0, above: 8.0 + CODE_PAD }
-        .Refs => Look { size: 13.0, face: ui.FACE_MONO, line_h: 20.0, above: 8.0 + CODE_PAD }
-        .Dash => Look { size: 13.0, face: ui.FACE_MONO, line_h: 20.0, above: 8.0 + CODE_PAD }
-        .R => Look { size: 13.0, face: ui.FACE_MONO, line_h: 20.0, above: 8.0 + CODE_PAD + R_HEAD }
-        .Code => Look { size: 13.0, face: ui.FACE_MONO, line_h: 20.0, above: 8.0 + CODE_PAD }
-        .Divider => Look { size: 15.5, face: ui.FACE_REGULAR, line_h: 21.0, above: 4.0 }
-        .Quote => Look { size: 15.5, face: ui.FACE_REGULAR, line_h: 25.0, above: 8.0 }
-        .Table => Look { size: 14.0, face: ui.FACE_REGULAR, line_h: 21.0, above: 12.0 }
-        .Image => Look { size: 13.0, face: ui.FACE_REGULAR, line_h: 20.0, above: 12.0 }
-        .Text => Look { size: 15.5, face: ui.FACE_REGULAR, line_h: 25.0, above: 7.0 }
-        _ => Look { size: 15.5, face: ui.FACE_REGULAR, line_h: 25.0, above: 3.0 }
+        .Title => Look { size: 42.0, face: TITLE_FACE, line_h: 48.0, above: 0.0 }
+        .H1 => Look { size: 29.0, face: TITLE_FACE, line_h: 36.0, above: 28.0 }
+        .H2 => Look { size: 23.0, face: SANS_BOLD, line_h: 30.0, above: 22.0 }
+        .H3 => Look { size: 19.0, face: SANS_BOLD, line_h: 27.0, above: 16.0 }
+        .H4 => Look { size: 17.0, face: SANS_BOLD, line_h: 25.0, above: 14.0 }
+        .H5 => Look { size: 16.0, face: SANS_BOLD, line_h: 25.0, above: 12.0 }
+        .H6 => Look { size: 15.0, face: SANS_BOLD, line_h: 23.0, above: 10.0 }
+        .Caption => Look { size: 15.5, face: SERIF, line_h: 23.0, above: 4.0 }
+        .Math => Look { size: 13.0, face: CODE_FACE, line_h: 20.0, above: 8.0 + CODE_PAD }
+        .Diagram => Look { size: 13.0, face: CODE_FACE, line_h: 20.0, above: 8.0 + CODE_PAD }
+        .Refs => Look { size: 13.0, face: CODE_FACE, line_h: 20.0, above: 8.0 + CODE_PAD }
+        .Dash => Look { size: 13.0, face: CODE_FACE, line_h: 20.0, above: 8.0 + CODE_PAD }
+        .R => Look { size: 13.0, face: CODE_FACE, line_h: 20.0, above: 8.0 + CODE_PAD + R_HEAD }
+        .Code => Look { size: 13.0, face: CODE_FACE, line_h: 20.0, above: 8.0 + CODE_PAD }
+        .Divider => Look { size: TEXT, face: SERIF, line_h: 21.0, above: 4.0 }
+        .Quote => Look { size: TEXT, face: SERIF, line_h: TEXT_LINE, above: 9.0 }
+        .Table => Look { size: 16.0, face: SERIF, line_h: 23.0, above: 12.0 }
+        .Image => Look { size: 15.5, face: SERIF, line_h: 23.0, above: 12.0 }
+        .Text => Look { size: TEXT, face: SERIF, line_h: TEXT_LINE, above: 9.0 }
+        _ => Look { size: TEXT, face: SERIF, line_h: TEXT_LINE, above: 3.0 }
     }
 }
 
 pub fn font_of(kind: Kind, mark: u32) -> ui.Font {
     let look = kind.look()
-    if (mark & CODE) != 0 { return ui.Font.sized(look.size - 2.0, ui.FACE_MONO) }
-    let heavy = look.face == ui.FACE_SEMIBOLD || look.face == ui.FACE_BOLD
+    if look.face == CODE_FACE { return ui.Font.sized(look.size, CODE_FACE) }
+    if (mark & CODE) != 0 { return ui.Font.sized(look.size * 0.82, CODE_FACE) }
+    let heavy = look.face != SERIF
     let face = if (mark & ITALIC) != 0 { if heavy || (mark & BOLD) != 0 { FACE_BOLD_ITALIC } else { FACE_ITALIC } }
-        else if (mark & BOLD) != 0 { if heavy { ui.FACE_BOLD } else { ui.FACE_SEMIBOLD } } else { look.face }
+        else if (mark & BOLD) != 0 && !heavy { SERIF_BOLD } else { look.face }
     ui.Font.sized(look.size, face)
 }
 
@@ -288,9 +289,9 @@ priv fn Layout.lay_choice(mut l: Layout, blocks: [Block], i: u64, f: Room, y: f3
         _ => ("Changed here, but deleted in Substance", [("Keep it", .Mine), ("Delete", .Drop)])
     }
     let top = y + 10.0
-    let tint: Tint = if c == 2 { .Rgb { r: 225, g: 238, b: 252 } } else { .Rgb { r: 253, g: 236, b: 228 } }
-    l.back.push(Deco { block: i, shape: .Fill, x: f.left - 10.0, y: top, w: f.wide + 20.0, h: 28.0, tint, round: 6.0 })
-    l.front.push(Deco { block: i, shape: .Word, x: f.left, y: top, w: f.wide, h: 28.0, text: say.clone(), size: 12.5, face: ui.FACE_SEMIBOLD, tint: .Soft })
+    let tint: Tint = if c == 2 { .Rgb { r: 211, g: 223, b: 224 } } else { .Rgb { r: 239, g: 225, b: 193 } }
+    l.back.push(Deco { block: i, shape: .Fill, x: f.left - 10.0, y: top, w: f.wide + 20.0, h: 28.0, tint })
+    l.front.push(Deco { block: i, shape: .Word, x: f.left, y: top, w: f.wide, h: 28.0, text: say.clone(), size: 12.5, face: SANS_BOLD, tint: .Soft })
     let x = f.left + f.wide
     for back in 0..acts.len() { let (name, act) = acts[acts.len() - 1 - back]; x = l.button(i, name, x, top + 4.0, act) - 6.0 }
     top + 28.0
@@ -298,11 +299,11 @@ priv fn Layout.lay_choice(mut l: Layout, blocks: [Block], i: u64, f: Room, y: f3
 
 /// A small button that ends at `right`. Answers where it starts.
 priv fn Layout.button(mut l: Layout, block: u64, name: str, right: f32, y: f32, act: Hit) -> f32 needs { Ruler } {
-    let font = ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+    let font = ui.Font.sized(12.0, SANS_BOLD)
     let w = Ruler.width(name.clone(), font)
     let x = right - w - 16.0
-    l.front.push(Deco { block, shape: .Fill, x, y, w: w + 16.0, h: 20.0, tint: .Rgb { r: 255, g: 255, b: 255 }, round: 5.0, edge: .Some(.Line) })
-    l.front.push(Deco { block, shape: .Word, x: x + 8.0, y, w, h: 20.0, text: name.clone(), size: 12.0, face: ui.FACE_SEMIBOLD })
+    l.front.push(Deco { block, shape: .Fill, x, y, w: w + 16.0, h: 20.0, tint: .Paper, edge: .Some(.Line) })
+    l.front.push(Deco { block, shape: .Word, x: x + 8.0, y, w, h: 20.0, text: name.clone(), size: 12.0, face: SANS_BOLD })
     l.knobs.push(Knob { block, x, y, w: w + 16.0, h: 20.0, act })
     x
 }
@@ -348,7 +349,7 @@ priv fn Layout.lay_nest(mut l: Layout, blocks: [Block], nums: [u64], old: [Under
             let head = y + 10.0
             if !name.is_empty() {
                 l.front.push(Deco { block: i, shape: .Icon, x: f.left + pad - 3.0, y: head, w: 20.0, h: 20.0, text: symbol.clone(), size: 13.0, tint: edge })
-                l.front.push(Deco { block: i, shape: .Word, x: f.left + pad + 20.0, y: head, w: f.wide - pad * 2.0 - 40.0, h: 20.0, text: name.clone(), size: 13.0, face: ui.FACE_SEMIBOLD, tint: edge })
+                l.front.push(Deco { block: i, shape: .Word, x: f.left + pad + 20.0, y: head, w: f.wide - pad * 2.0 - 40.0, h: 20.0, text: name.clone(), size: 13.0, face: SANS_BOLD, tint: edge })
                 if b.folds() { l.arrow(i, f.left + f.wide - 30.0, head, b.folded) }
                 if part == "frame" || (part == "background" && !b.attr("url").is_empty()) { let _ = l.button(i, "Open", f.left + f.wide - pad, head, .Go) }
                 head += 20.0
@@ -358,7 +359,8 @@ priv fn Layout.lay_nest(mut l: Layout, blocks: [Block], nums: [u64], old: [Under
             g.wide = std.num.max(f.wide - pad * 2.0, 40.0)
             let low = l.lay_block(blocks, nums, old, i, g, head - 4.0)
             low = l.lay_range(blocks, nums, old, i + 1, end, g, low) + 12.0
-            l.back.insert(at, Deco { block: i, shape: .Fill, x: f.left, y, w: f.wide, h: low - y, tint: back, round: 8.0 }) catch { _ => {} }
+            l.back.insert(at, Deco { block: i, shape: .Fill, x: f.left, y, w: f.wide, h: low - y, tint: back }) catch { _ => {} }
+            if part == "note" { l.front.push(Deco { block: i, shape: .Fill, x: f.left, y, w: 3.0, h: low - y, tint: edge }) }
             return low
         }
     }
@@ -372,21 +374,21 @@ priv fn Layout.lay_nest(mut l: Layout, blocks: [Block], nums: [u64], old: [Under
 priv fn part_look(b: Block, part: str) -> (Tint, Tint, str, str) {
     let title = b.attr("title")
     let look = b.attr("look")
-    let plain: Tint = .Rgb { r: 246, g: 246, b: 245 }
+    let plain: Tint = .Surface
     match part {
         "note" => {
             let (back, edge, symbol, name): (Tint, Tint, str, str) = match look {
-                "good" => (.Rgb { r: 230, g: 244, b: 234 }, .Rgb { r: 36, g: 122, b: 70 }, "lightbulb", "Tip")
-                "important" => (.Rgb { r: 240, g: 233, b: 250 }, .Rgb { r: 110, g: 64, b: 170 }, "exclamationmark.bubble", "Important")
-                "caution" => (.Rgb { r: 254, g: 243, b: 219 }, .Rgb { r: 160, g: 100, b: 10 }, "exclamationmark.triangle", "Caution")
-                "warning" => (.Rgb { r: 253, g: 232, b: 230 }, .Rgb { r: 185, g: 45, b: 38 }, "exclamationmark.octagon", "Warning")
-                _ => (.Rgb { r: 230, g: 240, b: 250 }, .Rgb { r: 30, g: 100, b: 170 }, "info.circle", "Note")
+                "good" => (.Surface, .Rgb { r: 98, g: 122, b: 66 }, "lightbulb", "Tip")
+                "important" => (.Surface, .Rgb { r: 138, g: 90, b: 158 }, "exclamationmark.bubble", "Important")
+                "caution" => (.Surface, .Rgb { r: 176, g: 112, b: 24 }, "exclamationmark.triangle", "Caution")
+                "warning" => (.Surface, .Rgb { r: 194, g: 101, b: 79 }, "exclamationmark.octagon", "Warning")
+                _ => (.Surface, .Accent, "info.circle", "Note")
             }
             let name = if !title.is_empty() { move title } else if b.folds() { name.clone() } else { "" }
             (back, edge, symbol.clone(), move name)
         }
         "frame" => (plain, .Soft, "macwindow", if b.attr("url").is_empty() { "Page in a frame" } else { b.attr("url") })
-        "opening" => (match look { "soft" => .Rgb { r: 240, g: 239, b: 236 }, "colour" => .Rgb { r: 222, g: 234, b: 249 }, "dark" => .Rgb { r: 38, g: 40, b: 46 }, _ => plain }, .Soft, "", "")
+        "opening" => (match look { "soft" => .Surface, "colour" => .Rgb { r: 211, g: 223, b: 224 }, "dark" => .Ink, _ => plain }, .Soft, "", "")
         "speaker" => (plain, .Soft, "person.wave.2", "Speaker notes")
         "footer" => (plain, .Soft, "rectangle.bottomthird.inset.filled", "Slide footer")
         "background" => (plain, .Soft, "photo.on.rectangle", "Slide background")
@@ -409,11 +411,11 @@ priv fn Layout.lay_tabs(mut l: Layout, blocks: [Block], i: u64, f: Room, y: f32)
     for t in tab_set(blocks, i) {
         let on = t == i
         let name = if blocks[t].text.is_empty() { "Tab" } else { blocks[t].text.replace(OBJECT, "").clone() }
-        let font = ui.Font.sized(13.5, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+        let font = ui.Font.sized(13.5, if on { SANS_BOLD } else { SANS })
         let w = std.num.min(Ruler.width(name.clone(), font), 240.0)
         if x > f.left && x + w > f.left + f.wide { x = f.left; top += 30.0 }
         l.front.push(Deco { block: i, shape: .Word, x: x + 2.0, y: top, w, h: 28.0, text: name, size: 13.5, face: font.face, tint: if on { .Ink } else { .Soft } })
-        if on { l.front.push(Deco { block: i, shape: .Fill, x, y: top + 27.0, w: w + 4.0, h: 2.0, tint: .Rgb { r: 35, g: 131, b: 226 } }) }
+        if on { l.front.push(Deco { block: i, shape: .Fill, x, y: top + 27.0, w: w + 4.0, h: 2.0, tint: .Accent }) }
         l.knobs.push(Knob { block: t, x: x - 4.0, y: top, w: w + 12.0, h: 29.0, act: .Tab })
         x += w + 22.0
     }
@@ -451,7 +453,7 @@ priv fn Layout.lay_block(mut l: Layout, blocks: [Block], nums: [u64], old: [Unde
         let side = b.attr("textAlignment")
         let lead: f32 = 0.0
         if b.kind is .Caption && !b.lead.is_empty() {
-            let font = ui.Font.sized(look.size, ui.FACE_SEMIBOLD)
+            let font = ui.Font.sized(look.size, SERIF_BOLD)
             lead = Ruler.width(b.lead.clone(), font)
             l.front.push(Deco { block: i, shape: .Word, x: left, y, w: lead, h: look.line_h, text: b.lead.clone(), size: look.size, face: font.face })
         }
@@ -472,10 +474,10 @@ priv fn Layout.lay_block(mut l: Layout, blocks: [Block], nums: [u64], old: [Unde
         let wide: f32 = 40.0
         for k in first..l.lines.len() { wide = std.num.max(wide, span_width(b, l.lines[k].start, l.lines[k].end)) }
         let full = !(b.attr("look") == "outline")
-        l.back.push(Deco { block: i, shape: .Fill, x: f.left - 16.0, y: top - 5.0, w: wide + 32.0, h: last.y + last.h - top + 10.0, tint: if full { .Rgb { r: 35, g: 110, b: 200 } } else { .Rgb { r: 255, g: 255, b: 255 } }, round: 8.0, edge: if full { .None } else { .Some(.Soft) } })
+        l.back.push(Deco { block: i, shape: .Fill, x: f.left - 16.0, y: top - 5.0, w: wide + 32.0, h: last.y + last.h - top + 10.0, tint: if full { .Ink } else { .Paper }, edge: if full { .None } else { .Some(.Soft) } })
     }
     let ground = wash_of(b.attr("backgroundColor"))
-    if ground is .Some(t) { l.back.push(Deco { block: i, shape: .Fill, x: f.left - 4.0, y: top, w: f.wide + 8.0, h: y - top, tint: t, round: 4.0 }) }
+    if ground is .Some(t) { l.back.push(Deco { block: i, shape: .Fill, x: f.left - 4.0, y: top, w: f.wide + 8.0, h: y - top, tint: t }) }
     let told = b.gave is .Some(g) && !(g.text.is_empty() && g.plots.is_empty())
     if told && b.gave is .Some(g) {
         y += CODE_PAD + 8.0
@@ -509,7 +511,7 @@ priv fn Layout.lay_block(mut l: Layout, blocks: [Block], nums: [u64], old: [Unde
 /// Words of their own, in as many lines as they need. Answers where they end.
 priv fn Layout.label(mut l: Layout, text: str, block: u64, x: f32, wide: f32, top: f32, size: f32, tint: Tint) -> f32 needs { Ruler } {
     let y = top
-    let per = Ruler.width("abcdefghijklmnopqrstuvwxyz ", ui.Font.sized(size, 0)) / 27.0
+    let per = Ruler.width("abcdefghijklmnopqrstuvwxyz ", ui.Font.sized(size, SANS)) / 27.0
     for one in text.lines() {
         for piece in lines_of_words(one, std.num.max((wide / per).to_u64(), 12)) {
             l.front.push(Deco { block, shape: .Word, x, y, w: wide, h: size * 1.55, text: piece.clone(), size, tint })
@@ -524,7 +526,7 @@ priv fn Layout.lay_card(mut l: Layout, b: Block, i: u64, f: Room, start: f32) ->
     let first = l.lines.len()
     let top = start + 10.0
     let y = top
-    let grey: Tint = .Rgb { r: 246, g: 246, b: 245 }
+    let grey: Tint = .Surface
     match b.kind {
         .Control => y = l.lay_control(b, i, f, top)
         .Refs => {
@@ -540,10 +542,10 @@ priv fn Layout.lay_card(mut l: Layout, b: Block, i: u64, f: Room, start: f32) ->
                 .Dash => ("rectangle.3.group", "Dashboard", "${b.text.lines().len()} lines. Click to edit the source.", "Open in Substance")
                 _ => ("square.dashed", "A block that only Substance can show", "It stays as it is", "Open in Substance")
             }
-            l.back.push(Deco { block: i, shape: .Fill, x: f.left, y: top, w: f.wide, h: 52.0, tint: grey, round: 8.0, edge: .Some(.Line) })
+            l.back.push(Deco { block: i, shape: .Fill, x: f.left, y: top, w: f.wide, h: 52.0, tint: grey, edge: .Some(.Line) })
             l.front.push(Deco { block: i, shape: .Icon, x: f.left + 14.0, y: top + 15.0, w: 22.0, h: 22.0, text: symbol.clone(), size: 16.0, tint: .Soft })
             let room = f.wide - 60.0 - (if act == "Open" { 60.0 } else { 140.0 })
-            l.front.push(Deco { block: i, shape: .Word, x: f.left + 46.0, y: top + (if more.is_empty() { 16.0 } else { 7.0 }), w: room, h: 20.0, text: name.clone(), size: 13.5, face: ui.FACE_SEMIBOLD })
+            l.front.push(Deco { block: i, shape: .Word, x: f.left + 46.0, y: top + (if more.is_empty() { 16.0 } else { 7.0 }), w: room, h: 20.0, text: name.clone(), size: 13.5, face: SANS_BOLD })
             if !more.is_empty() { l.front.push(Deco { block: i, shape: .Word, x: f.left + 46.0, y: top + 26.0, w: room, h: 18.0, text: more.clone(), size: 12.5, tint: .Soft }) }
             let _ = l.button(i, act, f.left + f.wide - 14.0, top + 16.0, .Go)
             y = top + 54.0
@@ -570,7 +572,7 @@ priv fn Layout.lay_quiet(mut l: Layout, b: Block, i: u64, f: Room, start: f32, o
     }
     if !b.lead.is_empty() { y = l.label(b.lead, i, f.left, f.wide, y + 6.0, 13.5, .Ink) }
     if !told {
-        l.back.push(Deco { block: i, shape: .Fill, x: f.left, y, w: f.wide, h: 24.0, tint: .Rgb { r: 246, g: 246, b: 245 }, round: 6.0 })
+        l.back.push(Deco { block: i, shape: .Fill, x: f.left, y, w: f.wide, h: 24.0, tint: .Surface })
         l.front.push(Deco { block: i, shape: .Word, x: f.left + CODE_PAD, y, w: f.wide - CODE_PAD * 2.0, h: 24.0, text: if b.job != 0 { "R code, running…" } else { "R code" }, size: 12.0, tint: .Soft })
         y += 24.0
     }
@@ -582,9 +584,9 @@ priv fn Layout.lay_quiet(mut l: Layout, b: Block, i: u64, f: Room, start: f32, o
 /// The name of a control and what sets its value, on one line.
 priv fn Layout.lay_control(mut l: Layout, b: Block, i: u64, f: Room, top: f32) -> f32 needs { Ruler } {
     let label = if b.attr("label").is_empty() { b.control_name() } else { b.attr("label") }
-    let bold = ui.Font.sized(13.5, ui.FACE_SEMIBOLD)
-    let plain = ui.Font.sized(13.5, ui.FACE_REGULAR)
-    l.back.push(Deco { block: i, shape: .Fill, x: f.left, y: top, w: f.wide, h: 40.0, tint: .Rgb { r: 246, g: 246, b: 245 }, round: 8.0 })
+    let bold = ui.Font.sized(13.5, SANS_BOLD)
+    let plain = ui.Font.sized(13.5, SANS)
+    l.back.push(Deco { block: i, shape: .Fill, x: f.left, y: top, w: f.wide, h: 40.0, tint: .Surface })
     let wide = std.num.min(Ruler.width(label.clone(), bold), f.wide * 0.4)
     l.front.push(Deco { block: i, shape: .Word, x: f.left + 14.0, y: top + 10.0, w: wide, h: 20.0, text: move label, size: 13.5, face: bold.face })
     let x = f.left + 14.0 + wide + 18.0
@@ -592,12 +594,12 @@ priv fn Layout.lay_control(mut l: Layout, b: Block, i: u64, f: Room, top: f32) -
     l.front.push(Deco { block: i, shape: .Icon, x: right + 10.0, y: top + 10.0, w: 20.0, h: 20.0, text: "slider.horizontal.3", size: 12.0, tint: .Faint })
     l.knobs.push(Knob { block: i, x: right + 6.0, y: top + 6.0, w: 28.0, h: 28.0, act: .Settings })
     let value = b.control_value()
-    let blue: Tint = .Rgb { r: 35, g: 131, b: 226 }
+    let blue: Tint = .Accent
     match b.attr("kind") {
         "switch" => {
             let on = value == "true"
             l.front.push(Deco { block: i, shape: .Fill, x, y: top + 11.0, w: 32.0, h: 18.0, tint: if on { blue } else { .Faint }, round: 9.0 })
-            l.front.push(Deco { block: i, shape: .Fill, x: if on { x + 16.0 } else { x + 2.0 }, y: top + 13.0, w: 14.0, h: 14.0, tint: .Rgb { r: 255, g: 255, b: 255 }, round: 7.0 })
+            l.front.push(Deco { block: i, shape: .Fill, x: if on { x + 16.0 } else { x + 2.0 }, y: top + 13.0, w: 14.0, h: 14.0, tint: .Paper, round: 7.0 })
             l.knobs.push(Knob { block: i, x: x - 4.0, y: top + 6.0, w: 40.0, h: 28.0, act: .Flip })
         }
         "choice" => {
@@ -607,8 +609,8 @@ priv fn Layout.lay_control(mut l: Layout, b: Block, i: u64, f: Room, top: f32) -
                 let on = all[k] == value
                 let w = Ruler.width(all[k].clone(), plain)
                 if px > x && px + w + 16.0 > right { px = x; py += 28.0 }
-                l.front.push(Deco { block: i, shape: .Fill, x: px, y: py, w: w + 16.0, h: 22.0, tint: if on { blue } else { .Rgb { r: 255, g: 255, b: 255 } }, round: 6.0, edge: .Some(.Line) })
-                l.front.push(Deco { block: i, shape: .Word, x: px + 8.0, y: py + 1.0, w, h: 20.0, text: all[k].clone(), size: 13.5, tint: if on { .Rgb { r: 255, g: 255, b: 255 } } else { .Ink } })
+                l.front.push(Deco { block: i, shape: .Fill, x: px, y: py, w: w + 16.0, h: 22.0, tint: if on { blue } else { .Paper }, edge: .Some(.Line) })
+                l.front.push(Deco { block: i, shape: .Word, x: px + 8.0, y: py + 1.0, w, h: 20.0, text: all[k].clone(), size: 13.5, tint: if on { .Paper } else { .Ink } })
                 l.knobs.push(Knob { block: i, x: px, y: py, w: w + 16.0, h: 22.0, act: .Option { at: k } })
                 px += w + 22.0
             }
@@ -622,9 +624,9 @@ priv fn Layout.lay_control(mut l: Layout, b: Block, i: u64, f: Room, top: f32) -
             let (low, high) = (b.num("min", 10.0), b.num("max", 100.0))
             let now = std.num.parse_f64(value) catch { _ => low }
             let part = if high > low { std.num.clamp(((now - low) / (high - low)).to_f32(), 0.0, 1.0) } else { 0.0 }
-            l.front.push(Deco { block: i, shape: .Fill, x, y: top + 18.0, w: track, h: 4.0, tint: .Line, round: 2.0 })
-            l.front.push(Deco { block: i, shape: .Fill, x, y: top + 18.0, w: track * part, h: 4.0, tint: blue, round: 2.0 })
-            l.front.push(Deco { block: i, shape: .Fill, x: x + track * part - 7.0, y: top + 13.0, w: 14.0, h: 14.0, tint: .Rgb { r: 255, g: 255, b: 255 }, round: 7.0, edge: .Some(blue) })
+            l.front.push(Deco { block: i, shape: .Fill, x, y: top + 18.0, w: track, h: 4.0, tint: .Line })
+            l.front.push(Deco { block: i, shape: .Fill, x, y: top + 18.0, w: track * part, h: 4.0, tint: blue })
+            l.front.push(Deco { block: i, shape: .Fill, x: x + track * part - 7.0, y: top + 13.0, w: 14.0, h: 14.0, tint: .Paper, round: 7.0, edge: .Some(blue) })
             l.front.push(Deco { block: i, shape: .Word, x: x + track + 14.0, y: top + 10.0, w: room, h: 20.0, text: value.clone(), size: 13.5, face: bold.face })
             l.knobs.push(Knob { block: i, x, y: top + 6.0, w: track, h: 28.0, act: .Slide })
         }

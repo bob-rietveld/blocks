@@ -3,7 +3,7 @@ namespace blocks
 
 /// Hands what the window wants done to the worker, and takes in its answers.
 priv fn turn(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, calls: std.sync.Channel<Call>, news: std.sync.Channel<News>, stop: std.sync.Channel<u64>,
-    todo: std.sync.Channel<Errand>, words: std.sync.Channel<Word>, halt: std.sync.Channel<u64>, runs: std.sync.Channel<RAsk>, given: std.sync.Channel<RNews>, wants: std.sync.Channel<RAsk>, drawn: std.sync.Channel<RNews>, files: std.sync.Channel<FileJob>, kept: std.sync.Channel<FileNews>)
+    todo: std.sync.Channel<Errand>, words: std.sync.Channel<Word>, halt: std.sync.Channel<u64>, runs: std.sync.Channel<RAsk>, given: std.sync.Channel<RNews>, wants: std.sync.Channel<RAsk>, drawn: std.sync.Channel<RNews>, files: std.sync.Channel<FileJob>, kept: std.sync.Channel<FileNews>, peeks: std.sync.Channel<Peek>, shut: std.sync.Channel<u64>, helps: std.sync.Channel<HelpCall>, told: std.sync.Channel<HelpNews>, hush: std.sync.Channel<u64>)
     needs { Ruler, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, ui.desktop.CredentialHost, ui.desktop.Host } {
     if msg is .Listen {
         while given.try_recv().ok() is .Some(n) { s.take_r(move n, mut cmds) }
@@ -11,6 +11,7 @@ priv fn turn(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, calls: std.syn
         while drawn.try_recv().ok() is .Some(n) { if s.take_drawn(move n) { new = true } }
         if new { s.laid = 0 }
         while words.try_recv().ok() is .Some(w) { s.take_word(move w, mut cmds) }
+        while told.try_recv().ok() is .Some(n) { s.take_help(move n, mut cmds) }
         while kept.try_recv().ok() is .Some(n) { s.take_file(move n) }
         let any = false
         while news.try_recv().ok() is .Some(n) { s.hear(move n, mut cmds); any = true }
@@ -34,12 +35,20 @@ priv fn turn(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, calls: std.syn
                     let _ = calls.send(Call { run, text: text.clone(), url: url.clone(), key: key.clone() })
                 } else { s.hear(.NeedKey { run, why: "" }, mut cmds) }
             }
+            .Peek => { if s.next_peek(true) is .Some(p) { let _ = peeks.send(Peek { title: p.title.clone(), article: p.article.clone(), front: true }) } }
+            .Export(web) => s.export_page(web)
             .PickPicture => s.pick_picture(mut cmds)
             .PickDocs => s.pick_docs(mut cmds)
             .Desk { want } => s.do_want(want, todo)
             .SaveKey { key } => { let ok = save_key(key); s.hear(.KeySaved { ok }, mut cmds); cmds.send(.Listen) }
         }
     }
+    while shut.try_recv().ok() is .Some(_) { s.front.peeking = false }
+    if s.next_peek(false) is .Some(p) { let _ = peeks.send(Peek { title: p.title.clone(), article: p.article.clone(), front: false }) }
+    for r in s.help.stops { let _ = hush.send(r) }
+    s.help.stops.clear()
+    if s.help.wants { s.send_help(helps, mut cmds) }
+    s.lay_help()
     s.do_chores(todo)
     let coming = std.mem.replace(mut s.data.jobs, [])
     for j in coming { let _ = files.send(j.clone()) }
@@ -62,40 +71,47 @@ pub fn main() -> u8 {
         if words.len() >= 2 && words[0] == "--r-engine" { provide { WebKit } { std.os.exit(run_engine(words[1], if words.len() > 2 { words[2] } else { "" }, [], false)) } }
         if words.len() >= 3 && words[0] == "--r-pack" { provide { WebKit } { std.os.exit(run_engine(words[1], "", [words[i].clone() for i in 2..words.len()], false)) } }
         if words.len() >= 2 && words[0] == "--draw-engine" { provide { WebKit } { std.os.exit(run_engine(words[1], "", [], true)) } }
+        if words.len() >= 3 && words[0] == "--preview" { provide { WebKit } { std.os.exit(run_preview(words[1], words[2], words.len() == 3)) } }
+        if words.len() >= 2 && words[0] == "--to-html" { std.os.exit(show_web(words[1])) }
         if words.len() >= 2 && words[0] == "--to-markdown" { std.os.exit(convert(words)) }
         if words.len() >= 2 && words[0] == "--to-quarto" { std.os.exit(show_quarto(words[1])) }
         let script: Vec<str> = if words.len() > 4 && words[0] == "--headless-render" { [words[i].clone() for i in 4..words.len()] } else { [] }
         if !script.is_empty() { script.insert(0, "wait 100") catch { _ => {} } }
         let sh = ui.Window.open(1120.0, 780.0, "Blocks", .Light, .Standard { min_w_pt: 720.0, min_h_pt: 460.0 })
         if !sh.is_open() { return 2 }
-        let _ = sh.font(FACE_ITALIC, "HelveticaNeue-Italic", 0)
-        let _ = sh.font(FACE_BOLD_ITALIC, "HelveticaNeue-BoldItalic", 2)
+        let stuff = resources()
+        load_fonts(mut sh, stuff)
         let window = sh.host_handle()
         if (std.os.env("BLOCKS_R_FOLDER") catch { _ => "" }).is_empty() { move_r(old_r_folder(), r_folder()) }
         provide { WindowRuler(window) } {
             with_r { runs, given =>
             with_drawer { wants, drawn =>
             with_files { files, kept =>
+            with_preview { peeks, shut =>
+            with_help { helps, told, hush =>
             with_substance { todo, words, halt =>
                 with_claude { calls, news, stop =>
                     let main = folder()
-                    let dev = read_prefs(main).dev
+                    let prefs = read_prefs(main)
+                    let dev = prefs.dev
                     join_dev(main)
                     let s = State.start(main, server_of(dev), window)
                     s.set.dev = dev
+                    s.front = Front.of(prefs)
+                    s.look_again()
                     s.logo = load_logo(window)
                     // R is there by the time the first block is run, on any page.
                     if script.is_empty() && r_was_used(r_folder()) { let _ = runs.send(.Warm { code: "" }) }
                     s.drop_old_plots()
                     drop_old_data(main)
                     s.load_drawn()
-                    for face in 0..18 {
+                    for face in 0..(TITLE_FACE.to_u64() + 1) {
                         s.ascents.push(if sh.font_metrics(100.0, face.to_u8()) is .Some(m) { m.ascent / 100.0 } else { 0.95 })
                     }
                     s.layout()
                     let w = ui.Scene.open<Msg>(4096, 1120.0, 780.0)
                     ui.dispatch_with(mut w, mut s, .Refocus, draw) { mut s, move m, move c =>
-                        turn(mut s, move m, mut c, calls, news, stop, todo, words, halt, runs, given, wants, drawn, files, kept)
+                        turn(mut s, move m, mut c, calls, news, stop, todo, words, halt, runs, given, wants, drawn, files, kept, peeks, shut, helps, told, hush)
                         move c
                     }
                     // No display sends ticks to a test script, so each event is followed by some.
@@ -107,7 +123,7 @@ pub fn main() -> u8 {
                             if tick { std.time.sleep(std.time.millis(16)) }
                             let now = ui.engine.HostEvent { kind: ev.kind, mods: ev.mods, a: ev.a, b: ev.b, t_ns: ui.WindowHost.now_ns() }
                             let _ = sh.route_event_with(now, mut w, mut s, draw) { mut s, move m, move c =>
-                                turn(mut s, move m, mut c, calls, news, stop, todo, words, halt, runs, given, wants, drawn, files, kept)
+                                turn(mut s, move m, mut c, calls, news, stop, todo, words, halt, runs, given, wants, drawn, files, kept, peeks, shut, helps, told, hush)
                                 move c
                             }
                             let kind = w.step_host_with(s, mut sh, draw)
@@ -116,7 +132,7 @@ pub fn main() -> u8 {
                     }
                     if script.is_empty() {
                         sh.run_with(mut w, mut s, 16, draw) { mut s, move m, move c =>
-                            turn(mut s, move m, mut c, calls, news, stop, todo, words, halt, runs, given, wants, drawn, files, kept)
+                            turn(mut s, move m, mut c, calls, news, stop, todo, words, halt, runs, given, wants, drawn, files, kept, peeks, shut, helps, told, hush)
                             move c
                         }
                     }
@@ -134,6 +150,8 @@ pub fn main() -> u8 {
                     // Leave at once, even when a request is still running.
                     std.os.exit(0)
                 }
+            }
+            }
             }
             }
             }
