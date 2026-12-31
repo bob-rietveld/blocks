@@ -17,6 +17,8 @@ pub struct Base {
     pub article: str = ""
     pub may_edit: bool = true
     pub blocks: Vec<Kept> = []
+    /// The design of its plots, as JSON; empty when this Substance doesn't tell.
+    pub design: str = ""
 }
 
 /// A document in the list.
@@ -360,12 +362,13 @@ pub enum Chore {
 
 pub enum Notice {
     /// Without `folders` when this Substance can't tell them yet.
-    Docs { list: Vec<Doc>, folders: Option<Vec<FarFolder>> }
+    /// `design` is that of this person's documents.
+    Docs { list: Vec<Doc>, folders: Option<Vec<FarFolder>>, design: str }
     Shelved { deed: Deed, id: str }
     /// Substance won't do this, or can't yet.
     Unshelved { deed: Deed, why: str, old: bool }
     /// `data` is none when this Substance doesn't tell the data files.
-    Version { file: str, version: u64, data: Option<Vec<FarData>> }
+    Version { file: str, version: u64, data: Option<Vec<FarData>>, design: str }
     Fetched { file: str, base: Base, data: Option<Vec<FarData>> }
     Listed { file: str, doc: str, deed: DataDeed, id: str }
     Unlisted { file: str, doc: str, deed: DataDeed, why: str, old: bool }
@@ -429,10 +432,18 @@ pub fn read_folders(json: str) -> Option<Vec<FarFolder>> {
     .Some(move out)
 }
 
+/// The design in an answer, as JSON, or nothing when there is none that this app knows.
+pub fn read_design(json: str) -> str {
+    let v = std.json.Value.parse(json) catch { _ => return "" }
+    let .Some(d) = v.get_view("design") else { return "" }
+    let raw = d.encode()
+    if design_in(raw) is .Some(good) { std.json.encode(good) } else { "" }
+}
+
 pub fn read_document(json: str) -> Option<Base> {
     try {
         let c = std.json.Cursor.new(json)
-        .Some(Base { doc: c.str_or("id", "")?, title: c.str_or("title", "")?, version: c.u64_or("version", 0)?, url: c.str_or("url", "")?, article: c.opt_str("article")? ?? "", may_edit: c.bool_or("mayEdit", false)?, blocks: kept_list(c.field("blocks")?)? })
+        .Some(Base { doc: c.str_or("id", "")?, title: c.str_or("title", "")?, version: c.u64_or("version", 0)?, url: c.str_or("url", "")?, article: c.opt_str("article")? ?? "", may_edit: c.bool_or("mayEdit", false)?, blocks: kept_list(c.field("blocks")?)?, design: read_design(json) })
     } catch { std.json.Bad => .None }
 }
 
@@ -499,11 +510,11 @@ pub fn do_chore(mut login: Login, c: Chore, news: std.sync.Channel<Word>) -> Not
     if a.status != 200 { return .Failed { file: move file, why: said(a), offline: a.status == 0 } }
     let odd = "Substance gave an answer that Blocks can't read."
     match c {
-        .List => .Docs { list: read_docs(a.body), folders: read_folders(a.body) }
+        .List => .Docs { list: read_docs(a.body), folders: read_folders(a.body), design: read_design(a.body) }
         .Shelve { .. } => .Failed { file: move file, why: move odd, offline: false }
         .Data { .. } => .Failed { file: move file, why: move odd, offline: false }
         .DataFile { .. } => .Failed { file: move file, why: move odd, offline: false }
-        .Look { .. } => .Version { file: move file, version: number_in(a.body, "version").to_u64(), data: read_far_data(a.body) }
+        .Look { .. } => .Version { file: move file, version: number_in(a.body, "version").to_u64(), data: read_far_data(a.body), design: read_design(a.body) }
         .Fetch { .. } => if read_document(a.body) is .Some(base) { .Fetched { file: move file, base: base.clone(), data: read_far_data(a.body) } } else { .Failed { file: move file, why: move odd, offline: false } }
         .Save { .. } => if read_receipt(a.body) is .Some(r) { .Saved { file: move file, receipt: r.clone() } } else { .Failed { file: move file, why: move odd, offline: false } }
         .Publish { .. } => {

@@ -16,6 +16,17 @@ namespace blocks
 
 pub const R_FAST: str = r##"(() => {
 const LIB = '/usr/lib/R/library';
+// The letters of the page, for plots. They are read at once: later on R keeps this worker busy, and nothing loads.
+for (const [name, file, weight, style] of [['Newsreader', 'Newsreader-Regular', '400', 'normal'], ['Newsreader', 'Newsreader-Italic', '400', 'italic'], ['Newsreader', 'Newsreader-SemiBold', '700', 'normal'],
+    ['Inter Tight', 'InterTight-Regular', '400', 'normal'], ['Inter Tight', 'InterTight-SemiBold', '700', 'normal']]) {
+  try {
+    const ask = new XMLHttpRequest();
+    ask.open('GET', new URL(`../fonts/${file}.ttf`, self.location.href), false);
+    ask.responseType = 'arraybuffer';
+    ask.send();
+    if (ask.status === 200) self.fonts.add(new FontFace(name, ask.response, { weight, style }));
+  } catch (e) { /* the letters of the Mac stand in */ }
+}
 const real = { now: Date.now, tick: performance.now, fill: crypto.getRandomValues, random: Math.random, uuid: crypto.randomUUID, Date };
 let seed = 1, still = true;
 const draw = () => { seed = (Math.imul(seed, 1103515245) + 12345) >>> 0; return seed >>> 8 & 0xffff; };

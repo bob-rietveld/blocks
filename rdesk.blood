@@ -115,7 +115,8 @@ pub fn State.hand_over(mut s: State) {
     let p = s.runs[0]
     s.r_sent = p.id
     s.r_doing = ""
-    s.asks.push(.Run { call: RCall { id: p.id, page: p.file.clone(), code: if s.open < s.pages.len() && s.pages[s.open].file == p.file { with_controls(s.ed.blocks, p.code) } else { p.code.clone() }, data: p.data.clone(), codes: p.codes.clone() } })
+    let d = s.design()
+    s.asks.push(.Run { call: RCall { id: p.id, page: p.file.clone(), code: if s.open < s.pages.len() && s.pages[s.open].file == p.file { with_controls(s.ed.blocks, p.code) } else { p.code.clone() }, data: p.data.clone(), codes: p.codes.clone(), style: d.r_code(), paper: d.colors.paper.clone() } })
 }
 
 /// Runs all R of the page, from the top down.

@@ -1,0 +1,717 @@
+/// The text in which Claude reads and writes a page. It is the Markdown that Substance has for its own
+/// assistant (`convex/documentMarkdown.ts` there), so every block has a form that reads back as the same
+/// block: equations, values from R, footnotes, citations, captions, notes, tabs, columns and controls.
+///
+/// What has no form at all, such as a video, stands there as a `keep` fence with a number. Written again, it
+/// is the block it was.
+namespace blocks
+
+/// The signs that hold a place while the text around them is read as Markdown. Nobody can type them.
+const HOLD: u32 = 0xE000
+const MOST_HELD: u64 = 6000
+/// What stands for `$`, `@` and `^` that are only that, until the text is written.
+const DOLLAR: str = "\u{F8F0}"
+const AT: str = "\u{F8F1}"
+const HAT: str = "\u{F8F2}"
+/// The most of one block's output that Claude gets to read.
+const OUTPUT_SEEN: u64 = 3000
+
+pub const PART_NAMES: [str; 9] = ["note", "tab", "button", "beside", "frame", "opening", "speaker", "footer", "background"]
+
+pub fn is_among(all: [str], one: str) -> bool { for a in all { if a == one { return true } }; false }
+
+/// The looks a part can have. The first is what it has when nothing is said.
+pub fn part_looks(kind: str) -> Vec<str> {
+    match kind {
+        "note" => ["plain", "good", "important", "caution", "warning"]
+        "tab" => ["joined", "new"]
+        "button" => ["filled", "outline"]
+        "beside" => ["right", "left"]
+        "frame" => ["page", "wide"]
+        "opening" => ["plain", "soft", "colour", "dark"]
+        "background" => ["plain", "soft", "colour", "dark", "left", "right"]
+        _ => ["plain"]
+    }
+}
+
+// --- Writing --------------------------------------------------------------------
+
+/// `blocks` as Claude reads them. With `results`, what R code gave stands under it.
+pub fn to_script(blocks: [Block], results: bool) -> str { write_all(own(blocks), 0, false, results) }
+
+priv fn own(blocks: [Block]) -> Vec<Block> { [b.clone() for b in blocks] }
+
+/// Text in a fence that is longer than any in it.
+pub fn fenced(info: str, inside: str) -> str {
+    let (most, run): (u64, u64) = (2, 0)
+    for i in 0..inside.len() { if inside.byte(i) == '`' { run += 1; most = std.num.max(most, run) } else { run = 0 } }
+    let fence = "`".repeat(most + 1)
+    if inside.is_empty() { "$fence$info\n$fence" } else { "$fence$info\n$inside\n$fence" }
+}
+
+priv fn write_all(blocks: Vec<Block>, base: u64, in_column: bool, results: bool) -> str {
+    let out = ""
+    let nums = numbers(blocks)
+    let after_list = false
+    let i: u64 = 0
+    while i < blocks.len() {
+        let b = blocks[i]
+        let end = i + 1
+        let piece = ""
+        let list = false
+        if !in_column && b.col is .Some(c) {
+            while end < blocks.len() && blocks[end].col is .Some(d) && d.list == c.list { end += 1 }
+            piece = columns_text(blocks.slice(i, end), results)
+        } else {
+            while end < blocks.len() && blocks[end].depth > b.depth && (in_column || blocks[end].col.is_none() || b.col.is_some()) { end += 1 }
+            let nested = write_all(blocks.slice(i + 1, end), b.depth + 1, in_column || b.col.is_some(), results)
+            list = b.kind.is_list() || b.kind is .Toggle
+            if b.kind is .Part { piece = part_text(b, nested) }
+            else {
+                piece = own_text(b, nums[i], results)
+                if !nested.is_empty() {
+                    let tight = list && (blocks[i + 1].kind.is_list() || blocks[i + 1].kind is .Toggle)
+                    piece.push(if tight { "\n" } else { "\n\n" })
+                    piece.push(if list { indented(nested) } else { nested })
+                }
+            }
+        }
+        i = end
+        if piece.is_empty() { continue }
+        if !out.is_empty() { out.push(if list && after_list { "\n" } else { "\n\n" }) }
+        out.push(piece)
+        after_list = list
+    }
+    out
+}
+
+priv fn indented(text: str) -> str {
+    let lines: Vec<str> = [if l.is_empty() { "" } else { "    $l" } for l in text.split("\n")]
+    std.text.join(lines, "\n")
+}
+
+priv fn columns_text(blocks: Vec<Block>, results: bool) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < blocks.len() {
+        let .Some(c) = blocks[i].col.clone() else { break }
+        let end = i
+        while end < blocks.len() && blocks[end].col is .Some(d) && d.id == c.id { end += 1 }
+        let inside = write_all(blocks.slice(i, end), 0, true, results)
+        if c.width != "1" && !c.width.is_empty() { inside = "width: ${c.width}\n\n$inside" }
+        if !out.is_empty() { out.push("\n\n") }
+        out.push(fenced("column", inside))
+        i = end
+    }
+    fenced("columns", out)
+}
+
+/// The text of a block without its place in the page.
+priv fn words_of(b: Block) -> str {
+    let one = held_signs(b)
+    one.kind = .Text
+    one.depth = 0
+    if one.text.is_empty() { return "" }
+    freed(to_md([move one]))
+}
+
+/// Signs that would start an equation, a citation or a footnote make way for others while Markdown is written.
+priv fn held_signs(b: Block) -> Block {
+    if !b.text.contains("$$") && !b.text.contains("@") && !b.text.contains("^[") { return b.clone() }
+    let out = b.clone()
+    let i = out.text.len()
+    while i > 0 {
+        i -= 1
+        let c = out.text.byte(i)
+        if (c != '$' && c != '@' && c != '^') || (out.marks[i] & CODE) != 0 || link_of(out.marks[i]) != 0 { continue }
+        if c == '^' && !(i + 1 < out.text.len() && out.text.byte(i + 1) == '[') { continue }
+        if c == '@' && i > 0 && (is_alnum(out.text.byte(i - 1)) || out.text.byte(i - 1) == '.' || out.text.byte(i - 1) == '/') { continue }
+        let mark = out.marks[i]
+        out.cut(i, i + 1)
+        out.splice(i, if c == '$' { DOLLAR } else if c == '@' { AT } else { HAT }, mark)
+    }
+    out
+}
+
+priv fn freed(text: str) -> str { text.replace(DOLLAR, "\\$$").replace(AT, "\\@").replace(HAT, "\\^") }
+
+priv fn own_text(b: Block, number: u64, results: bool) -> str {
+    match b.kind {
+        .R => {
+            let out = fenced("r", b.text)
+            if results && b.gave is .Some(g) { out.push("\n${output_text(b, g)}") }
+            out
+        }
+        .Toggle => "- [>] ${words_of(b)}"
+        .Number => "$number. ${words_of(b)}"
+        .Math => "$$$$\n${b.text}\n$$$$"
+        .Diagram => fenced("mermaid", b.text)
+        .Dash => fenced("quarto-dashboard", b.text)
+        .Refs => fenced(if b.attr("all") == "true" { "bibtex all" } else { "bibtex" }, b.text)
+        .Caption => fenced("caption", "label: ${b.attr("label")}\n${words_of(b)}")
+        .Control => fenced("control", control_text(b))
+        .App => fenced("keep", "${b.id}\nA Shiny app")
+        .Media => fenced("keep", "${b.id}\nA ${if b.src.is_empty() { "file" } else { b.src }}: ${b.media_name()}")
+        .Other => fenced("keep", "${b.id}\nSomething that only shows in Substance")
+        .Text => if b.text.is_empty() { "" } else { words_of(b) }
+        _ => {
+            let one = held_signs(b)
+            one.depth = 0
+            freed(to_md([move one]))
+        }
+    }
+}
+
+priv fn output_text(b: Block, g: Outcome) -> str {
+    let old = if g.code != b.text { " outdated=\"the code changed since it ran\"" } else { "" }
+    let end = g.text.floor_char_boundary(OUTPUT_SEEN)
+    let words = if g.text.len() > OUTPUT_SEEN { "${g.text[0..end]}\n(and more)" } else { g.text.clone() }
+    if !g.plots.is_empty() { if !words.is_empty() { words.push("\n") }; words.push(if g.plots.len() == 1 { "(a plot)" } else { "(${g.plots.len()} plots)" }) }
+    "<r-output$old>\n${words.replace("</r-output", "< /r-output")}\n</r-output>"
+}
+
+priv fn control_text(b: Block) -> str {
+    let kind = b.attr("kind")
+    if kind != "choice" && kind != "switch" { kind = "slider" }
+    let lines: Vec<str> = ["name: ${b.attr("name")}", "label: ${b.attr("label")}", "kind: $kind"]
+    if kind == "slider" { for k in ["min", "max", "step"] { lines.push("$k: ${b.attr(k)}") } }
+    if kind == "choice" { lines.push("options: ${b.attr("options")}") }
+    lines.push("value: ${b.control_value()}")
+    std.text.join(lines, "\n")
+}
+
+/// The setting that holds a part's own words, for parts where these aren't its first paragraph.
+priv fn captioned(kind: str) -> str { match kind { "beside" => "caption", "frame" => "caption", "tab" => "name", _ => "" } }
+
+priv fn address_word(kind: str) -> str { match kind { "button" => "link", "frame" => "page", _ => "picture" } }
+
+priv fn part_text(b: Block, nested: str) -> str {
+    let kind = b.attr("kind")
+    if kind.is_empty() { kind = "note" }
+    let lines: Vec<str> = []
+    if !b.attr("url").is_empty() { lines.push("${address_word(kind)}: ${b.attr("url")}") }
+    let look = b.attr("look")
+    if !b.attr("alt").is_empty() { lines.push("alt: ${b.attr("alt")}") }
+    if !look.is_empty() && look != part_looks(kind)[0] { lines.push("look: $look") }
+    if b.num("height", 0.0) > 0.0 { lines.push("height: ${b.attr("height")}") }
+    if !b.attr("title").is_empty() { lines.push("title: ${b.attr("title")}") }
+    if !b.attr("fold").is_empty() { lines.push("fold: ${b.attr("fold")}") }
+    let words = words_of(b)
+    let name = captioned(kind)
+    if !name.is_empty() && !words.is_empty() { lines.push("$name: ${words.replace("\n", " ")}"); words = "" }
+    let pieces: Vec<str> = []
+    for p in [std.text.join(lines, "\n"), move words, nested.clone()] { if !p.is_empty() { pieces.push(p.clone()) } }
+    fenced(kind, std.text.join(pieces, "\n\n"))
+}
+
+// --- Reading --------------------------------------------------------------------
+
+/// What holds a place in the text: blocks, or a thing in a sentence.
+priv enum Stand { Some { blocks: Vec<Block> }, Bit { json: str } }
+
+priv struct Reading {
+    held: Vec<Stand> = []
+    /// The works that can be cited without brackets.
+    keys: Vec<str> = []
+    before: Vec<Block> = []
+    columns: u64 = 0
+    /// What was said about blocks that aren't there.
+    lost: Vec<str> = []
+}
+
+/// Text that Claude wrote, as blocks. `before` is the page it is for: blocks to keep are found there.
+pub fn from_script(text: str, before: [Block]) -> Vec<Block> { read_script(text, before).0 }
+
+/// The same, with the numbers of `keep` fences that stand for nothing on the page.
+pub fn read_script(text: str, before: [Block]) -> (Vec<Block>, Vec<str>) {
+    let r = Reading { before: own(before) }
+    for b in before { if b.kind is .Refs { for w in read_works(b.text) { r.keys.push(w.key.clone()) } } }
+    for w in read_works(text) { r.keys.push(w.key.clone()) }
+    let out = r.read(text, true, 0)
+    (move out, r.lost.clone())
+}
+
+priv fn Reading.hold(mut r: Reading, move h: Stand) -> str {
+    if r.held.len() >= MOST_HELD { return " " }
+    r.held.push(move h)
+    let out = ""
+    std.text.push_scalar(mut out, HOLD + (r.held.len() - 1).to_u32())
+    out
+}
+
+/// The place that a sign at `i` holds.
+priv fn Reading.at(r: Reading, text: str, i: u64) -> Option<u64> {
+    if i + 3 > text.len() || (text.byte(i) != 0xEE && text.byte(i) != 0xEF) || !text.is_char_boundary(i) { return .None }
+    let c = std.text.decode_char(text, i).c
+    if c < HOLD || (c - HOLD).to_u64() >= r.held.len() { return .None }
+    .Some((c - HOLD).to_u64())
+}
+
+/// Text without the signs that mean something in here.
+priv fn no_signs(text: str) -> str {
+    let out = ""
+    for c in text.chars() { if c < HOLD || c > 0xF8FF { std.text.push_scalar(mut out, c) } }
+    out
+}
+
+priv fn Reading.read(mut r: Reading, text: str, top: bool, level: u64) -> Vec<Block> {
+    if level > 8 { return [] }
+    let lines = no_signs(text).replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    let plain = ""
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        i += 1
+        let (indent, start) = indent_of(line)
+        let rest = line[start..line.len()].trim().clone()
+        // What R gave is only there to read.
+        if rest.starts_with("<r-output") {
+            while !lines[i - 1].contains("</r-output>") && i < lines.len() { i += 1 }
+            continue
+        }
+        // The item of a list that a fence starts on the line of.
+        let ticks = std.num.max(count_of(rest, '`'), count_of(rest, '~'))
+        if ticks >= 3 && !rest[ticks..rest.len()].contains("`") {
+            let sign = rest.byte(0)
+            let code: Vec<str> = []
+            while i < lines.len() {
+                let body = lines[i]
+                i += 1
+                let t = body.trim()
+                if count_of(t, sign) >= ticks && count_of(t, sign) == t.len() { break }
+                code.push(strip_indent(body, indent))
+            }
+            let made = r.fence(rest[ticks..rest.len()], std.text.join(code, "\n"), top && indent == 0, level)
+            if !made.is_empty() { plain.push("${" ".repeat(indent)}${r.hold(.Some { blocks: move made })}\n") }
+            continue
+        }
+        let (open, close): (str, str) = if rest.starts_with("$$$$") { ("$$$$", "$$$$") } else { ("\\[", "\\]") }
+        if rest.starts_with(open) {
+            let tex = rest[2..rest.len()].clone()
+            let more = ""
+            let found = false
+            while true {
+                let at = tex.find(close) catch { _ => tex.len() }
+                if at < tex.len() {
+                    more = tex[(at + 2)..tex.len()].trim().clone()
+                    tex = tex[0..at].clone()
+                    found = true
+                    break
+                }
+                if i >= lines.len() { break }
+                tex.push("\n${strip_indent(lines[i], indent)}")
+                i += 1
+            }
+            // Quarto writes the label after the equation.
+            if more.starts_with("{#eq-") && more.ends_with("}") { tex = "${tex.trim()} \\label{${more[2..(more.len() - 1)]}}"; more = "" }
+            if found && !more.is_empty() && more.len() > 1 {
+                plain.push("${" ".repeat(indent)}${r.hold(.Bit { json: new_thing("math", tex.trim()) })}${r.inline(more)}\n")
+            } else { plain.push("${" ".repeat(indent)}${r.hold(.Some { blocks: [Block.new(.Math, tex.trim())] })}\n") }
+            continue
+        }
+        plain.push("${line[0..start]}${r.inline(line[start..line.len()])}\n")
+    }
+    let out: Vec<Block> = []
+    for b in read_nested(plain, false, true) { r.settle(b, mut out) }
+    out
+}
+
+/// Puts what was held in its place.
+priv fn Reading.settle(r: Reading, b: Block, mut out: Vec<Block>) {
+    if !b.kind.is_rich() && !(b.kind is .Table) && !(b.kind is .Image) { out.push(b.clone()); return }
+    if b.text.len() == 3 && r.at(b.text, 0) is .Some(n) && r.held[n] is .Some { blocks } {
+        // A fence right behind the sign of a list belongs to the item before it.
+        let deep = b.depth + (if b.kind.is_list() { 1 } else { 0 })
+        if b.kind.is_list() { out.push(Block { kind: b.kind, depth: b.depth, done: b.done }) }
+        for one in blocks { let c = one.clone(); c.depth += deep; out.push(move c) }
+        return
+    }
+    let one = b.clone()
+    let i: u64 = 0
+    while i < one.text.len() {
+        let .Some(n) = r.at(one.text, i) else { i += 1; continue }
+        let json = if r.held[n] is .Bit { json } { json.clone() } else { "" }
+        let style = one.marks[i] & STYLE
+        one.cut(i, i + 3)
+        if json.is_empty() { continue }
+        let marks = style_marks(style)
+        if !marks.is_empty() { json = with_attr(json, "marks", marks) }
+        let tail = one.part(i, one.text.len())
+        let head = one.part(0, i)
+        head.add_object(json)
+        head.append(tail)
+        one.text = head.text.clone()
+        one.marks = head.marks.clone()
+        one.urls = head.urls.clone()
+        one.extras = head.extras.clone()
+        one.arts = head.arts.clone()
+        i += 3
+    }
+    if one.kind is .Bullet && (one.text == "[>]" || one.text.starts_with("[>] ")) { one.cut(0, std.num.min(4, one.text.len())); one.kind = .Toggle }
+    out.push(move one)
+}
+
+/// The styles of a thing that stands in styled text.
+priv fn style_marks(m: u32) -> str {
+    let out = ""
+    for (bit, name) in [(BOLD, "bold"), (ITALIC, "italic"), (STRIKE, "strike")] {
+        if (m & bit) == 0 { continue }
+        if !out.is_empty() { out.push(",") }
+        out.push("{\"type\":\"$name\"}")
+    }
+    if out.is_empty() { "" } else { "[$out]" }
+}
+
+/// The first paragraph as the words of another block.
+priv fn take_words(mut b: Block, from: [Block]) {
+    if from.len > 0 && from[0].kind is .Text { b.append(from[0]) }
+}
+
+priv fn Reading.fence(mut r: Reading, info: str, code: str, top: bool, level: u64) -> Vec<Block> {
+    if chunk_of(info) is .Some(options) { return [Block.new(.R, "$options$code")] }
+    let name = fence_name(info)
+    match name {
+        "r" => [Block.new(.R, code)]
+        "mermaid" => [Block.new(.Diagram, code)]
+        "quarto-dashboard" => [Block.new(.Dash, code)]
+        "math" => [Block.new(.Math, code.trim())]
+        "bibtex" => [refs_of(info, code)]
+        "bib" => [refs_of(info, code)]
+        "control" => [control_of(code)]
+        "caption" => {
+            let lines = code.split("\n")
+            let first = lines[0].trim()
+            let labelled = first.starts_with("label:")
+            let b = Block { kind: .Caption }
+            b.attrs = "{\"label\":${std.json.encode(if labelled { first[6..first.len()].trim() } else { "" })}}"
+            let words: Vec<str> = lines.slice(if labelled { 1 } else { 0 }, lines.len())
+            take_words(mut b, r.read(std.text.join(words, " ").trim(), false, level + 1))
+            [move b]
+        }
+        "keep" => {
+            let id = code.split("\n")[0].trim().clone()
+            for b in r.before { if !id.is_empty() && b.id == id { let c = b.clone(); c.depth = 0; c.col = .None; return [move c] } }
+            r.lost.push(move id)
+            []
+        }
+        "columns" => r.columns_in(code, top, level)
+        "column" => r.read(code, false, level + 1)
+        _ => if is_among(PART_NAMES, name) { r.part_in(name, code, level) } else { [code_block(info, code)] }
+    }
+}
+
+priv fn refs_of(info: str, code: str) -> Block {
+    let b = Block.new(.Refs, code.trim())
+    b.attrs = "{\"bibtex\":${std.json.encode(code.trim())},\"all\":${lower(info).contains(" all")}}"
+    b
+}
+
+/// The name and the value of a line such as `min: 10`.
+priv fn setting_in(line: str) -> Option<(str, str)> {
+    let t = line.trim()
+    let at = t.find(":") catch { _ => return .None }
+    if at == 0 { return .None }
+    for i in 0..at { if !is_alnum(t.byte(i)) { return .None } }
+    .Some((t[0..at].clone(), t[(at + 1)..t.len()].trim().clone()))
+}
+
+priv fn control_of(code: str) -> Block {
+    let b = Block { kind: .Control }
+    b.attrs = plain_attrs(b)
+    for line in code.split("\n") {
+        let .Some((name, value)) = setting_in(line) else { continue }
+        if !is_among(["name", "label", "kind", "min", "max", "step", "options", "value"], name) { continue }
+        if name == "kind" && !is_among(["slider", "choice", "switch"], value) { continue }
+        b.put_attr(name, value)
+    }
+    b.set_attr("value", b.control_value())
+    b
+}
+
+priv fn Reading.part_in(mut r: Reading, kind: str, code: str, level: u64) -> Vec<Block> {
+    let b = Block { kind: .Part }
+    b.attrs = with_attr(plain_attrs(b), "kind", std.json.encode(kind))
+    let lines = code.split("\n")
+    let i: u64 = 0
+    let words = ""
+    while i < lines.len() {
+        if lines[i].trim().is_empty() && i == 0 { i += 1; continue }
+        let .Some((name, value)) = setting_in(lines[i]) else { break }
+        let set = match name { "link" => "url", "page" => "url", "picture" => "url", "alt" => "alt", "look" => "look", "height" => "height", "title" => "title", "fold" => "fold", _ => "" }
+        if name == captioned(kind) { words = value.clone() }
+        else if set.is_empty() { break }
+        else if set == "look" && !part_looks(kind).contains(value) {}
+        else { b.put_attr(set, value) }
+        i += 1
+    }
+    b.folded = b.attr("fold") == "closed"
+    let inside = r.read(std.text.join(lines.slice(i, lines.len()), "\n"), false, level + 1)
+    let from: u64 = 0
+    if !captioned(kind).is_empty() { take_words(mut b, r.read(words, false, level + 1)) }
+    else if !inside.is_empty() && inside[0].kind is .Text && inside[0].depth == 0 { take_words(mut b, inside); from = 1 }
+    let out: Vec<Block> = [move b]
+    for k in from..inside.len() { let c = inside[k].clone(); c.depth += 1; out.push(move c) }
+    out
+}
+
+priv fn Reading.columns_in(mut r: Reading, code: str, top: bool, level: u64) -> Vec<Block> {
+    let columns: Vec<(str, Vec<Block>)> = []
+    let lines = code.split("\n")
+    let loose: Vec<str> = []
+    let i: u64 = 0
+    while i <= lines.len() {
+        let t = if i < lines.len() { lines[i].trim().clone() } else { "" }
+        let ticks = count_of(t, '`')
+        let starts = ticks >= 3 && fence_name(t[ticks..t.len()]) == "column"
+        if starts || i == lines.len() {
+            let blocks = r.read(std.text.join(loose, "\n"), false, level + 1)
+            if !blocks.is_empty() { columns.push(("1", move blocks)) }
+            loose.clear()
+            if !starts { break }
+            i += 1
+            let inside: Vec<str> = []
+            while i < lines.len() {
+                let c = lines[i].trim()
+                i += 1
+                if count_of(c, '`') >= ticks && count_of(c, '`') == c.len() { break }
+                inside.push(lines[i - 1].clone())
+            }
+            let width = "1"
+            let from: u64 = 0
+            while from < inside.len() && inside[from].trim().is_empty() { from += 1 }
+            if from < inside.len() && setting_in(inside[from]) is .Some((name, value)) && name == "width" {
+                let w = std.num.parse_f64(value) catch { _ => 1.0 }
+                if w > 0.0 { width = value.clone() }
+                from += 1
+            }
+            let own = r.read(std.text.join(inside.slice(std.num.min(from, inside.len()), inside.len()), "\n"), false, level + 1)
+            columns.push((move width, if own.is_empty() { [Block {}] } else { move own }))
+            continue
+        }
+        loose.push(lines[i].clone())
+        i += 1
+    }
+    let out: Vec<Block> = []
+    r.columns += 1
+    let list = "c${code_print("${r.columns} $code")[0..12]}"
+    for k in 0..columns.len() {
+        for b in columns[k].1 {
+            let c = b.clone()
+            // Columns stand on the page itself; anywhere else what is in them goes below each other.
+            if top && columns.len() > 1 { c.col = .Some(Col { list: list.clone(), id: "$list-${k + 1}", width: columns[k].0.clone() }) }
+            out.push(move c)
+        }
+    }
+    out
+}
+
+// --- Things in a sentence -------------------------------------------------------
+
+priv fn is_space_at(s: str, i: u64) -> bool { i >= s.len() || s.byte(i) == ' ' || s.byte(i) == '\t' }
+
+/// The end of an equation that opens with the `$` at `i`, or 0. A sum of money opens none.
+priv fn dollar_end(s: str, i: u64) -> u64 {
+    if is_space_at(s, i + 1) || s.byte(i + 1) == '$' { return 0 }
+    let k = i + 1
+    while k < s.len() {
+        if s.byte(k) == '\\' { k += 2; continue }
+        if s.byte(k) == '`' { return 0 }
+        if s.byte(k) == '$' {
+            if s.byte(k - 1) == ' ' || (k + 1 < s.len() && s.byte(k + 1) >= '0' && s.byte(k + 1) <= '9') { return 0 }
+            return k
+        }
+        k += 1
+    }
+    0
+}
+
+/// Whether an `@` here can start a name of a work or a figure.
+priv fn opens_name(s: str, i: u64) -> bool {
+    if i > 0 && (is_alnum(s.byte(i - 1)) || s.byte(i - 1) == '.' || s.byte(i - 1) == '/' || s.byte(i - 1) == '@' || s.byte(i - 1) == '_') { return false }
+    i + 1 < s.len() && is_alnum(s.byte(i + 1))
+}
+
+priv fn name_end(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && (is_alnum(s.byte(i)) || ((s.byte(i) == '_' || s.byte(i) == '-' || s.byte(i) == ':' || s.byte(i) == '.' || s.byte(i) == '/' || s.byte(i) == '+') && i + 1 < s.len() && is_alnum(s.byte(i + 1)))) { i += 1 }
+    i
+}
+
+pub fn is_label(t: str) -> bool { t.starts_with("fig-") || t.starts_with("tbl-") || t.starts_with("eq-") }
+
+priv fn cross_json(label: str, number_only: bool) -> str {
+    let json = new_thing("crossref", label)
+    if number_only { with_attr(json, "attrs", with_attr(thing_of(json).attrs, "numberOnly", "true")) } else { json }
+}
+
+/// A line of text in which every equation, value, footnote, citation and reference makes way for one sign.
+priv fn Reading.inline(mut r: Reading, s: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let (thing, end) = ("", i)
+        if c == '\\' {
+            if i + 1 < s.len() && s.byte(i + 1) == '(' {
+                let close = s.find_from("\\)", i) catch { _ => s.len() }
+                if close < s.len() { thing = new_thing("math", s[(i + 2)..close].trim()); end = close + 2 }
+            }
+            if thing.is_empty() { i += 2; continue }
+        } else if c == '`' {
+            let n = count_of(s[i..s.len()], '`')
+            let close = find_ticks(s, i + n, n)
+            let .Some(at) = close else { i += n; continue }
+            let code = s[(i + n)..at]
+            if n > 1 || !code.starts_with("r ") || code.trim().len() < 3 { i = at + n; continue }
+            thing = new_thing("rvalue", code[2..code.len()].trim())
+            end = at + n
+        } else if c == '$' {
+            let close = if s[i..s.len()].starts_with("$$$$") { s.find_from("$$$$", i + 2) catch { _ => 0 } } else { dollar_end(s, i) }
+            if close == 0 { i += 1; continue }
+            let wide: u64 = if s.byte(i + 1) == '$' { 2 } else { 1 }
+            thing = new_thing("math", s[(i + wide)..close].trim())
+            end = close + wide
+        } else if c == '^' && i + 1 < s.len() && s.byte(i + 1) == '[' {
+            let close = close_bracket(s, i + 1)
+            if close == 0 { i += 2; continue }
+            thing = new_thing("footnote", unescape(s[(i + 2)..close].trim()))
+            end = close + 1
+        } else if c == '[' {
+            let close = close_bracket(s, i)
+            let linked = close + 1 < s.len() && (s.byte(close + 1) == '(' || s.byte(close + 1) == '[')
+            if close == 0 || linked { i += 1; continue }
+            let inner = s[(i + 1)..close]
+            let named = false
+            for k in 0..inner.len() { if inner.byte(k) == '@' && opens_name(inner, k) { named = true; break } }
+            if !named { i += 1; continue }
+            let bare = if inner.starts_with("-") { inner[1..inner.len()] } else { inner }
+            thing = if bare.starts_with("@") && is_label(bare[1..bare.len()]) && name_end(bare, 1) == bare.len() { cross_json(bare[1..bare.len()], inner.starts_with("-")) }
+                else { new_thing("citation", "[$inner]") }
+            end = close + 1
+        } else if c == ']' && i + 1 < s.len() && s.byte(i + 1) == '(' {
+            // An address can have any of these signs in it.
+            i = (s.find_from(")", i) catch { _ => i }) + 1
+            continue
+        } else if c == 'h' && bare_address(s[i..s.len()]) > 0 {
+            i += bare_address(s[i..s.len()])
+            continue
+        } else if c == '@' && opens_name(s, i) {
+            let stop = name_end(s, i + 1)
+            let name = s[(i + 1)..stop]
+            if is_label(name) { thing = cross_json(name, false); end = stop }
+            else if r.keys.contains(name) {
+                end = stop
+                // A page may follow: @key [p. 3].
+                let gap: u64 = if stop < s.len() && s.byte(stop) == ' ' { stop + 1 } else { stop }
+                if gap < s.len() && s.byte(gap) == '[' {
+                    let close = close_bracket(s, gap)
+                    if close > 0 && !(close + 1 < s.len() && s.byte(close + 1) == '(') && !s[gap..close].contains("@") { end = close + 1 }
+                }
+                thing = new_thing("citation", s[i..end])
+            } else { i = stop; continue }
+        } else { i += 1; continue }
+        out.push(s[from..i])
+        out.push(r.hold(.Bit { json: move thing }))
+        i = end
+        from = end
+    }
+    out.push(s[std.num.min(from, s.len())..s.len()])
+    out
+}
+
+// --- What stays -----------------------------------------------------------------
+
+priv fn key_of(b: Block) -> str {
+    let one = b.clone()
+    one.depth = 0
+    one.col = .None
+    write_all([move one], 0, true, false)
+}
+
+/// Whether one text looks like the other after some words were changed: it starts or ends the same way.
+priv fn alike(a: str, b: str) -> bool {
+    let most = std.num.min(a.len(), b.len())
+    let (head, tail): (u64, u64) = (0, 0)
+    while head < most && a.byte(head) == b.byte(head) { head += 1 }
+    while tail < most - head && a.byte(a.len() - 1 - tail) == b.byte(b.len() - 1 - tail) { tail += 1 }
+    (head + tail) * 3 >= std.num.max(a.len(), b.len())
+}
+
+/// Lets blocks that didn't change be the ones they were: with their colours, their results and their place in
+/// Substance. One that did change, but stands where one of its kind was, keeps its settings.
+pub fn carry_over(mut new: Vec<Block>, old: [Block]) {
+    let keys: Vec<str> = [key_of(b) for b in old]
+    let used: Vec<bool> = [false for _ in 0..old.len]
+    let met: Vec<Option<u64>> = []
+    let from: u64 = 0
+    for b in new {
+        let key = key_of(b)
+        let at: Option<u64> = .None
+        for k in 0..old.len {
+            let j = (from + k) % old.len
+            if !used[j] && old[j].kind == b.kind && keys[j] == key { at = .Some(j); break }
+        }
+        if at is .Some(j) { used[j] = true; from = j + 1 }
+        met.push(at)
+    }
+    let moved: Vec<(Col, Col)> = []
+    let low: u64 = 0
+    for i in 0..new.len() {
+        if met[i] is .Some(j) {
+            let c = old[j].clone()
+            c.depth = new[i].depth
+            if c.col is .Some(was) && new[i].col is .Some(now) { moved.push((now.clone(), was.clone())) }
+            c.col = new[i].col.clone()
+            new[i] = move c
+            low = j + 1
+            continue
+        }
+        let high = old.len
+        for k in i..new.len() { if met[k] is .Some(j) && j >= low { high = j; break } }
+        for j in low..high {
+            if used[j] || old[j].kind != new[i].kind || (new[i].kind.is_rich() && !(new[i].kind is .Part || new[i].kind is .Caption) && !alike(old[j].text, new[i].text)) { continue }
+            used[j] = true
+            let was = old[j].clone()
+            new[i].id = was.id.clone()
+            match new[i].kind {
+                .R => { new[i].attrs = was.attrs.clone(); new[i].gave = was.gave.clone(); new[i].shut = was.shut }
+                .Control => {}
+                .Part => {}
+                .Caption => {}
+                .Refs => {}
+                .Code => {}
+                .Image => {}
+                .Diagram => { new[i].attrs = was.attrs.clone() }
+                .Dash => {}
+                _ => { if new[i].attrs.is_empty() { new[i].attrs = was.attrs.clone() } }
+            }
+            low = j + 1
+            break
+        }
+    }
+    same_columns(mut new, moved)
+}
+
+/// Columns in which something stayed are the columns they were.
+priv fn same_columns(mut new: Vec<Block>, moved: [(Col, Col)]) {
+    let lists: Vec<(str, str)> = []
+    let ids: Vec<(str, str)> = []
+    for (now, was) in moved {
+        let (fresh, taken) = (true, false)
+        for (a, b) in lists { if a == now.list { fresh = false; taken = b != was.list } else if b == was.list { taken = true } }
+        if taken { continue }
+        if fresh { lists.push((now.list.clone(), was.list.clone())) }
+        let free = true
+        for (a, b) in ids { if a == now.id || b == was.id { free = false } }
+        if free { ids.push((now.id.clone(), was.id.clone())) }
+    }
+    for b in mut new {
+        let .Some(c) = b.col.clone() else { continue }
+        for (a, was) in lists { if a == c.list { c.list = was.clone() } }
+        for (a, was) in ids { if a == b.col_id() { c.id = was.clone() } }
+        b.col = .Some(move c)
+    }
+}
+
+priv fn Block.col_id(b: Block) -> str { if b.col is .Some(c) { c.id.clone() } else { "" } }

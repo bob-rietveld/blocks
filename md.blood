@@ -11,7 +11,10 @@ pub fn from_md(text: str) -> Vec<Block> { read_md(text, false) }
 /// file; without it each line is a block, as in a chat or an answer.
 ///
 /// A picture's `src` is what the text says; it is not looked for.
-pub fn read_md(text: str, join: bool) -> Vec<Block> {
+pub fn read_md(text: str, join: bool) -> Vec<Block> { read_nested(text, join, false) }
+
+/// With `nest`, text that is indented under an item of a list belongs to that item.
+pub fn read_nested(text: str, join: bool, nest: bool) -> Vec<Block> {
     let out: Vec<Block> = []
     let indents: Vec<u64> = []
     let clean = text.replace("\r\n", "\n").replace("\r", "\n")
@@ -43,7 +46,7 @@ pub fn read_md(text: str, join: bool) -> Vec<Block> {
                 code.push(strip_indent(body, indent))
                 first = false
             }
-            out.push(if chunk is .Some(options) { Block.new(.R, "$options$code") } else { Block.new(.Code, code) })
+            out.push(if chunk is .Some(options) { Block.new(.R, "$options$code") } else { code_block(rest[ticks..rest.len()], code) })
             indents.clear()
             open = false
             continue
@@ -78,6 +81,9 @@ pub fn read_md(text: str, join: bool) -> Vec<Block> {
                     while !indents.is_empty() && indents[indents.len() - 1] > indent { let _ = try indents.pop() }
                     if indents.is_empty() || indents[indents.len() - 1] < indent { indents.push(indent) }
                     b.depth = indents.len() - 1
+                } else if nest && indent > 0 && !indents.is_empty() {
+                    while !indents.is_empty() && indents[indents.len() - 1] >= indent { let _ = try indents.pop() }
+                    b.depth = indents.len()
                 } else if indent == 0 || !(b.kind is .Text) { indents.clear() }
                 open = b.kind is .Text || b.kind.is_list() || b.kind is .Quote
                 out.push(move b)
@@ -97,6 +103,22 @@ pub fn read_md(text: str, join: bool) -> Vec<Block> {
         }
     }
     out
+}
+
+/// A block of code in the language that its fence names.
+pub fn code_block(info: str, code: str) -> Block {
+    let b = Block.new(.Code, code)
+    let name = fence_name(info)
+    if !name.is_empty() && name != "text" { b.attrs = "{\"language\":${std.json.encode(name)}}" }
+    b
+}
+
+/// The word that a fence starts with, such as `python`.
+pub fn fence_name(info: str) -> str {
+    let t = lower(info.trim().replace("{", " ")).trim().clone()
+    let end: u64 = 0
+    while end < t.len() && (is_alnum(t.byte(end)) || t.byte(end) == '-' || t.byte(end) == '_' || t.byte(end) == '+' || t.byte(end) == '#') { end += 1 }
+    t[0..end].clone()
 }
 
 /// The settings in the braces of an R chunk, such as `{r, echo=FALSE}`, as the `#|` lines Quarto has
@@ -229,7 +251,7 @@ priv fn pull_pictures(line: str) -> (str, Vec<(str, str)>) {
     (rest.clone(), pics)
 }
 
-priv fn unescape(s: str) -> str {
+pub fn unescape(s: str) -> str {
     let out = ""
     let from: u64 = 0
     let i: u64 = 0
@@ -266,7 +288,7 @@ priv fn link_parts(s: str, open: u64) -> Option<(str, str, u64)> {
 }
 
 /// The `]` that closes the `[` at `open`, or 0.
-priv fn close_bracket(s: str, open: u64) -> u64 {
+pub fn close_bracket(s: str, open: u64) -> u64 {
     let deep: u64 = 0
     let i = open
     while i < s.len() {
@@ -285,7 +307,7 @@ priv fn close_bracket(s: str, open: u64) -> u64 {
 }
 
 /// Columns of space before the text, and where the text starts.
-priv fn indent_of(line: str) -> (u64, u64) {
+pub fn indent_of(line: str) -> (u64, u64) {
     let cols: u64 = 0
     let i: u64 = 0
     while i < line.len() {
@@ -295,14 +317,14 @@ priv fn indent_of(line: str) -> (u64, u64) {
     (cols, i)
 }
 
-priv fn strip_indent(line: str, most: u64) -> str {
+pub fn strip_indent(line: str, most: u64) -> str {
     let i: u64 = 0
     while i < line.len() && i < most && line.byte(i) == ' ' { i += 1 }
     line[i..line.len()].clone()
 }
 
 /// How many times `c` repeats at the start.
-priv fn count_of(s: str, c: u8) -> u64 {
+pub fn count_of(s: str, c: u8) -> u64 {
     let n: u64 = 0
     while n < s.len() && s.byte(n) == c { n += 1 }
     n
@@ -329,7 +351,7 @@ priv fn read_line(s: str, notes: Notes) -> Block {
     if is_rule(s) { return Block { kind: .Divider } }
     let hashes = count_of(s, '#')
     if hashes > 0 && hashes <= 6 && hashes < s.len() && s.byte(hashes) == ' ' {
-        return styled(if hashes == 1 { .H1 } else if hashes == 2 { .H2 } else { .H3 }, heading_text(s[hashes..s.len()]), notes)
+        return styled(if hashes == 1 { .H1 } else if hashes == 2 { .H2 } else if hashes == 3 { .H3 } else if hashes == 4 { .H4 } else if hashes == 5 { .H5 } else { .H6 }, heading_text(s[hashes..s.len()]), notes)
     }
     if s.starts_with(">") { return styled(.Quote, s[1..s.len()], notes) }
     if s.len() >= 2 && (s.byte(0) == '-' || s.byte(0) == '*' || s.byte(0) == '+') && s.byte(1) == ' ' { return read_item(s[2..s.len()].trim(), notes) }
@@ -367,12 +389,12 @@ priv fn put(mut b: Block, text: str, mark: u32, url: str) {
     if (mark & CODE) == 0 && text.contains("&") && text.contains(";") { b.add(clean(html.decode_entities(text)), mark, url) } else { b.add(clean(text), mark, url) }
 }
 
-priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' }
+pub fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' }
 
 pub fn is_alnum(c: u8) -> bool { c >= 128 || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
 
 /// Marks that can be escaped with a backslash.
-priv fn is_mark(c: u8) -> bool { !is_alnum(c) && c > ' ' && c < 127 }
+pub fn is_mark(c: u8) -> bool { !is_alnum(c) && c > ' ' && c < 127 }
 
 priv fn read_inline(s: str, mark: u32, url: str, level: u64, notes: Notes, mut b: Block) {
     let i: u64 = 0
@@ -464,7 +486,7 @@ priv fn noted(s: str, open: u64, notes: Notes) -> (str, str, u64) {
     if url.is_empty() { ("", "", 0) } else { (move words, move url, end + 1) }
 }
 
-priv fn find_ticks(s: str, from: u64, n: u64) -> Option<u64> {
+pub fn find_ticks(s: str, from: u64, n: u64) -> Option<u64> {
     let i = from
     while i < s.len() {
         if s.byte(i) != '`' { i += 1; continue }
@@ -526,7 +548,8 @@ pub fn to_md(blocks: [Block]) -> str {
             .Code => {
                 let fence = "```"
                 while b.text.contains(fence) { fence.push("`") }
-                out.push("$fence\n${b.text}\n$fence")
+                let name = b.attr("language")
+                out.push("$fence${if name == "text" { "" } else { name }}\n${b.text}\n$fence")
                 continue
             }
             .R => {

@@ -17,6 +17,9 @@ pub struct Prefs {
     /// Whether speaking to Blocks is on, and whether answers to what was asked out loud stay silent.
     pub voice: bool = false
     pub silent: bool = false
+    /// The design of plots; see `design.blood`.
+    pub look: str = ""
+    pub house: str = ""
 }
 
 /// Whether this is a stand-in on this Mac, for a test. Its sign-in stays out of the keychain.

@@ -10,6 +10,9 @@ pub struct RCall { pub id: u64, pub page: str, pub code: str
     /// The data files of the page, and all of its R code: that says at which paths it looks for them.
     pub data: Vec<RFile> = []
     pub codes: Vec<str> = []
+    /// The R that gives plots the design of the page, and the colour behind them.
+    pub style: str = ""
+    pub paper: str = "#FFFFFF"
 }
 
 /// A data file as R gets to know it. `kept` is its name in the folder of data files; empty when this Mac doesn't have it.
@@ -117,7 +120,7 @@ priv fn serve_r(flag: str, first: RAsk, before: u64, me: str, dir: str, data: st
 /// A job for the helper, as a line.
 pub fn r_line(a: RAsk) -> str {
     match a {
-        .Run { call: c } => "{\"id\":${c.id},\"page\":${std.json.encode(c.page)},\"code\":${std.json.encode(c.code)},\"data\":${std.json.encode(c.data)},\"codes\":${std.json.encode(c.codes)}}"
+        .Run { call: c } => "{\"id\":${c.id},\"page\":${std.json.encode(c.page)},\"code\":${std.json.encode(c.code)},\"data\":${std.json.encode(c.data)},\"codes\":${std.json.encode(c.codes)},\"style\":${std.json.encode(c.style)},\"paper\":${std.json.encode(c.paper)}}"
         .Warm { code } => "{\"id\":0,\"warm\":true,\"code\":${std.json.encode(code)}}"
         .Restart => ""
     }

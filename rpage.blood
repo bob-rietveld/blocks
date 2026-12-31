@@ -254,6 +254,17 @@ async function lay(data, codes) {
   told = code;
 }
 
+/** Gives plots the design of the page. A wide plot is shown smaller than it is drawn, so its letters are larger. */
+let worn = '', widened = 1;
+async function dressPlots(style, wide) {
+  if (!style) return;
+  if (style !== worn) { await webR.evalRVoid(style); worn = style; widened = 1; }
+  const zoom = Math.max(1, wide);
+  if (zoom === widened) return;
+  await webR.evalRVoid(`getOption("substance.plot.zoom")(${zoom.toFixed(3)})`);
+  widened = zoom;
+}
+
 /** Packages that were asked for, and those that turned out not to exist. */
 const used = new Set(), absent = new Set();
 
@@ -382,7 +393,7 @@ async function save(names) {
 }
 
 async function run(job) {
-  const { id, code, page, data = [], codes = [] } = job;
+  const { id, code, page, data = [], codes = [], style = '', paper = 'white' } = job;
   const o = optionsOf(code);
   const out = { id, state: 'done', text: '', failed: false, plots: [], error: '' };
   let shelter = null, begun = isOff(o.eval);
@@ -394,12 +405,13 @@ async function run(job) {
       begun = true;
       const note = await install(code);
       if (data.length || told) await lay(data, codes);
+      await dressPlots(style, sizeOf(o).width / 720);
       await say({ id, state: 'running', text: '' });
       shelter = await new webR.Shelter();
       const env = await shelter.evalR(`get(".blocks_page", envir = as.environment("substance"))(${quoted(page)})`);
       const got = await shelter.captureR(`get(".substance_run", envir = as.environment("substance"))(${quoted(code)}, environment())`, {
         env, withAutoprint: true, captureStreams: true, captureConditions: false,
-        captureGraphics: { ...sizeOf(o), bg: 'white' },
+        captureGraphics: { ...sizeOf(o), bg: paper },
       });
       const lines = got.output.filter((x) => x.type === 'stdout' || x.type === 'stderr');
       out.failed = lines.some((x) => x.type === 'stderr' && /^Error\b/.test(String(x.data)));
