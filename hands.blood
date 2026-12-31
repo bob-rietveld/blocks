@@ -412,7 +412,7 @@ priv fn State.all_pages(s: State, words: str) -> str {
         n += 1
         if n > 400 { continue }
         let up = s.shelf.tree.up_of(p.file)
-        out.push("- page ${p.file}: ${std.json.encode(p.title)}${if up.is_empty() { "" } else { ", in $up" }}${if p.doc.is_empty() { "" } else { ", also in Substance" }}${if i == s.open { ", open now" } else { "" }}\n")
+        out.push("- page ${p.file}: ${std.json.encode(if i == s.open { title_of(s.ed.blocks) } else { p.title.clone() })}${if up.is_empty() { "" } else { ", in $up" }}${if p.doc.is_empty() { "" } else { ", also in Substance" }}${if i == s.open { ", open now" } else { "" }}\n")
     }
     if n > 400 { out.push("and ${n - 400} more; look for words to find one\n") }
     if n == 0 { out.push("No page has these words.") }
@@ -623,14 +623,11 @@ priv fn State.look_at(s: State, u: Use) -> Given needs { std.sys.Fs } {
 priv fn State.choose_design(mut s: State, u: Use) -> Given needs { std.sys.Fs } {
     if s.sync.base is .Some(b) && design_in(b.design) is .Some(_) { return no(u.id, "The open page is a document of Substance, which has its own design. It is chosen in Substance, under Settings or in the document's design panel.") }
     if yes_in(u.input, "as_in_substance") { s.set_look(""); return yes(u.id, "Done. ${s.design().words()}") }
-    let d = s.design()
     let hue = match attr_in(u.input, "colours") { "teal" => "paper", "terracotta" => "clay", "blue" => "graphite", _ => "" }
-    if !hue.is_empty() { d.preset = hue.clone(); d.colors = hues_of(hue) }
-    match attr_in(u.input, "letters") { "serif" => { d.chartFont = "serif" }, "sans" => { d.chartFont = "sans" }, _ => {} }
-    match attr_in(u.input, "grid") { "none" => { d.gridlines = "none" }, "faint" => { d.gridlines = "faint" }, _ => {} }
-    let size = attr_in(u.input, "text")
-    if is_among(["small", "medium", "large"], size) { d.textSize = move size }
-    s.set_look(std.json.encode(d))
+    s.pick_design("colours", hue)
+    s.pick_design("letters", attr_in(u.input, "letters"))
+    s.pick_design("grid", attr_in(u.input, "grid"))
+    s.pick_design("text", attr_in(u.input, "text"))
     yes(u.id, "Chosen. ${s.design().words()} Diagrams follow at once, and plots when their code runs again.")
 }
 
@@ -677,7 +674,7 @@ priv fn State.show_thing(mut s: State, u: Use, mut cmds: ui.Cmds<Msg>) -> Given 
         _ => return no(u.id, "There is no such thing to show.")
     }
     cmds.send(move msg)
-    yes(u.id, "Done.")
+    yes(u.id, match what { "publish" => "The panel is open. The person takes it from there.", "export_web" | "export_markdown" => "A window opens in which the person chooses where the file goes.", "print" => "The browser opens with its print window.", "voice" => "The panel is open. The person turns it on there.", _ => "Done." })
 }
 
 /// Does what Claude asked for.

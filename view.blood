@@ -958,7 +958,7 @@ priv fn draw_side_menu(s: State, mut v: ui.View<Msg>, vh: f32) needs { Paint } {
 /// What the whole app is set to, over the row at the bottom left.
 priv fn draw_settings(s: State, mut v: ui.View<Msg>, vh: f32) needs { Paint } {
     if !s.set.open { return }
-    let h: f32 = 12.0 + 9.0 * ROW + 5.0 * 25.0 + 2.0 * 34.0 + (if s.set.say.is_empty() { 0.0 } else { 38.0 })
+    let h: f32 = if s.set.design { 12.0 + 12.0 * ROW + 4.0 * 25.0 + 38.0 } else { 12.0 + 10.0 * ROW + 5.0 * 25.0 + 2.0 * 34.0 + (if s.set.say.is_empty() { 0.0 } else { 38.0 }) }
     let clear = v.style(ui.Style { overlay: true, blocks_input: true })
     v.stack("setveil", ui.Box { w: .Fill, h: .Fill, style: clear }) { mut _v => {} }
     v.on_click(.SettingsClose)
@@ -970,6 +970,29 @@ priv fn draw_settings(s: State, mut v: ui.View<Msg>, vh: f32) needs { Paint } {
             let head = v.style(ui.Style { font: ui.Font.sized(11.5, SANS_MEDIUM), color: .Some(faint()) })
             let lead = v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 7.0 } })
             let small = v.style(ui.Style { font: ui.Font.sized(12.0, SANS), color: .Some(soft()), pad: ui.Insets.xy(8.0, 1.0) })
+            if s.set.design {
+                row(mut v, 20, "chevron.left", "Settings", "", false, soft(), .SettingsDesign { on: false })
+                let d = design_in(s.front.look) ?? (design_in(s.front.house) ?? plain_design("paper"))
+                let own = !s.front.look.is_empty()
+                let at: u64 = 21
+                row(mut v, at, if own { "circle" } else { "checkmark.circle.fill" }, "As in Substance", "", false, if own { soft() } else { accent() }, .Design { part: "all", to: "" })
+                let groups: Vec<(str, str, str, Vec<(str, str)>)> = [
+                    ("Colours of plots and diagrams", "colours", d.preset.clone(), [("paper", "Teal"), ("clay", "Terracotta"), ("graphite", "Blue")])
+                    ("Letters", "letters", d.chartFont.clone(), [("serif", "Serif"), ("sans", "Sans serif")])
+                    ("Grid lines", "grid", d.gridlines.clone(), [("none", "None"), ("faint", "Faint")])
+                    ("Size of the text", "text", d.textSize.clone(), [("small", "Small"), ("medium", "Medium"), ("large", "Large")])
+                ]
+                for (name, part, now, all) in groups {
+                    v.col(part, ui.Box { h: .Fixed(25.0), style: lead }) { mut v => v.text("t", name, head) }
+                    for (to, label) in all {
+                        at += 1
+                        let on = own && to == now
+                        row(mut v, at, if on { "checkmark.circle.fill" } else { "circle" }, label, "", false, if on { accent() } else { soft() }, .Design { part: part.clone(), to: to.clone() })
+                    }
+                }
+                v.col("about", ui.Box { h: .Fixed(38.0) }) { mut v => v.text("t", "Plots follow when they run again. A document of Substance keeps the design it has there.", small) }
+                return
+            }
             v.col("h1", ui.Box { h: .Fixed(25.0), style: lead }) { mut v => v.text("t", "Claude", head) }
             row(mut v, 0, "key", "Claude API key…", "", false, soft(), .KeyOpen)
             v.col("h5", ui.Box { h: .Fixed(25.0), style: lead }) { mut v => v.text("t", "Voice", head) }
@@ -983,6 +1006,7 @@ priv fn draw_settings(s: State, mut v: ui.View<Msg>, vh: f32) needs { Paint } {
                 let on = s.front.shades == to
                 row(mut v, i, if on { "checkmark.circle.fill" } else { "circle" }, name, hint, false, if on { accent() } else { soft() }, .Front { press: .Shade { to } })
             }
+            row(mut v, 9, "chart.bar", "Plots and diagrams…", if s.front.look.is_empty() { "As in Substance" } else { s.design().name() }, false, soft(), .SettingsDesign { on: true })
             v.col("h3", ui.Box { h: .Fixed(25.0), style: lead }) { mut v => v.text("t", "Server", head) }
             row(mut v, 3, if s.set.dev { "circle" } else { "checkmark.circle.fill" }, "Substance", "The real one", false, if s.set.dev { soft() } else { accent() }, .Server { dev: false })
             row(mut v, 4, if s.set.dev { "checkmark.circle.fill" } else { "circle" }, "Dev server", "For trying new things", false, if s.set.dev { accent() } else { soft() }, .Server { dev: true })

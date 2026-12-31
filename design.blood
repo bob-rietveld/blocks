@@ -80,6 +80,20 @@ pub fn State.design(s: State) -> Design {
     design_in(s.front.look) ?? (design_in(s.front.house) ?? plain_design("paper"))
 }
 
+/// Changes one thing about the design of pages that are only on this Mac. Anything else than a choice is left out.
+pub fn State.pick_design(mut s: State, part: str, to: str) needs { std.sys.Fs } {
+    let d = design_in(s.front.look) ?? (design_in(s.front.house) ?? plain_design("paper"))
+    match part {
+        "all" => { s.set_look(""); return }
+        "colours" => { if !is_among(["paper", "clay", "graphite"], to) { return }; d.preset = to.clone(); d.colors = hues_of(to) }
+        "letters" => { if !is_among(["serif", "sans"], to) { return }; d.chartFont = to.clone() }
+        "grid" => { if !is_among(["none", "faint"], to) { return }; d.gridlines = to.clone() }
+        "text" => { if !is_among(["small", "medium", "large"], to) { return }; d.textSize = to.clone() }
+        _ => return
+    }
+    s.set_look(std.json.encode(d))
+}
+
 /// What Claude is told about it.
 pub fn Design.words(d: Design) -> str {
     let c = d.colors

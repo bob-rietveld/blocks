@@ -65,6 +65,10 @@ pub enum Msg {
     /// The menu at the bottom left.
     SettingsOpen
     SettingsClose
+    /// Shows the design of plots in the settings, or goes back.
+    SettingsDesign { on: bool }
+    /// Chooses one thing about it.
+    Design { part: str, to: str }
     Server { dev: bool }
     /// Shows or hides the R code of this page.
     Code { show: bool }
@@ -475,11 +479,14 @@ pub fn State.add_page_of(mut s: State, move blocks: Vec<Block>) needs { std.sys.
 }
 
 /// Moves the page to the Trash and opens the one next to it.
-pub fn State.drop_page(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+pub fn State.drop_page(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     s.save()
     s.remember()
     let cmd = std.sys.command("/usr/bin/trash")
     cmd.args = ["${s.dir}/${s.pages[s.open].file}"]
+    // Tests have a folder of their own for this.
+    let bin = std.os.env("BLOCKS_TEST_TRASH") catch { _ => "" }
+    if !bin.is_empty() { cmd = std.sys.command("/bin/mv"); cmd.args = ["${s.dir}/${s.pages[s.open].file}", move bin] }
     let _done = std.sys.Process.run(cmd) catch { _ => { s.note = "Couldn't delete"; s.front.gone = .None; return } }
     std.sys.Fs.remove("${s.dir}/substance/${s.pages[s.open].file}") catch { _ => {} }
     s.shelf.tree.forget(s.pages[s.open].file)
@@ -1236,6 +1243,8 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler
         .Data(press) => s.on_data(press, mut cmds)
         .DataText(text) => { s.data.text = move text; s.data.say = "" }
         .SettingsOpen => { s.open_settings(mut cmds); cmds.send(.Listen) }
+        .SettingsDesign { on } => { s.set.design = on }
+        .Design { part, to } => { s.pick_design(part, to); cmds.send(.Listen) }
         .SettingsClose => { if s.set.turn_to is .None { s.set.open = false; cmds.focus(page_id()) } }
         .Server(dev) => { s.choose_server(dev); cmds.send(.Listen); cmds.focus(settings_id()) }
         .Front(press) => s.on_front(press, mut cmds)

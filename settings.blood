@@ -86,6 +86,8 @@ priv fn is_welcome(blocks: [Block]) -> bool {
 pub struct Settings {
     pub open: bool = false
     pub dev: bool = false
+    /// Whether the design of plots shows instead of the settings.
+    pub design: bool = false
     /// The server that was chosen, while what is on its way to the other one still has to arrive.
     pub turn_to: Option<bool> = .None
     pub say: str = ""
@@ -102,6 +104,7 @@ pub fn State.open_settings(mut s: State, mut cmds: ui.Cmds<Msg>) {
     s.shelf.menu = .None
     s.front.over = .None
     s.set.open = true
+    s.set.design = false
     s.set.say = ""
     s.jobs.push(.Desk { want: .Look })
     cmds.focus(settings_id())
