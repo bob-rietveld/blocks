@@ -108,6 +108,22 @@ R blocks are run by webR 0.6.1 (R 4.6), the version Substance uses.
 - A block keeps its last result in `gave`, with the code that gave it. It counts as new only while that code is the same.
 - macOS puts a web view that isn't on screen to sleep after some seconds, unless `inactiveSchedulingPolicy` is none.
 
+### Data files
+
+- `data.blood` is the list of a page's files without a window, tested in `data_tests.blood`. `meet` brings Substance's list and
+  ours together, `next_deed` is the next change to send, `did` and `undo` take in the answer. A file is its SHA-256 (`sha`),
+  and `have` is the copy that is on this Mac, which can be another one. Numbers from Substance (`id`) belong to one document.
+- Lists are in `data/lists/` beside the pages and copies in `data/`, named after their SHA-256. A list that can't be read is
+  left alone, never written over. `drop_old_data` clears copies that no page has used for 30 days.
+- `datadesk.blood` has the panel's side and the worker, which copies with `cp -c` and fetches with curl. `dataview.blood` draws it.
+- `sync.blood` sends changes to `/blocks/data` in Substance. A version or a document without `data` is from an older one.
+- Uploading isn't there yet, but Blocks can already fetch: a file with `stored` true has a copy at Substance, whose address
+  `/blocks/data` gives with `do: "file"`. What is missing is sending one, and a choice for it on each file.
+- Only addresses the person added themselves are fetched without asking (`mine`). Private addresses never are.
+- R gets the files of the page through the engine's server, read lazily (`rfast.blood`), so that a large file isn't loaded whole.
+- `rsetup.blood` mends duckplyr 1.2.1, whose `switch()` with an empty last answer fails in webR. DuckDB doesn't survive in a
+  saved session, so it is installed anew in each (`unsaved` in `rpage.blood`).
+
 Delete `session` in that folder to measure a first start. When webR gets a new version, check `rfast.blood`: it uses
 functions inside `R.js` (`loadDynamicLibrary`, `getMemory`, `addFunction`) that are nobody's promise.
 

@@ -81,6 +81,9 @@ pub enum Msg {
     AskClose
     /// A button of the panel for Substance.
     Desk { press: Press }
+    /// The panel for data files.
+    Data { press: DataPress }
+    DataText { text: str }
 }
 
 pub enum Drag {
@@ -174,6 +177,7 @@ pub struct State {
     pub stops: Vec<u64> = []
     pub desk: Desk = Desk {}
     pub sync: Sync = Sync {}
+    pub data: DataDesk = DataDesk {}
     pub draw: Drawing = Drawing {}
     pub set: Settings = Settings {}
     pub shelf: Shelf = Shelf {}
@@ -1029,7 +1033,7 @@ priv fn State.pointer(s: State, x: f32, y: f32, away: bool) needs { ui.WindowHos
 
 /// Tells macOS where the caret is, so accents and other input methods work.
 priv fn State.place_ime(s: State) needs { Ruler, ui.WindowHost } {
-    if !s.focused || !(s.ai.phase is .Off) || s.key_open || s.desk.open || s.set.open || s.shelf.asking.is_some() { return }
+    if !s.focused || !(s.ai.phase is .Off) || s.key_open || s.desk.open || s.data.open || s.set.open || s.shelf.asking.is_some() { return }
     let line = s.lay.lines[s.lay.line_of(s.ed.caret)]
     let x = s.lay.x_of(s.ed.blocks, s.ed.caret)
     let one: [ui.ImeCursor; 1] = [ui.ImeCursor.at(ui.Rect { x: SIDE + x, y: line.y - s.scroll, w: 2.0, h: line.h }, 0, 0)]
@@ -1051,7 +1055,7 @@ priv fn State.on_secret(mut s: State, ev: ui.InputEvent, mut cmds: ui.Cmds<Msg>)
     }
 }
 
-pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler, ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler, ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
     match move msg {
         .Ev(ev) => s.on_event(ev, mut cmds)
         .Blink(turn) => {
@@ -1060,7 +1064,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler
             cmds.after(std.time.millis(560), .Blink { turn })
         }
         .Listen => {
-            if s.ai.phase is .Writing || s.key_open || s.desk.busy() || s.sync.busy || s.sync.next.is_some() || !s.jobs.is_empty() || !s.runs.is_empty() || !s.asks.is_empty() || s.set.turn_to.is_some() { cmds.after(std.time.millis(40), .Listen) }
+            if s.ai.phase is .Writing || s.key_open || s.desk.busy() || s.sync.busy || s.sync.next.is_some() || !s.jobs.is_empty() || !s.runs.is_empty() || !s.asks.is_empty() || s.set.turn_to.is_some() || !s.data.jobs.is_empty() || s.data.doing.len() > 0 { cmds.after(std.time.millis(40), .Listen) }
         }
         .Save(rev) => { if rev == s.ed.rev { s.save(); s.warm_r(true) } }
         .Pick(at) => {
@@ -1117,7 +1121,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler
         .Beat(turn) => {
             if turn != s.sync.beat { return }
             s.beat()
-            if s.sync.next.is_some() || s.sync.busy { cmds.send(.Listen) }
+            if s.sync.next.is_some() || s.sync.busy || !s.data.jobs.is_empty() || !s.runs.is_empty() { cmds.send(.Listen) }
             cmds.after(std.time.millis(1000), .Beat { turn })
         }
         .FormText { at, text } => { if s.form is .Some(f) { let g = f.clone(); if at < g.rows.len() { g.rows[at].value = move text }; s.form = .Some(move g) } }
@@ -1149,6 +1153,8 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler
             s.on_press(press, mut cmds)
             if s.set.open { cmds.focus(settings_id()); cmds.send(.Listen) }
         }
+        .Data(press) => s.on_data(press, mut cmds)
+        .DataText(text) => { s.data.text = move text; s.data.say = "" }
         .SettingsOpen => { s.open_settings(mut cmds); cmds.send(.Listen) }
         .SettingsClose => { if s.set.turn_to is .None { s.set.open = false; cmds.focus(page_id()) } }
         .Server(dev) => { s.choose_server(dev); cmds.send(.Listen); cmds.focus(settings_id()) }

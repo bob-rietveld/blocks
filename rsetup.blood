@@ -933,6 +933,66 @@ local({
     if (is.null(pages[[name]])) pages[[name]] <- new.env(parent = globalenv())
     pages[[name]]
   }
+
+  # The data files of the page that runs: `sets` for dataset(), and `links` makes the paths its code uses.
+  known <- list()
+  made <- character()
+  env$.blocks_data <- function(sets, links) {
+    known <<- sets
+    # Those of the page before this one may not be found from here.
+    for (path in made) if (nzchar(Sys.readlink(path), keepNA = FALSE)) unlink(path)
+    made <<- character()
+    links(function(path, target) suppressWarnings(try({
+      # A file that code wrote itself stays.
+      if (file.exists(path)) return()
+      dir.create(dirname(path), showWarnings = FALSE, recursive = TRUE)
+      if (file.symlink(target, path)) made <<- c(made, path)
+    }, silent = TRUE)))
+  }
+  # duckplyr 1.2.1 has a switch() with nothing after its last comma. Compiled by this R, that fails with
+  # "argument is missing" for nearly every verb, so the last one gets a value.
+  mend <- function(...) {
+    space <- asNamespace("duckplyr")
+    f <- get0("rel_translate_lang", envir = space, inherits = FALSE)
+    if (!is.function(f)) return()
+    b <- body(f)
+    hit <- FALSE
+    for (i in seq_along(b)) {
+      e <- b[[i]]
+      if (!is.call(e) || !identical(e[[1]], quote(switch)) || !identical(unname(as.list(e)[length(e)]), list(quote(expr = )))) next
+      e[length(e)] <- list(NULL)
+      b[[i]] <- e
+      hit <- TRUE
+    }
+    if (!hit) return()
+    body(f) <- b
+    unlockBinding("rel_translate_lang", space)
+    assign("rel_translate_lang", f, envir = space)
+    lockBinding("rel_translate_lang", space)
+  }
+  if ("duckplyr" %in% loadedNamespaces()) mend() else setHook(packageEvent("duckplyr", "onLoad"), mend)
+
+  # As in Substance (src/lib/webr.ts), so that code gives the same there.
+  env$dataset <- function(name) {
+    if (missing(name)) return(names(known))
+    if (!is.character(name) || length(name) != 1) stop("dataset() takes one name, like dataset(\"sales\")", call. = FALSE)
+    d <- known[[name]]
+    if (is.null(d)) {
+      hint <- if (length(known)) paste0("It has: ", paste(names(known), collapse = ", "), ".") else "Add a file under Data first."
+      stop(sprintf("This page has no data file called \"%s\". %s", name, hint), call. = FALSE)
+    }
+    if (is.null(d$path)) {
+      stop(sprintf("The data file \"%s\" (%s) is not on this Mac. Choose your copy of it under Data, then run this again.", name, d$file), call. = FALSE)
+    }
+    if (!suppressMessages(requireNamespace("duckplyr", quietly = TRUE))) {
+      stop("The duckplyr package could not be installed, so data files can't be read right now.", call. = FALSE)
+    }
+    # Quietly: on first use DuckDB explains where it keeps its extensions.
+    suppressMessages(switch(d$format,
+      csv = duckplyr::read_csv_duckdb(d$path),
+      parquet = duckplyr::read_parquet_duckdb(d$path)
+    ))
+  }
 })
 options(substance.sinks = 1L, substance.tables = TRUE)
 invisible(NULL)

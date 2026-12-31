@@ -6,7 +6,15 @@ namespace blocks
 const MOST_OUTPUT: u64 = 60_000
 
 /// Code to run. Each page has variables of its own.
-pub struct RCall { pub id: u64, pub page: str, pub code: str }
+pub struct RCall { pub id: u64, pub page: str, pub code: str
+    /// The data files of the page, and all of its R code: that says at which paths it looks for them.
+    pub data: Vec<RFile> = []
+    pub codes: Vec<str> = []
+}
+
+/// A data file as R gets to know it. `kept` is its name in the folder of data files; empty when this Mac doesn't have it.
+@derive(Eq, Show, std.Json)
+pub struct RFile { pub name: str, pub file: str, pub format: str, pub kept: str, pub size: u64 }
 
 pub enum RAsk {
     Run { call: RCall }
@@ -61,10 +69,11 @@ pub fn cut_output(text: str) -> str {
 
 /// Starts the helper with a first `Run` or `Warm` and serves it until it ends. Answers the last number it was
 /// given, why it ended, which is empty when it was asked to, and what the next helper starts with.
-priv fn serve_r(flag: str, first: RAsk, before: u64, me: str, dir: str, calls: std.sync.Channel<RAsk>, news: std.sync.Channel<RNews>) -> (u64, str, Option<RAsk>) needs { std.sys.Process } {
+priv fn serve_r(flag: str, first: RAsk, before: u64, me: str, dir: str, data: str, calls: std.sync.Channel<RAsk>, news: std.sync.Channel<RNews>) -> (u64, str, Option<RAsk>) needs { std.sys.Process } {
     let (last, waiting): (u64, u64) = if first is .Run { call } { (call.id, 1) } else { (before, 0) }
     let cmd = std.sys.command(me)
     cmd.args = [flag.clone(), dir.clone()]
+    if !data.is_empty() { cmd.args.push(data.clone()) }
     let how = std.sys.SpawnOptions.piped()
     how.stderr = .Null
     let child = std.sys.spawn_io(cmd, how) catch { _ => return (last, "R couldn't start.", .None) }
@@ -108,19 +117,19 @@ priv fn serve_r(flag: str, first: RAsk, before: u64, me: str, dir: str, calls: s
 /// A job for the helper, as a line.
 pub fn r_line(a: RAsk) -> str {
     match a {
-        .Run { call: c } => "{\"id\":${c.id},\"page\":${std.json.encode(c.page)},\"code\":${std.json.encode(c.code)}}"
+        .Run { call: c } => "{\"id\":${c.id},\"page\":${std.json.encode(c.page)},\"code\":${std.json.encode(c.code)},\"data\":${std.json.encode(c.data)},\"codes\":${std.json.encode(c.codes)}}"
         .Warm { code } => "{\"id\":0,\"warm\":true,\"code\":${std.json.encode(code)}}"
         .Restart => ""
     }
 }
 
-pub fn r_worker(flag: str, me: str, dir: str, calls: std.sync.Channel<RAsk>, news: std.sync.Channel<RNews>) needs { std.sys.Process } {
+pub fn r_worker(flag: str, me: str, dir: str, data: str, calls: std.sync.Channel<RAsk>, news: std.sync.Channel<RNews>) needs { std.sys.Process } {
     let last: u64 = 0
     while true {
         let a = calls.recv() catch { _ => return }
         let next: Option<RAsk> = if a is .Restart { .None } else { .Some(move a) }
         while next is .Some(first) {
-            let (to, why, again) = serve_r(flag, first, last, me, dir, calls, news)
+            let (to, why, again) = serve_r(flag, first, last, me, dir, data, calls, news)
             last = to
             if again is .None { let _ = news.send(.Ended { last, why: move why }) }
             next = move again
@@ -176,10 +185,11 @@ pub fn with_r(body: |std.sync.Channel<RAsk>, std.sync.Channel<RNews>| -> ()) nee
     let calls = std.sync.Channel.unbounded<RAsk>()
     let news = std.sync.Channel.unbounded<RNews>()
     let dir = r_folder()
+    let data = "${folder()}/data"
     let me = std.sys.Process.self_path() catch { _ => "" }
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-        tasks.push_linear(fork { r_worker("--r-engine", me, dir, calls, news) })
+        tasks.push_linear(fork { r_worker("--r-engine", me, dir, data, calls, news) })
         body(calls, news)
         std.sync.Channel.close(calls)
         tasks.drain_with { move task => task.join_ok() }

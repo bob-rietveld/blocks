@@ -78,7 +78,9 @@ priv fn kind_of(path: str) -> str {
 
 /// An answer. `web` says that it was downloaded just now. With `part`, that much of the saved session from
 /// that place is sent instead of the body, without reading it into this program first.
-priv struct Served { status: str, kind: str, body: Vec<u8>, web: bool = false, part: Option<(u64, u64)> = .None }
+priv struct Served { status: str, kind: str, body: Vec<u8>, web: bool = false, part: Option<(u64, u64)> = .None
+    /// The data file the part is of, when it isn't of the saved session.
+    file: str = "" }
 
 priv fn plain(status: str) -> Served { Served { status: status.clone(), kind: "text/plain", body: [] } }
 priv fn json(text: str) -> Served { Served { status: "200 OK", kind: "application/json", body: std.bytes.of_str(text) } }
@@ -109,6 +111,28 @@ priv fn saved(f: std.os.Fd, ask: str) -> Served needs { std.sys.Fs } {
     let whole = (std.sys.Fs.stat_fd(f) catch { _ => return plain("404 Not Found") }).len
     if from > whole || size > whole || end + from + size > whole { return plain("404 Not Found") }
     Served { status: "200 OK", kind: "application/octet-stream", body: [], part: .Some((end + from, size)) }
+}
+
+/// Whether this is the name of a data file: the SHA-256 of what is in it, and its kind.
+pub fn is_data_name(name: str) -> bool {
+    let end = name.find(".") catch { _ => return false }
+    if end != 64 || !(name.ends_with(".csv") || name.ends_with(".parquet")) || name.len() > 72 { return false }
+    for i in 0..end { let c = name.byte(i); if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false } }
+    true
+}
+
+/// A piece of a data file: `NAME?FROM-SIZE`.
+priv fn piece_of_data(dir: str, ask: str) -> Served needs { std.sys.Fs } {
+    let at = ask.find("?") catch { _ => return plain("400 Bad Request") }
+    let name = ask[0..at].clone()
+    if dir.is_empty() || !is_data_name(name) { return plain("404 Not Found") }
+    let ends = ask[(at + 1)..ask.len()].clone().split("-")
+    if ends.len() != 2 { return plain("400 Bad Request") }
+    let from = std.num.parse_u64(ends[0]) catch { _ => return plain("400 Bad Request") }
+    let size = std.num.parse_u64(ends[1]) catch { _ => return plain("400 Bad Request") }
+    let whole = (std.sys.Fs.stat("$dir/$name") catch { _ => return plain("404 Not Found") }).len
+    if from > whole || size > whole - from { return plain("404 Not Found") }
+    Served { status: "200 OK", kind: "application/octet-stream", body: [], part: .Some((from, size)), file: "$dir/$name" }
 }
 
 /// Whether this can be the name of a package.
@@ -213,7 +237,9 @@ priv fn read_request(fd: std.os.Fd) -> Option<(str, Vec<u8>)> needs { std.sys.Ne
 
 /// What the server works with. `pack` names the packages of the session it is to save, if that is its task. With `draws` it draws and doesn't
 /// run R; see `drawer.blood`.
-priv struct Place { dir: str, secret: str, me: str, pack: Vec<str>, draws: bool }
+priv struct Place { dir: str, secret: str, me: str, pack: Vec<str>, draws: bool
+    /// The folder with data files; empty when there are none for this one.
+    data: str }
 
 /// Answers requests one after another. A few of these run side by side. `session` is the saved session, or an
 /// empty file when there is none. It stays open, so that it is the same one until the end when a newer one
@@ -249,7 +275,8 @@ priv fn answer_all(listener: std.os.Fd, session: std.os.Fd, k: Place, jobs: std.
                     // The page goes on at once, while this line of the server waits for the end.
                     "pack" => { begun = .Some(std.text.from_utf8_slice(asked.1) catch { _ => "" }); plain("204 No Content") }
                     "say" => { tell(asked.1); plain("204 No Content") }
-                    _ => if path.starts_with("saved/") { saved(session, path[6..path.len()]) }
+                    _ => if path.starts_with("data/") { piece_of_data(k.data, path[5..path.len()]) }
+                        else if path.starts_with("saved/") { saved(session, path[6..path.len()]) }
                         else if path.starts_with("pack/") && !k.pack.is_empty() { pack_step(k, session, path[5..path.len()], asked.1) }
                         else { supply(k.dir, path, serial) }
                 }
@@ -259,17 +286,26 @@ priv fn answer_all(listener: std.os.Fd, session: std.os.Fd, k: Place, jobs: std.
         std.sys.Net.send(fd, std.bytes.of_str(head)) catch { _ => {} }
         if !bare && !r.body.is_empty() { std.sys.Net.send(fd, r.body) catch { _ => {} } }
         if !bare && r.part is .Some(p) {
-            let (at, left) = p
-            while left > 0 {
-                let n = std.sys.Net.sendfile(fd, session, at, left) catch { _ => 0 }
-                if n == 0 { break }
-                at += n
-                left -= n
+            if r.file.is_empty() { pour(fd, session, p) }
+            else {
+                let own: Option<std.os.Fd> = try std.sys.Fs.open(r.file, .Read)
+                if move own is .Some(f) { pour(fd, f, p); std.sys.Fs.close_quiet(move f) }
             }
         }
         std.sys.Net.shutdown_write(fd) catch { _ => {} }
         std.sys.Net.close_quiet(move fd)
         if begun is .Some(names) { pack_aside(k, names) }
+    }
+}
+
+/// Sends a part of a file, without reading it into this program first.
+priv fn pour(fd: std.os.Fd, file: std.os.Fd, part: (u64, u64)) needs { std.sys.Net, std.sys.Fs } {
+    let (at, left) = part
+    while left > 0 {
+        let n = std.sys.Net.sendfile(fd, file, at, left) catch { _ => 0 }
+        if n == 0 { break }
+        at += n
+        left -= n
     }
 }
 
@@ -317,9 +353,9 @@ priv fn give_up(dir: str) needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
     std.os.exit(3)
 }
 
-/// Runs the helper. It ends when its standard input does. With names of packages, it saves a session with
+/// Runs the helper, which reads data files from the folder `data`. It ends when its standard input does. With names of packages, it saves a session with
 /// those instead, and ends when that is done.
-pub fn run_engine(dir: str, pack: Vec<str>, draws: bool) -> u8 needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks, WebKit } {
+pub fn run_engine(dir: str, data: str, pack: Vec<str>, draws: bool) -> u8 needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks, WebKit } {
     let bytes = std.sys.Random.bytes(24) catch { _ => return 1 }
     let packs = !pack.is_empty()
     if packs { std.sys.Fs.make_dir_all(dir) catch { _ => return 1 } }
@@ -329,7 +365,7 @@ pub fn run_engine(dir: str, pack: Vec<str>, draws: bool) -> u8 needs { std.os.Li
     if packs { std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { _ => return 0 } }
     let there = std.sys.Fs.exists("$dir/session") catch { _ => false }
     let session = std.sys.Fs.open(if packs { "$dir/session.new" } else if there { "$dir/session" } else { "/dev/null" }, if packs { .ReadWriteCreateTrunc } else { .Read }) catch { _ => return 1 }
-    let k = Place { dir: dir.clone(), secret: std.enc.base64_str(bytes, .UrlNoPad), me: std.sys.Process.self_path() catch { _ => "" }, pack: pack.clone(), draws }
+    let k = Place { dir: dir.clone(), secret: std.enc.base64_str(bytes, .UrlNoPad), me: std.sys.Process.self_path() catch { _ => "" }, pack: pack.clone(), draws, data: data.clone() }
     defer std.sys.Fs.close_quiet(move session)
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { _ => return 1 }
     defer std.sys.Net.close_quiet(move listener)

@@ -1,0 +1,147 @@
+/// How the panel for data files looks.
+namespace blocks
+
+const DATA_W: f32 = 610.0
+const DATA_ROW: f32 = 50.0
+
+/// The line under the name of a file.
+pub fn about_data(f: DataFile) -> str {
+    let out = "${f.file} · ${size_text(f.size)}"
+    if f.counted { out.push(" · ${count_text(f.rows)} ${if f.rows == 1 { "row" } else { "rows" }}, ${count_text(f.columns.len())} ${if f.columns.len() == 1 { "column" } else { "columns" }}") }
+    out
+}
+
+/// What there is to say about the copy of a file on this Mac.
+pub fn State.copy_says(s: State, f: DataFile) -> str {
+    if s.is_fetching(f.key) { return "Fetching…" }
+    if f.have.is_empty() { return "Not on this Mac" }
+    if f.have != f.sha { return "Your copy differs" }
+    ""
+}
+
+/// What the panel says over the list.
+pub fn State.data_says(s: State) -> str {
+    let head = if s.data.list.shown().is_empty() { "CSV, TSV and Parquet files that the R code on this page reads. Blocks keeps a copy of each on this Mac." } else { "R code reads these with dataset(\"name\"), or by the name of the file. The copies are on this Mac." }
+    if !s.synced() { return head }
+    if s.data.old { return "$head The list can't go to Substance yet: that needs a newer Substance than the one that runs now." }
+    "$head The document in Substance has the same list. The files themselves aren't uploaded."
+}
+
+priv fn data_reply(move e: ui.InputEvent) -> ui.Reply<Msg> {
+    if e.kind is .Key { key } {
+        if key is .Escape { return .Send(.Data { press: .Close }) }
+        if e.mods.cmd { return .Pass }
+    }
+    if e.kind is .Key { .. } || e.kind is .Text { .. } { .Take } else { .Pass }
+}
+
+priv fn data_field(s: State, mut v: ui.View<Msg>, hint: str, go: str) {
+    let field = v.style(ui.Style { overlay: true, blocks_input: false, font: ui.Font.sized(13.5, REGULAR), color: if s.data.text.is_empty() { .None } else { .Some(ink()) }, caret_ink: .Some(clay()), pad: ui.Insets.xy(10.0, 7.0), bg: .Some(shade(0.035)), radius: 7.0, border_w: 0.0 })
+    v.field("text", hint, s.data.text, ui.FieldSpec { h: .Fixed(34.0), style: field }) { move t => .DataText { text: move t } }
+    v.on_key(.Escape, ui.Mods {}, .Data { press: .Back })
+    v.on_key(.Enter, ui.Mods {}, .Data { press: .Go })
+    v.row("asked", ui.Box { h: .Fixed(28.0), align: .Center, gap: 8.0 }) { mut v =>
+        push(mut v, "go", go, true, .Data { press: .Go })
+        push(mut v, "back", "Cancel", false, .Data { press: .Back })
+    }
+}
+
+priv fn data_row(s: State, mut v: ui.View<Msg>, ix: u64, f: DataFile) {
+    let on = s.data.at == f.key
+    let look = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(if on { shade(0.045) } else { paper() }), hover_bg: .Some(shade(0.05)), radius: 7.0, pad: ui.Insets.xy(9.0, 0.0) })
+    let says = s.copy_says(f)
+    v.row_at("file", ix, ui.Box { h: .Fixed(DATA_ROW), align: .Center, gap: 10.0, style: look }) { mut v =>
+        glyph(mut v, "tablecells", 20.0, soft())
+        let small = ui.Font.sized(12.0, REGULAR)
+        let room = DATA_W - 124.0 - v.measure_text(says, small)
+        v.col("words", ui.Box { gap: 2.0, w: .Fixed(room) }) { mut v =>
+            let name = v.style(ui.Style { font: ui.Font.sized(13.5, MEDIUM), color: .Some(ink()) })
+            let more = v.style(ui.Style { font: small, color: .Some(soft()) })
+            v.text("n", f.name, name)
+            v.text("m", clip(mut v, about_data(f), small, room), more)
+        }
+        v.space()
+        if !says.is_empty() {
+            let st = v.style(ui.Style { font: small, color: .Some(if says == "Your copy differs" { clay() } else { soft() }) })
+            v.text("s", says, st)
+        }
+    }
+    v.on_click(.Data { press: .Pick { key: f.key } })
+    v.describe_click_label("${f.name}, ${about_data(f)}${if says.is_empty() { "" } else { ", $says" }}")
+}
+
+/// The line over the buttons of the file that is opened.
+priv fn data_note(f: DataFile) -> str {
+    if f.have.is_empty() { if f.url.is_empty() { "Choose your copy of this file once. Until then R can't read it here." } else { "It came from ${host_of(f.url)}. Fetch it again, or choose your own copy." } }
+        else if f.have != f.sha { "Your copy isn't the same as the file that was added, so results may be different." }
+        else if f.columns.is_empty() { "" } else { "Columns: ${std.text.join([c.name.clone() for c in f.columns], ", ")}" }
+}
+
+/// What can be done with the file that is opened.
+priv fn data_tools(s: State, mut v: ui.View<Msg>, f: DataFile) {
+    let small = ui.Font.sized(12.0, REGULAR)
+    let st = v.style(ui.Style { font: small, color: .Some(soft()) })
+    let note = data_note(f)
+    let inside = v.style(ui.Style { pad: ui.Insets { left: 39.0, right: 8.0 } })
+    v.col("tools", ui.Box { h: .Fixed(if note.is_empty() { 34.0 } else { 58.0 }), gap: 7.0, style: inside }) { mut v =>
+        if !note.is_empty() { v.text("note", clip(mut v, note, small, DATA_W - 96.0), st) }
+        v.row("row", ui.Box { h: .Fixed(28.0), align: .Center, gap: 6.0 }) { mut v =>
+            if f.have.is_empty() {
+                if f.stored || !f.url.is_empty() { push(mut v, "down", "Fetch it", true, .Data { press: .Download }) }
+                push(mut v, "choose", "Choose your copy…", !f.stored && f.url.is_empty(), .Data { press: .Choose })
+            } else {
+                push(mut v, "insert", "Insert R block", true, .Data { press: .Insert })
+                if f.have != f.sha { push(mut v, "choose", "Choose…", false, .Data { press: .Choose }); push(mut v, "share", "Use mine for everyone", false, .Data { press: .Share }) }
+                else { push(mut v, "replace", "Replace…", false, .Data { press: .Replace }) }
+            }
+            if f.have.is_empty() || f.have == f.sha { push(mut v, "rename", "Rename", false, .Data { press: .Rename }) }
+            push(mut v, "remove", if s.data.sure == f.key { "Press again to remove" } else { "Remove" }, false, .Data { press: .Remove })
+        }
+    }
+}
+
+priv fn lines_high(mut v: ui.View<Msg>, t: str) -> f32 { (v.measure_text(t, ui.Font.sized(13.0, REGULAR)) / (DATA_W - 64.0)).ceil() * 17.0 }
+
+priv fn draw_data(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
+    if !s.data.open { return }
+    let files = s.data.list.shown()
+    let small = ui.Font.sized(13.0, REGULAR)
+    let about = s.data_says()
+    let list_h: f32 = files.len().to_f32() * (DATA_ROW + 2.0)
+    for f in files { if f.key == s.data.at { list_h += if data_note(f).is_empty() { 38.0 } else { 62.0 } } }
+    let busy = false
+    for f in s.data.doing.items_view() { if s.open < s.pages.len() && f.starts_with("${s.pages[s.open].file} ") { busy = true } }
+    let say = if !s.data.say.is_empty() { s.data.say.clone() } else if busy { "One moment, a file is on its way…" } else { "" }
+    let rest: f32 = 121.0 + lines_high(mut v, about) + (if say.is_empty() { 0.0 } else { lines_high(mut v, say) + 11.0 }) + (if s.data.ask is .None { 0.0 } else { 45.0 })
+    list_h = std.num.min(list_h, std.num.max(vh - 60.0 - rest, 100.0))
+    let h = rest + list_h
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0, 0, 0, 0.3)) })
+    v.stack("data", ui.Box { w: .Fill, h: .Fill, style: scrim, pad: ui.Insets { left: (vw - DATA_W) / 2.0, top: (vh - h) / 2.5 } }) { mut v =>
+        let look = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(paper()), radius: 12.0, shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.25, pad: ui.Insets.all(22.0) })
+        v.col("panel", ui.Box { w: .Fixed(DATA_W), h: .Fixed(h), gap: 11.0, style: look }) { mut v =>
+            let big = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD), color: .Some(ink()) })
+            let body = v.style(ui.Style { font: small, color: .Some(soft()) })
+            v.row("top", ui.Box { w: .Fill, h: .Fixed(24.0), align: .Center }) { mut v => v.text("title", "Data files", big) }
+            v.on_input { move e => data_reply(move e) }
+            v.describe_label("Data files")
+            v.text("about", about, body)
+            if !files.is_empty() {
+                v.scroll("list", ui.Box { h: .Fixed(list_h), gap: 2.0 }) { mut v =>
+                    for i in 0..files.len() { data_row(s, mut v, i, files[i]); if files[i].key == s.data.at { data_tools(s, mut v, files[i]) } }
+                }
+            }
+            match s.data.ask {
+                .Name => data_field(s, mut v, "Name", "Rename")
+                .Web => data_field(s, mut v, "https://…", "Fetch")
+                .None => {
+                    v.row("foot", ui.Box { align: .Center, gap: 8.0, h: .Fixed(30.0) }) { mut v =>
+                        push(mut v, "add", "Add a file…", files.is_empty(), .Data { press: .Add })
+                        push(mut v, "web", "From a web address…", false, .Data { press: .Web })
+                        push(mut v, "close", "Close", false, .Data { press: .Close })
+                    }
+                }
+            }
+            if !say.is_empty() { v.text("say", say, body) }
+        }
+    }
+}

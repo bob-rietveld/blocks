@@ -5,7 +5,7 @@ namespace blocks
 pub const SUBSTANCE: str = "https://api.substance.page"
 pub const SUB_DEV: str = "https://academic-civet-538.convex.site"
 
-pub const VERSION: str = "0.7.1"
+pub const VERSION: str = "0.8.0"
 
 @derive(std.Json)
 pub struct Prefs { pub dev: bool = false }
@@ -83,7 +83,7 @@ pub fn settings_id() -> ui.Id { ui.key("root").child("settings").child("panel") 
 pub fn State.server(s: State) -> str needs { std.sys.Env } { server_of(s.set.dev) }
 
 pub fn State.open_settings(mut s: State, mut cmds: ui.Cmds<Msg>) {
-    if !(s.ai.phase is .Off) || s.key_open || s.desk.open || s.sync.picking || s.shelf.asking.is_some() { return }
+    if !(s.ai.phase is .Off) || s.key_open || s.desk.open || s.data.open || s.sync.picking || s.shelf.asking.is_some() { return }
     s.menu = .None
     s.link_open = false
     s.shelf.menu = .None
@@ -104,7 +104,7 @@ pub fn State.choose_server(mut s: State, dev: bool) {
 /// Goes over to the chosen server once nothing is on its way any more. Answers whether it waits.
 pub fn State.turn_over(mut s: State) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let .Some(dev) = s.set.turn_to else { return false }
-    if s.sync.busy || s.sync.next.is_some() || s.desk.busy() || !s.jobs.is_empty() { return true }
+    if s.sync.busy || s.sync.next.is_some() || s.desk.busy() || !s.jobs.is_empty() || !s.data.jobs.is_empty() || s.data.doing.len() > 0 { return true }
     if !s.can_leave() { s.set.turn_to = .None; s.set.say = "This page couldn't be saved, so nothing was changed."; return false }
     if s.sync.next.is_some() { return true }
     let main = folder()

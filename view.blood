@@ -349,7 +349,7 @@ priv fn draw_block(s: State, l: Layout, mut v: ui.View<Msg>, i: u64) needs { Rul
 }
 
 priv fn draw_caret(s: State, l: Layout, mut v: ui.View<Msg>) needs { Ruler } {
-    if !(s.ai.phase is .Off) || !s.focused || s.key_open || s.link_open || s.set.open || s.shelf.asking.is_some() || s.ed.selecting() { return }
+    if !(s.ai.phase is .Off) || !s.focused || s.key_open || s.link_open || s.data.open || s.set.open || s.shelf.asking.is_some() || s.ed.selecting() { return }
     let c = s.ed.caret
     let line = l.lines[l.line_of(c)]
     if line.h == 0.0 || s.form.is_some() || (s.ed.blocks[c.block].kind.is_bare() && !(s.ed.blocks[c.block].kind is .Divider)) || s.ed.blocks[c.block].shut { return }
@@ -1055,7 +1055,7 @@ priv fn draw_bar(s: State, mut v: ui.View<Msg>, w: f32) {
     let back = v.style(ui.Style { bg: .Some(paper()), pad: ui.Insets.xy(16.0, 0.0) })
     v.row("bar", ui.Box { w: .Fixed(w), h: .Fixed(BAR), align: .Center, gap: 8.0, style: back }) { mut v =>
         let small = v.style(ui.Style { font: ui.Font.sized(12.5, REGULAR), color: .Some(soft()) })
-        let title = clip(mut v, title_of(s.ed.blocks), ui.Font.sized(12.5, REGULAR), std.num.max(w - 560.0, 0.0))
+        let title = clip(mut v, title_of(s.ed.blocks), ui.Font.sized(12.5, REGULAR), std.num.max(w - 625.0, 0.0))
         v.text("title", title, small)
         v.space()
         let n = s.ed.word_count()
@@ -1066,6 +1066,8 @@ priv fn draw_bar(s: State, mut v: ui.View<Msg>, w: f32) {
         let code = false
         for b in s.ed.blocks { if b.kind is .R { code = true; break } }
         if code { ui.kit.button(mut v, "code", if s.quiet() { "Show R code" } else { "Hide R code" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Light, .Code { show: s.quiet() }) }
+        let files = s.data.list.shown().len()
+        ui.kit.button(mut v, "data", if files == 0 { "Data" } else { "Data ($files)" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Light, .Data { press: .Open })
         ui.kit.button(mut v, "desk", "Publish", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Light, .Desk { press: .Open })
         ui.kit.button(mut v, "copy", "Copy as Markdown", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Light, .CopyAll)
         ui.kit.button(mut v, "drop", "Delete", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Light, .DropPage)
@@ -1085,6 +1087,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) needs { Ruler } {
         }
         draw_key(s, mut v, vw, h)
         draw_desk(s, mut v, vw, h)
+        draw_data(s, mut v, vw, h)
         draw_docs(s, mut v, vw, h)
         draw_side_menu(s, mut v, h)
         draw_settings(s, mut v, h)

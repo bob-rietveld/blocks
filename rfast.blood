@@ -8,6 +8,9 @@
 /// replaces R's own, and the compiled parts of packages, which live outside it, are loaded again at the
 /// addresses they had. Files of packages are read from the saved file when R first opens them.
 ///
+/// `data` puts a data file of this Mac where R code can open it. What R reads of it comes over in pieces when
+/// it is read, so a large file is never in memory as a whole.
+///
 /// The page reaches this by reading files that aren't there: `/@NAME?JSON`.
 namespace blocks
 
@@ -109,7 +112,57 @@ function part(from, size) {
   return new Uint8Array(x.response);
 }
 
+const PIECE = 1 << 20;
+/** The newest pieces of data files, a few at a time. */
+const pieces = new Map();
+function piece(url, n, size) {
+  const key = `${url} ${n}`;
+  let b = pieces.get(key);
+  if (b) pieces.delete(key);
+  else {
+    const from = n * PIECE, much = Math.min(PIECE, size - from), x = new XMLHttpRequest();
+    x.open('GET', `${url}?${from}-${much}`, false);
+    x.responseType = 'arraybuffer';
+    x.send();
+    // 29 is Emscripten's number for a device that fails.
+    if (x.status !== 200 || x.response.byteLength !== much) throw new FS.ErrnoError(29);
+    b = new Uint8Array(x.response);
+    if (pieces.size >= 24) pieces.delete(pieces.keys().next().value);
+  }
+  pieces.set(key, b);
+  return b;
+}
+
 const hooks = {
+  /** Puts a data file at a path. It can only be read. */
+  data({ path, url, size }) {
+    const i = path.lastIndexOf('/');
+    FS.mkdirTree(path.slice(0, i));
+    const node = MEMFS.createNode(FS.lookupPath(path.slice(0, i)).node, path.slice(i + 1), 33060, 0);
+    node.usedBytes = size;
+    const read = (stream, to, offset, length, position) => {
+      const much = Math.max(0, Math.min(length, size - position));
+      for (let done = 0; done < much;) {
+        const at = position + done, n = Math.floor(at / PIECE), b = piece(url, n, size);
+        const some = b.subarray(at - n * PIECE, at - n * PIECE + much - done);
+        to.set(some, offset + done);
+        done += some.length;
+      }
+      return much;
+    };
+    const no = () => { throw new FS.ErrnoError(69); };
+    node.stream_ops = {
+      ...MEMFS.stream_ops, read, write: no, allocate: no,
+      mmap(stream, length, position) {
+        const ptr = mmapAlloc(length);
+        if (!ptr) throw new FS.ErrnoError(48);
+        read(stream, HEAP8, ptr, length, position);
+        return { ptr, allocated: true };
+      },
+      msync: () => 0,
+    };
+    return true;
+  },
   /** R has just started. Says what its memory adds up to. */
   base(save) {
     wake();

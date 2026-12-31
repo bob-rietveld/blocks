@@ -353,6 +353,9 @@ pub enum Chore {
     Publish { file: str, doc: str }
     /// Changes a folder, or puts a document in one.
     Shelve { deed: Deed }
+    /// Changes the list of data files, or asks where one is that was uploaded.
+    Data { file: str, doc: str, deed: DataDeed }
+    DataFile { file: str, doc: str, id: str, key: u64 }
 }
 
 pub enum Notice {
@@ -361,8 +364,12 @@ pub enum Notice {
     Shelved { deed: Deed, id: str }
     /// Substance won't do this, or can't yet.
     Unshelved { deed: Deed, why: str, old: bool }
-    Version { file: str, version: u64 }
-    Fetched { file: str, base: Base }
+    /// `data` is none when this Substance doesn't tell the data files.
+    Version { file: str, version: u64, data: Option<Vec<FarData>> }
+    Fetched { file: str, base: Base, data: Option<Vec<FarData>> }
+    Listed { file: str, doc: str, deed: DataDeed, id: str }
+    Unlisted { file: str, doc: str, deed: DataDeed, why: str, old: bool }
+    Address { file: str, key: u64, url: str }
     Saved { file: str, receipt: Receipt }
     /// A file that came in. One without a name can't be shown.
     Files { file: str, got: Vec<Plot> }
@@ -375,7 +382,7 @@ pub enum Notice {
 }
 
 priv fn Chore.file(c: Chore) -> str {
-    match c { .List => "", .Shelve { .. } => "", .Look { file, .. } => file.clone(), .Fetch { file, .. } => file.clone(), .Save { load } => load.file.clone(), .Files { file, .. } => file.clone(), .Publish { file, .. } => file.clone() }
+    match c { .List => "", .Shelve { .. } => "", .Look { file, .. } => file.clone(), .Fetch { file, .. } => file.clone(), .Save { load } => load.file.clone(), .Files { file, .. } => file.clone(), .Publish { file, .. } => file.clone(), .Data { file, .. } => file.clone(), .DataFile { file, .. } => file.clone() }
 }
 
 /// Asks Substance something, with a sign-in that still works.
@@ -462,6 +469,8 @@ pub fn do_chore(mut login: Login, c: Chore, news: std.sync.Channel<Word>) -> Not
         .Look { doc, .. } => inquire(mut login, "version", id_body(doc), news)?
         .Fetch { doc, .. } => inquire(mut login, "read", id_body(doc), news)?
         .Publish { doc, .. } => inquire(mut login, "publish", id_body(doc), news)?
+        .Data { doc, deed, .. } => inquire(mut login, "data", deed.body(doc), news)?
+        .DataFile { doc, id, .. } => inquire(mut login, "data", "{\"documentId\":${std.json.encode(doc)},\"do\":\"file\",\"id\":${std.json.encode(id)}}", news)?
         .Files { dir, doc, ids, .. } => {
             login = renewed(login, false, news)?
             let got: Vec<Plot> = []
@@ -480,14 +489,22 @@ pub fn do_chore(mut login: Login, c: Chore, news: std.sync.Channel<Word>) -> Not
         if a.status == 200 { return .Shelved { deed: deed.clone(), id: text_in(a.body, "id") } }
         if a.status == 404 || a.status == 400 { return .Unshelved { deed: deed.clone(), why: said(a), old: a.status == 404 } }
     }
+    if c is .Data { doc, deed, .. } {
+        if a.status == 200 { return .Listed { file: move file, doc: doc.clone(), deed: deed.clone(), id: text_in(a.body, "id") } }
+        if a.status == 404 || a.status == 400 { return .Unlisted { file: move file, doc: doc.clone(), deed: deed.clone(), why: said(a), old: a.status == 404 } }
+    }
+    // Without an address the window says that the file isn't there.
+    if c is .DataFile { key, .. } { return .Address { file: move file, key, url: if a.status == 200 { text_in(a.body, "url") } else { "" } } }
     if a.status == 404 { return if why.is_empty() { .TooOld { file: move file } } else { .Gone { file: move file } } }
     if a.status != 200 { return .Failed { file: move file, why: said(a), offline: a.status == 0 } }
     let odd = "Substance gave an answer that Blocks can't read."
     match c {
         .List => .Docs { list: read_docs(a.body), folders: read_folders(a.body) }
         .Shelve { .. } => .Failed { file: move file, why: move odd, offline: false }
-        .Look { .. } => .Version { file: move file, version: number_in(a.body, "version").to_u64() }
-        .Fetch { .. } => if read_document(a.body) is .Some(base) { .Fetched { file: move file, base: base.clone() } } else { .Failed { file: move file, why: move odd, offline: false } }
+        .Data { .. } => .Failed { file: move file, why: move odd, offline: false }
+        .DataFile { .. } => .Failed { file: move file, why: move odd, offline: false }
+        .Look { .. } => .Version { file: move file, version: number_in(a.body, "version").to_u64(), data: read_far_data(a.body) }
+        .Fetch { .. } => if read_document(a.body) is .Some(base) { .Fetched { file: move file, base: base.clone(), data: read_far_data(a.body) } } else { .Failed { file: move file, why: move odd, offline: false } }
         .Save { .. } => if read_receipt(a.body) is .Some(r) { .Saved { file: move file, receipt: r.clone() } } else { .Failed { file: move file, why: move odd, offline: false } }
         .Publish { .. } => {
             let problem = text_in(a.body, "problem")

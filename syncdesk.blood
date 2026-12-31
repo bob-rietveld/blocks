@@ -54,6 +54,7 @@ pub fn State.seed(mut s: State) needs { std.sys.Clock } { s.ed.seed = "b${std.ti
 /// Gets the open page ready to follow its document.
 pub fn State.follow(mut s: State) needs { std.sys.Fs } {
     let file = s.pages[s.open].file.clone()
+    s.open_data()
     // What the page came with has its answer already: opening a page never changes it.
     s.tried = Set.new()
     for a in asked_values(s.ed.blocks) { let _ = s.tried.insert(a.clone()) }
@@ -87,7 +88,7 @@ pub fn State.beat(mut s: State) needs { std.sys.Clock, std.sys.Fs } {
 priv fn State.beat_page(mut s: State) needs { std.sys.Clock, std.sys.Fs } {
     let now = clock_ms()
     if s.ed.rev != s.sync.rev { s.sync.rev = s.ed.rev; s.sync.since = now }
-    if now - s.sync.since >= 700 && s.ai.phase is .Off && s.form is .None && s.runs.is_empty() { s.ask_new_values() }
+    if now - s.sync.since >= 700 && s.ai.phase is .Off && s.form is .None && s.runs.is_empty() { s.ask_new_values(); s.beat_data() }
     let .Some(base) = s.sync.base else { return }
     if !s.desk.connected || s.sync.busy || s.sync.next.is_some() || s.sync.old || s.desk.step is .Sending && !s.sync.publish || !(s.ai.phase is .Off) || !(s.drag is .None) || s.form.is_some() { return }
     let file = s.pages[s.open].file.clone()
@@ -99,6 +100,7 @@ priv fn State.beat_page(mut s: State) needs { std.sys.Clock, std.sys.Fs } {
         s.sync.next = .Some(.Publish { file: move file, doc: base.doc.clone() })
         return
     }
+    if s.data_chore(file, base.doc) is .Some(c) { s.sync.next = .Some(move c); return }
     let want: Vec<str> = []
     for b in s.ed.blocks { for id in missing_files(b) { if !s.sync.lost.contains(id) && !want.contains(id) && want.len() < 8 { want.push(id.clone()) } } }
     if !want.is_empty() { s.sync.next = .Some(.Files { file: move file, dir: s.dir.clone(), doc: base.doc.clone(), ids: move want }); return }
@@ -156,13 +158,22 @@ pub fn State.take_notice(mut s: State, move n: Notice, mut cmds: ui.Cmds<Msg>) n
             s.shelf.why = move why
         }
         .Docs { list, folders } => { s.sync.docs = move list; s.take_folders(folders); s.sync.docs_say = if s.sync.docs.is_empty() { "There are no documents in Substance yet." } else { "" } }
-        .Version { file, version } => {
+        .Listed { file, doc, deed, id } => s.take_deed(file, doc, deed, .Some(move id), "")
+        .Unlisted { file, doc, deed, why, old } => { if old { s.data.old = true; return }; s.take_deed(file, doc, deed, .None, why) }
+        .Address { file, key, url } => s.take_address(file, key, url)
+        .Version { file, version, data } => {
             let .Some(base) = s.sync.base else { return }
-            if !s.is_open(file) || version == base.version { return }
+            if !s.is_open(file) { return }
+            s.take_list(data, base.doc)
+            if version == base.version { return }
             s.sync.next = .Some(.Fetch { file: move file, doc: base.doc.clone() })
             if s.sync.clean != s.ed.rev { s.sync.say = "A new version is available" }
         }
-        .Fetched { file, base } => s.take_document(file, base, mut cmds)
+        .Fetched { file, base, data } => {
+            let fresh = file.is_empty()
+            s.take_document(file, base, mut cmds)
+            if (fresh || s.is_open(file)) && s.sync.base is .Some(b) && b.doc == base.doc { let doc = b.doc.clone(); s.take_list(data, doc) }
+        }
         .Saved { file, receipt } => s.take_receipt(file, receipt)
         .Files { file, got } => {
             let files: Map<str, Plot> = Map.new()
@@ -403,7 +414,7 @@ pub fn State.choose(mut s: State, block: u64, how: Choice, mut cmds: ui.Cmds<Msg
 
 /// Opens the list of documents.
 pub fn State.open_docs(mut s: State, mut cmds: ui.Cmds<Msg>) {
-    if !(s.ai.phase is .Off) || s.key_open || s.desk.open || s.set.open { return }
+    if !(s.ai.phase is .Off) || s.key_open || s.desk.open || s.data.open || s.set.open { return }
     s.menu = .None
     s.link_open = false
     s.sync.picking = true

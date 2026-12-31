@@ -183,7 +183,7 @@ pub fn with_drawer(body: |std.sync.Channel<RAsk>, std.sync.Channel<RNews>| -> ()
     let me = std.sys.Process.self_path() catch { _ => "" }
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-        tasks.push_linear(fork { r_worker("--draw-engine", me, dir, calls, news) })
+        tasks.push_linear(fork { r_worker("--draw-engine", me, dir, "", calls, news) })
         body(calls, news)
         std.sync.Channel.close(calls)
         tasks.drain_with { move task => task.join_ok() }

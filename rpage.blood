@@ -45,7 +45,24 @@ function packagesOf(code) {
   const space = /(?<![\w.:$@])([A-Za-z][A-Za-z0-9.]*):::?(?=[\w.`])/g;
   for (let m = space.exec(bare); m; m = space.exec(bare)) names.add(m[1]);
   if (/\b(?:kable|kbl)\s*\(/.test(bare)) names.add('xml2');
+  // Data files are read with it.
+  if (/\bdataset\s*\(/.test(bare)) names.add('duckplyr');
   return [...names];
+}
+
+/** The paths at which code looks for the file: in one string, or in several as for here("data", "x.csv"). */
+function pathsTo(code, file) {
+  const paths = new Set();
+  let run = [], end = -1;
+  for (const m of code.matchAll(/#[^\n]*|"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'/g)) {
+    const value = m[1] ?? m[2];
+    if (value === undefined) continue;
+    const plain = value.replace(/\\(.)/g, '$1');
+    run = end >= 0 && /^\s*,\s*$/.test(code.slice(end, m.index)) ? [...run, plain] : [plain];
+    end = m.index + m[0].length;
+    for (let i = 0; i < run.length; i++) paths.add(run.slice(i).join('/'));
+  }
+  return [...paths].filter((p) => p.length < 500 && !/[\n\0]|^[a-z][a-z0-9+.-]*:\/\//i.test(p) && p.split(/[\\/]/).pop() === file);
 }
 
 /** Leaves out what the code's options ask to hide. Errors always stay. */
@@ -216,6 +233,27 @@ async function gather(webR, names) {
   progress('loading', names.join(', '));
 }
 
+/** The data files R has, and what it was last told about them. */
+const placed = new Set();
+let told = '';
+
+/** Gives R the data files of the page: for `dataset()`, and at the paths that its code uses. */
+async function lay(data, codes) {
+  if (codes.some((c) => /\bdataset\s*\(/.test(c)) && data.length) await install('library(duckplyr)');
+  for (const d of data) {
+    if (!d.kept || placed.has(d.kept)) continue;
+    await hook(webR, 'data', { path: `/data/${d.kept}`, url: `${base}data/${d.kept}`, size: d.size });
+    placed.add(d.kept);
+  }
+  const text = (s) => (s ? quoted(s) : 'NULL');
+  const sets = data.map((d) => `${quoted(d.name)} = list(path = ${text(d.kept && `/data/${d.kept}`)}, format = ${quoted(d.format)}, file = ${quoted(d.file)})`);
+  const links = data.flatMap((d) => (d.kept ? [...new Set(codes.flatMap((c) => pathsTo(c, d.file)))].map((p) => `link(${quoted(p)}, ${quoted(`/data/${d.kept}`)})`) : []));
+  const code = `get(".blocks_data", envir = as.environment("substance"))(list(${sets.join(', ')}), function(link) { ${links.join('; ')} })`;
+  if (code === told) return;
+  await webR.evalRVoid(code);
+  told = code;
+}
+
 /** Packages that were asked for, and those that turned out not to exist. */
 const used = new Set(), absent = new Set();
 
@@ -238,12 +276,15 @@ async function install(code) {
   return '';
 }
 
+/** DuckDB doesn't survive being saved: brought back, it calls the wrong functions. It is loaded anew each time. */
+const unsaved = new Set(['duckdb', 'duckplyr']);
+
 /** Has the helper save a session for next time, when the saved one lacks packages that are in use. */
 let asked = '';
 async function keep() {
   const had = saved?.names ?? [];
-  if (!stale && [...used].every((n) => had.includes(n))) return;
-  const names = [...new Set([...used, ...former])].slice(0, 30);
+  if (!stale && [...used].every((n) => had.includes(n) || unsaved.has(n))) return;
+  const names = [...new Set([...used, ...former])].filter((n) => !unsaved.has(n)).slice(0, 30);
   const what = `${key} ${names.join(' ')}`;
   if (!names.length || what === asked || what === failed) return;
   asked = what;
@@ -341,7 +382,7 @@ async function save(names) {
 }
 
 async function run(job) {
-  const { id, code, page } = job;
+  const { id, code, page, data = [], codes = [] } = job;
   const o = optionsOf(code);
   const out = { id, state: 'done', text: '', failed: false, plots: [], error: '' };
   let shelter = null, begun = isOff(o.eval);
@@ -352,6 +393,7 @@ async function run(job) {
       await begin();
       begun = true;
       const note = await install(code);
+      if (data.length || told) await lay(data, codes);
       await say({ id, state: 'running', text: '' });
       shelter = await new webR.Shelter();
       const env = await shelter.evalR(`get(".blocks_page", envir = as.environment("substance"))(${quoted(page)})`);
