@@ -165,7 +165,7 @@ pub fn State.take_notice(mut s: State, move n: Notice, mut cmds: ui.Cmds<Msg>) n
             let .Some(base) = s.sync.base.clone() else { return }
             if !s.is_open(file) { return }
             s.take_list(data, base.doc)
-            if !design.is_empty() && design != base.design { let b = base.clone(); b.design = design.clone(); let _ = write_base(s.dir, file, b); s.sync.base = .Some(move b) }
+            if !design.is_empty() && design != base.design { let b = base.clone(); b.design = design.clone(); let _ = write_base(s.dir, file, b); s.sync.base = .Some(move b); s.laid = 0 }
             if version == base.version { return }
             s.sync.next = .Some(.Fetch { file: move file, doc: base.doc.clone() })
             if s.sync.clean != s.ed.rev { s.sync.say = "A new version is available" }

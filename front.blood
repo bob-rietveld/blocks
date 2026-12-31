@@ -73,6 +73,7 @@ pub fn State.take_house(mut s: State, design: str, wishes: Option<str>) needs { 
 /// Chooses the design of plots for pages that are only on this Mac. Nothing is as in Substance.
 pub fn State.set_look(mut s: State, look: str) needs { std.sys.Fs } {
     s.front.look = look.clone()
+    s.laid = 0
     if !write_prefs(s.dir, s.front.prefs(s.set.dev)) { s.note = "The choice couldn't be saved" }
 }
 
@@ -361,7 +362,7 @@ pub fn State.next_peek(mut s: State, front: bool) -> Option<Peek> needs { std.sy
     if !front && now == s.front.peeked { return .None }
     s.front.peeking = true
     s.front.peeked = move now
-    .Some(Peek { title: title_of(s.ed.blocks), article: article_of(s.ed.blocks, s.draw.made, .Near, today()), front })
+    .Some(Peek { title: title_of(s.ed.blocks), article: article_of(s.ed.blocks, s.draw.made, .Near, today(), s.design().diagram_look()), front })
 }
 
 /// Asks where to, and writes the page as one file: a web page, or Markdown.
@@ -372,7 +373,7 @@ pub fn State.export_page(mut s: State, web: bool) needs { ui.desktop.Host, std.s
     let opts = ui.desktop.SaveFileOptions { title: .Some(if web { "Export as a web page" } else { "Export as Markdown" }), prompt: .Some("Export"), directory: .None, default_name: .Some("${name_for(title)}.$kind"), allowed_extensions: [kind.clone()] }
     let to: Option<str> = if given.is_empty() { ui.desktop.save_file(opts) catch { _ => { s.note = "Couldn't export"; return } } } else { .Some("$given.$kind") }
     let .Some(path) = to else { return }
-    let text = if web { web_page(title, article_of(s.ed.blocks, s.draw.made, .Inside { dir: s.dir.clone() }, today()), resources(), false) } else { to_md(s.ed.blocks) }
+    let text = if web { web_page(title, article_of(s.ed.blocks, s.draw.made, .Inside { dir: s.dir.clone() }, today(), s.design().diagram_look()), resources(), false) } else { to_md(s.ed.blocks) }
     s.note = "Exported"
     std.sys.Fs.write_atomic(path, text) catch { _ => { s.note = "Couldn't export" } }
 }
@@ -385,7 +386,7 @@ priv fn State.print_page(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.
     std.sys.Fs.make_dir_all(dir) catch { _ => {} }
     // Those of before have been printed.
     for f in std.sys.Fs.list(dir) catch { _ => [] } { if f.name.ends_with(".html") { std.sys.Fs.remove("$dir/${f.name}") catch { _ => {} } } }
-    let text = web_page(title, article_of(s.ed.blocks, s.draw.made, .Inside { dir: s.dir.clone() }, today()), resources(), true)
+    let text = web_page(title, article_of(s.ed.blocks, s.draw.made, .Inside { dir: s.dir.clone() }, today(), s.design().diagram_look()), resources(), true)
     std.sys.Fs.write_atomic(path, text) catch { _ => { s.note = "Couldn't print"; return } }
     if !(std.os.env("BLOCKS_TEST_SAVE") catch { _ => "" }).is_empty() { return }
     let cmd = std.sys.command("/usr/bin/open")

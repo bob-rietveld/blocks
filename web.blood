@@ -47,10 +47,10 @@ priv struct Web {
 }
 
 /// The article: its head with the title, its text and its notes.
-pub fn article_of(page: [Block], made: Map<str, Drawn>, pictures: Pictures, day: str) -> str needs { std.sys.Fs } {
+pub fn article_of(page: [Block], made: Map<str, Drawn>, pictures: Pictures, day: str, look: str = "") -> str needs { std.sys.Fs } {
     let blocks = page.to_vec()
     // Nothing shows its source, because the caret is nowhere.
-    let _ = dress(mut blocks, blocks.len(), made)
+    let _ = dress(mut blocks, blocks.len(), made, false, look)
     let w = Web { nums: numbers(blocks) }
     let top: u64 = 6
     let words: u64 = 0

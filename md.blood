@@ -107,8 +107,9 @@ pub fn read_nested(text: str, join: bool, nest: bool) -> Vec<Block> {
 
 /// A block of code in the language that its fence names.
 pub fn code_block(info: str, code: str) -> Block {
-    let b = Block.new(.Code, code)
     let name = fence_name(info)
+    if name == "mermaid" { return Block.new(.Diagram, code) }
+    let b = Block.new(.Code, code)
     if !name.is_empty() && name != "text" { b.attrs = "{\"language\":${std.json.encode(name)}}" }
     b
 }

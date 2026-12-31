@@ -325,7 +325,8 @@ pub fn State.layout(mut s: State) needs { Ruler } {
     }
     if s.laid == s.ed.rev + 1 && s.lay.page_w == s.page_w { return }
     s.show_hidden(at)
-    s.wishes = dress(mut s.ed.blocks, at, s.draw.made, s.quiet())
+    let look = s.design().diagram_look()
+    s.wishes = dress(mut s.ed.blocks, at, s.draw.made, s.quiet(), look)
     let old = std.mem.replace(mut s.lay, Layout {})
     s.lay = Layout.after(s.ed.blocks, s.page_w, old.under)
     s.laid = s.ed.rev + 1
@@ -1135,7 +1136,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler
             cmds.after(std.time.millis(560), .Blink { turn })
         }
         .Listen => {
-            if s.ai.phase is .Writing || s.key_open || s.desk.busy() || s.sync.busy || s.sync.next.is_some() || !s.jobs.is_empty() || !s.runs.is_empty() || !s.asks.is_empty() || s.set.turn_to.is_some() || !s.data.jobs.is_empty() || s.data.doing.len() > 0 || s.help.busy || s.voice.busy() { cmds.after(std.time.millis(40), .Listen) }
+            if s.ai.phase is .Writing || s.key_open || s.desk.busy() || s.sync.busy || s.sync.next.is_some() || !s.jobs.is_empty() || !s.runs.is_empty() || !s.asks.is_empty() || s.set.turn_to.is_some() || !s.data.jobs.is_empty() || s.data.doing.len() > 0 || s.draw.asked.len() > 0 || s.help.busy || s.voice.busy() { cmds.after(std.time.millis(40), .Listen) }
         }
         .Save(rev) => { if rev == s.ed.rev { s.save(); s.warm_r(true) } }
         .Pick(at) => {

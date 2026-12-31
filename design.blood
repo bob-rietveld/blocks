@@ -101,6 +101,25 @@ pub fn Design.r_code(d: Design) -> str {
     out.replace("@palette@", r_words(c.palette)).replace("@sequential@", r_words(c.sequential)).replace("@diverging@", r_words(c.diverging)).replace("@size@", "${d.points()}")
 }
 
+/// The settings of Mermaid that draw a diagram in the design, on one line. Alike with Substance
+/// (`src/lib/mermaid.ts` there).
+pub fn Design.diagram_look(d: Design) -> str {
+    let c = d.colors
+    let vars: Vec<(str, str)> = [
+        ("background", c.paper.clone()), ("fontFamily", if d.chartFont == "sans" { "Inter Tight" } else { "Newsreader" }), ("fontSize", "${d.points()}px"), ("textColor", c.ink.clone())
+        ("primaryColor", c.surface.clone()), ("primaryTextColor", c.ink.clone()), ("primaryBorderColor", c.accent.clone()), ("secondaryColor", c.paper.clone()), ("secondaryTextColor", c.ink.clone()), ("secondaryBorderColor", c.border.clone())
+        ("tertiaryColor", c.paper.clone()), ("tertiaryTextColor", c.ink.clone()), ("tertiaryBorderColor", c.border.clone()), ("lineColor", c.muted.clone()), ("edgeLabelBackground", c.paper.clone()), ("clusterBkg", c.paper.clone()), ("clusterBorder", c.border.clone())
+        ("titleColor", c.ink.clone()), ("noteBkgColor", c.surface.clone()), ("noteBorderColor", c.border.clone()), ("noteTextColor", c.ink.clone()), ("actorBkg", c.surface.clone()), ("actorBorder", c.accent.clone()), ("actorTextColor", c.ink.clone()), ("actorLineColor", c.muted.clone())
+        ("signalColor", c.muted.clone()), ("signalTextColor", c.ink.clone()), ("labelBoxBkgColor", c.surface.clone()), ("labelBoxBorderColor", c.border.clone()), ("labelTextColor", c.ink.clone()), ("loopTextColor", c.ink.clone())
+        ("activationBkgColor", c.surface.clone()), ("activationBorderColor", c.accent.clone()), ("sequenceNumberColor", c.paper.clone()), ("sectionBkgColor", c.surface.clone()), ("altSectionBkgColor", c.paper.clone())
+        ("taskBkgColor", c.accent.clone()), ("taskBorderColor", c.accent.clone()), ("taskTextColor", c.paper.clone()), ("taskTextOutsideColor", c.ink.clone()), ("activeTaskBkgColor", c.palette[1 % c.palette.len()].clone()), ("activeTaskBorderColor", c.palette[1 % c.palette.len()].clone()), ("doneTaskBkgColor", c.border.clone()), ("doneTaskBorderColor", c.muted.clone())
+        ("critBkgColor", c.palette[3 % c.palette.len()].clone()), ("critBorderColor", c.palette[3 % c.palette.len()].clone()), ("gridColor", c.border.clone()), ("todayLineColor", c.palette[1 % c.palette.len()].clone()), ("pieOpacity", "1"), ("pieStrokeColor", c.paper.clone()), ("pieStrokeWidth", "2px"), ("pieOuterStrokeWidth", "0px"), ("pieTitleTextColor", c.ink.clone()), ("pieSectionTextColor", c.paper.clone()), ("pieLegendTextColor", c.ink.clone())
+    ]
+    for i in 0..c.palette.len() { vars.push(("pie${i + 1}", c.palette[i].clone())); vars.push(("cScale$i", c.palette[i].clone())); vars.push(("cScaleLabel$i", c.paper.clone())) }
+    let parts: Vec<str> = ["${std.json.encode(k)}:${std.json.encode(v)}" for (k, v) in vars]
+    "{\"theme\":\"base\",\"themeVariables\":{${std.text.join(parts, ",")}}}"
+}
+
 /// Alike with Substance (`src/lib/rStyle.ts` there), where each step is explained. Here the settings of
 /// ggplot2 wait until it is loaded.
 const R_STYLE: str = r##"local({

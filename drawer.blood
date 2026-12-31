@@ -65,13 +65,33 @@ async function equation(text, display) {
 }
 
 let count = 0;
+const letters = {};
+/** A font as text, since a picture can't use those of the page. */
+const letter = (file) => letters[file] ??= (async () => {
+  const bytes = new Uint8Array(await (await fetch('fonts/' + file + '.ttf')).arrayBuffer());
+  let all = '';
+  for (let i = 0; i < bytes.length; i += 8192) all += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  return 'data:font/ttf;base64,' + btoa(all);
+})();
 async function diagram(text) {
   await load('draw/mermaid.js');
-  if (!count) mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', htmlLabels: false, flowchart: { htmlLabels: false }, fontFamily: 'Helvetica Neue, Helvetica, Arial, sans-serif' });
+  let look = {};
+  if (text.startsWith('{"theme"')) { const end = text.indexOf('\n'); look = JSON.parse(text.slice(0, end)); text = text.slice(end + 1); }
+  const family = (look.themeVariables || {}).fontFamily;
+  let faces = '';
+  if (family) {
+    const files = family === 'Newsreader' ? ['Newsreader-Regular', 'Newsreader-SemiBold'] : ['InterTight-Regular', 'InterTight-SemiBold'];
+    const urls = await Promise.all(files.map(letter));
+    faces = urls.map((url, i) => `@font-face{font-family:"${family}";font-weight:${i ? 700 : 400};src:url(${url})}`).join('');
+    // Mermaid measures words on the page, so the page has the letters too.
+    await Promise.all(urls.map(async (url, i) => { const id = family + i; if (!letters[id]) { letters[id] = true; document.fonts.add(await new FontFace(family, `url(${url})`, { weight: i ? '700' : '400' }).load()); } }));
+  }
+  mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', htmlLabels: false, flowchart: { htmlLabels: false }, fontFamily: family || 'Helvetica Neue, Helvetica, Arial, sans-serif', ...look });
   const name = 'd' + ++count;
   try {
     const { svg } = await mermaid.render(name, text);
     const el = new DOMParser().parseFromString(svg, 'image/svg+xml').documentElement;
+    if (faces) { const style = document.createElementNS('http://www.w3.org/2000/svg', 'style'); style.textContent = faces; el.prepend(style); }
     const [, , w, h] = el.getAttribute('viewBox').split(/\s+/).map(Number);
     return { svg: el, w, h, deep: 0 };
   } finally { document.getElementById(name)?.remove(); document.getElementById('d' + name)?.remove(); }
