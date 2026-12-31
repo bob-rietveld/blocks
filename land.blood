@@ -1,0 +1,163 @@
+/// Puts what Claude answered in a page, so that it fits what is there: works join the list of the page,
+/// blocks that didn't change stay themselves, and new R code runs once the answer is kept.
+namespace blocks
+
+/// A page with an answer that is about to go in at the caret or in place of the selection.
+pub struct Landing {
+    pub base: Snap
+    pub more: Vec<Block>
+    /// The blocks of the page that stay beside it.
+    pub rest: Vec<Block> = []
+    /// What the answer wants to keep but isn't there.
+    pub lost: Vec<str> = []
+}
+
+/// Each work in BibTeX with its key, as it is written.
+pub fn split_works(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let i = text.find_from("@", at) catch { _ => break }
+        let open = text.find_from("{", i) catch { _ => break }
+        let end = close_of(text, open)
+        if end == 0 { break }
+        let comma = text.find_from(",", open) catch { _ => end - 1 }
+        let raw = text[i..end].clone()
+        if comma < end { out.push((text[(open + 1)..comma].trim().clone(), move raw)) }
+        at = end
+    }
+    out
+}
+
+/// The code in an answer, without the fence it may have come in.
+pub fn unfenced(answer: str) -> str {
+    let t = answer.trim()
+    if !t.starts_with("```") { return if answer.ends_with("\n") { answer[0..(answer.len() - 1)].clone() } else { answer.clone() } }
+    let lines = t.lines()
+    let end = lines.len()
+    if end > 1 && lines[end - 1].trim().starts_with("```") { end -= 1 }
+    std.text.join(lines.slice(1, std.num.max(end, 1)), "\n")
+}
+
+pub fn Snap.range(s: Snap) -> (Pos, Pos) { if s.caret.before(s.anchor) { (s.caret, s.anchor) } else { (s.anchor, s.caret) } }
+
+/// Whether the selection is part of one block of code.
+pub fn Snap.in_code(s: Snap) -> bool {
+    let (from, to) = s.range()
+    from != to && from.block == to.block && s.blocks[from.block].kind.is_code() && (from.at > 0 || to.at < s.blocks[from.block].text.len())
+}
+
+/// Whether all of one block of code is selected.
+pub fn Snap.whole_code(s: Snap) -> bool {
+    let (from, to) = s.range()
+    from != to && from.block == to.block && s.blocks[from.block].kind.is_code() && !s.in_code()
+}
+
+pub fn land(page: Snap, answer: str, below: bool) -> Landing {
+    let (from, to) = page.range()
+    let out = Landing { base: page.clone(), more: [] }
+    let swaps = from != to && !below
+    for i in 0..page.blocks.len() { if !swaps || i < from.block || i > to.block { out.rest.push(page.blocks[i].clone()) } }
+    if swaps && page.in_code() {
+        out.more = [Block.new(page.blocks[from.block].kind, unfenced(answer))]
+        return out
+    }
+    let (new, lost) = read_script(answer, page.blocks)
+    out.lost = move lost
+    // The page has its title already.
+    if new.len() > 1 && new[0].kind is .H1 && new[0].text.trim() == page.blocks[0].text.trim() { new = new.slice(1, new.len()) }
+    if swaps {
+        let old: Vec<Block> = []
+        for i in from.block..=to.block {
+            // A block that stays in part keeps its own place.
+            if (i == from.block && from.at > 0) || (i == to.block && to.at < page.blocks[i].text.len()) { continue }
+            old.push(page.blocks[i].clone())
+        }
+        carry_over(mut new, old)
+        if page.whole_code() {
+            // The answer has a fence of its own, so it takes the place of the block and not of its text.
+            let was = page.blocks[from.block].clone()
+            for b in mut new { b.depth += was.depth; if b.col is .None { b.col = was.col.clone() } }
+            out.base.blocks[from.block] = Block { depth: was.depth, col: was.col.clone() }
+            out.base.caret = Pos { block: from.block, at: 0 }
+            out.base.anchor = out.base.caret
+            // Claude may leave out the fence.
+            if new.len() == 1 && new[0].kind is .Text && was.kind is .R && !answer.contains("```") && (answer.contains("<-") || answer.contains("(")) { new = [Block { kind: .R, text: unfenced(answer), id: was.id.clone(), attrs: was.attrs.clone(), depth: was.depth, col: was.col.clone() }] }
+        }
+    }
+    let list: Option<u64> = .None
+    let listed = false
+    for i in 0..page.blocks.len() {
+        if !(page.blocks[i].kind is .Refs) { continue }
+        if swaps && i >= from.block && i <= to.block { listed = true } else if list is .None { list = .Some(i) }
+    }
+    if listed { out.more = move new; return out }
+    let works = ""
+    let more: Vec<Block> = []
+    for b in new { if b.kind is .Refs && b.depth == 0 && b.col is .None { works.push(b.text); works.push("\n\n") } else { more.push(b.clone()) } }
+    if works.trim().is_empty() || (more.is_empty() && list is .None) { out.more = move new; return out }
+    if list is .Some(i) {
+        let have: Set<str> = Set.new()
+        for (key, _) in split_works(page.blocks[i].text) { let _ = have.insert(key.clone()) }
+        let text = page.blocks[i].text.trim().clone()
+        for (key, raw) in split_works(works) { if have.insert(key.clone()) { text.push(if text.is_empty() { "" } else { "\n\n" }); text.push(raw) } }
+        let b = Block.new(.Refs, text)
+        b.id = page.blocks[i].id.clone()
+        b.attrs = page.blocks[i].attrs.clone()
+        b.depth = page.blocks[i].depth
+        b.col = page.blocks[i].col.clone()
+        out.base.blocks[i] = move b
+    } else { out.base.blocks.push(Block.new(.Refs, works.trim())) }
+    out.more = move more
+    out
+}
+
+/// What is wrong with an answer, in words for Claude.
+pub fn wrong_with(page: Snap, answer: str, below: bool, data: [str]) -> Vec<str> {
+    let l = land(page, answer, below)
+    if page.in_code() && !below {
+        let (from, to) = page.range()
+        if !(page.blocks[from.block].kind is .R) { return [] }
+        let was = page.blocks[from.block].text.clone()
+        let whole = [Block.new(.R, "${was[0..from.at]}${l.more[0].text}${was[to.at..was.len()]}")]
+        let out = problems(whole, l.rest, data)
+        still_named(page, whole, l.rest, mut out)
+        return out
+    }
+    // Works that joined the list count as written.
+    let new = [b.clone() for b in l.more]
+    let (all, _) = read_script(answer, page.blocks)
+    for b in all { if b.kind is .Refs { let there = false; for m in new { if m.kind is .Refs { there = true } }; if !there { new.push(b.clone()) } } }
+    let out = problems(new, l.rest, data)
+    for id in l.lost { out.push("There is no block $id on the page to keep.") }
+    if !below { still_named(page, l.more, l.rest, mut out) }
+    out
+}
+
+/// Finds labels that went away while the rest of the page still refers to them.
+priv fn still_named(page: Snap, new: [Block], rest: [Block], mut out: Vec<str>) {
+    let (from, to) = page.range()
+    if from == to { return }
+    let old: Vec<Block> = [page.blocks[i].clone() for i in from.block..=to.block]
+    let now = labels_of(new)
+    for n in labels_of(rest) { now.push(n.clone()) }
+    for name in labels_of(old) {
+        if now.contains(name) { continue }
+        for b in rest { for x in b.extras {
+            let t = thing_of(x)
+            let say = "The rest of the page refers to @$name, so keep that label."
+            if t.kind == "crossref" && t.text == name && !out.contains(say) { out.push(move say) }
+        } }
+    }
+}
+
+pub fn State.data_names(s: State) -> Vec<str> { [f.name.clone() for f in s.data.list.shown()] }
+
+/// Runs the R code between two blocks that has no result of its own yet.
+pub fn State.run_new(mut s: State, from: u64, to: u64, mut cmds: ui.Cmds<Msg>) {
+    for i in from..=std.num.min(to, s.ed.blocks.len() - 1) {
+        let b = s.ed.blocks[i]
+        let done = if b.gave is .Some(g) { g.code == b.text } else { false }
+        if b.kind is .R && !done { s.run_block(i, mut cmds) }
+    }
+}

@@ -157,7 +157,7 @@ pub fn State.take_notice(mut s: State, move n: Notice, mut cmds: ui.Cmds<Msg>) n
             s.shelf.at = 0
             s.shelf.why = move why
         }
-        .Docs { list, folders, design } => { s.take_house(design); s.sync.docs = move list; s.take_folders(folders); s.sync.docs_say = if s.sync.docs.is_empty() { "There are no documents in Substance yet." } else { "" } }
+        .Docs { list, folders, design, wishes } => { s.take_house(design, wishes); s.sync.docs = move list; s.take_folders(folders); s.sync.docs_say = if s.sync.docs.is_empty() { "There are no documents in Substance yet." } else { "" } }
         .Listed { file, doc, deed, id } => s.take_deed(file, doc, deed, .Some(move id), "")
         .Unlisted { file, doc, deed, why, old } => { if old { s.data.old = true; return }; s.take_deed(file, doc, deed, .None, why) }
         .Address { file, key, url } => s.take_address(file, key, url)

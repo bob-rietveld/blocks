@@ -31,10 +31,10 @@ priv fn turn(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, calls: std.syn
     let jobs = std.mem.replace(mut s.jobs, [])
     for job in jobs {
         match job {
-            .Ask { run, text } => {
+            .Ask { run, text, deep } => {
                 if access() is .Some(found) {
                     let (url, key) = found
-                    let _ = calls.send(Call { run, text: text.clone(), url: url.clone(), key: key.clone() })
+                    let _ = calls.send(Call { run, text: text.clone(), url: url.clone(), key: key.clone(), deep })
                 } else { s.hear(.NeedKey { run, why: "" }, mut cmds) }
             }
             .Peek => { if s.next_peek(true) is .Some(p) { let _ = peeks.send(Peek { title: p.title.clone(), article: p.article.clone(), front: true }) } }

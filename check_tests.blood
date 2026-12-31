@@ -1,0 +1,92 @@
+/// What is found in Claude's answers, and how they go in a page.
+namespace blocks.check_tests
+
+priv fn wrong(text: str) -> Vec<str> { blocks.problems(blocks.from_script(text, []), blocks.from_script("```bibtex\n@book{lee2019, title = {T}}\n```\n\n```r\n#| label: fig-old\n#| fig-cap: Old\nplot(1)\n```", []), ["penguins"]) }
+
+test "a good answer has nothing wrong" {
+    assert wrong("See @fig-new and [@lee2019, p. 3; @smith2020].^[As @lee2019 and [@lee2019] say.]\n\n```control\nname: least\nlabel: Least (g)\nkind: slider\nmin: 0\nmax: 100\nstep: 10\nvalue: 50\n```\n\n```r\nlibrary(ggplot2) # it's (fine\nd <- dataset(\"penguins\") |> dplyr::filter(mass >= least)\nggplot(d, aes(x = mass)) + geom_histogram(binwidth = 10)\nr\"(a \")\"\n```\n\n```caption\nlabel: fig-new\nMass\n```\n\n$$$$\n\\frac{a}{b} \\{ \\label{eq-a}\n$$$$\n\nBy @eq-a.\n\n```mermaid\nflowchart LR\n  a --> b\n```\n\n````quarto-dashboard\n---\ntitle: T\nformat: dashboard\n---\n````\n\n```bibtex\n@article{smith2020, title = {A}}\n```").is_empty()
+}
+
+priv fn finds(text: str, words: str) {
+    let all = wrong(text)
+    if all.len() != 1 || !all[0].contains(words) { dbg((text.clone(), all.clone())) }
+    assert all.len() == 1
+    assert all[0].contains(words)
+}
+
+test "each mistake is found" {
+    finds("See [@nobody2020].", "@nobody2020 is cited")
+    finds("See @fig-none.", "@fig-none refers")
+    finds("```r\nplot(1)\n```\n\n```caption\nlabel: fig-old\nWords\n```", "already used")
+    finds("Text\n\n```caption\nlabel: fig-new\nWords\n```", "directly under")
+    finds("```r\nx <- dataset(\"sales\")\n```", "It has: penguins")
+    finds("```r\nplot((1)\n```", "isn't closed")
+    finds("```r\nplot(1))\n```", "too many")
+    finds("```r\nx <- \"a\n```", "string")
+    finds("```r\ninstall.packages(\"gt\")\n```", "install.packages")
+    finds("```control\nname: a b\nkind: switch\nvalue: TRUE\n```", "can use for a variable")
+    finds("```control\nname: a\nkind: choice\noptions: x\nvalue: x\n```", "two or more")
+    finds("```control\nname: a\nkind: slider\nmin: 5\nmax: 1\nstep: 1\nvalue: 2\n```", "min below its max")
+    finds("```control\nname: a\nkind: switch\nvalue: TRUE\n```\n\n```r\na <- FALSE\na\n```", "The R code sets a")
+    finds("$$$$\n\\frac{a}{b\n$$$$", "braces")
+    finds("```mermaid\na --> b\n```", "Mermaid")
+    finds("````quarto-dashboard\n# One\n````", "format: dashboard")
+    finds("```bibtex\nSmith 2020\n```", "can't be read")
+    finds("![x](images/no.png)", "no picture")
+}
+
+priv fn page(text: str, from: (u64, u64), to: (u64, u64)) -> blocks.Snap {
+    let all: Vec<blocks.Block> = [blocks.Block.new(.Title, "Page")]
+    for b in blocks.from_script(text, []) { all.push(b.clone()) }
+    for i in 0..all.len() { all[i].id = "b$i" }
+    blocks.Snap { blocks: move all, anchor: blocks.Pos { block: from.0, at: from.1 }, caret: blocks.Pos { block: to.0, at: to.1 } }
+}
+
+test "new works join the list of the page" {
+    let p = page("One\n\n```bibtex\n@book{a, title = {A}}\n```", (1, 3), (1, 3))
+    let l = blocks.land(p, "As [@b] says.\n\n```bibtex\n@book{a, title = {Other}}\n\n@book{b, title = {B, {C}}}\n```", true)
+    assert l.more.len() == 1
+    assert l.base.blocks[2].text == "@book{a, title = {A}}\n\n@book{b, title = {B, {C}}}"
+    assert l.base.blocks[2].id == "b2"
+    assert blocks.wrong_with(p, "As [@b] says.\n\n```bibtex\n@book{b, title = {B}}\n```", true, []).is_empty()
+    let bare = blocks.land(page("One", (1, 3), (1, 3)), "As [@b] says.\n\n```bibtex\n@book{b, title = {B}}\n```", true)
+    assert bare.base.blocks.len() == 3 && bare.base.blocks[2].kind is .Refs
+}
+
+test "what is rewritten keeps its place" {
+    let p = page("One\n\n```r\n1\n```\n\nThree\n\nSee @fig-x.\n\n```r\n#| label: fig-x\n#| fig-cap: X\nplot(1)\n```", (1, 0), (3, 5))
+    let l = blocks.land(p, "One, better\n\n```r\n1\n```\n\nThree", false)
+    assert [b.id.clone() for b in l.more] == ["b1", "b2", "b3"]
+    assert l.rest.len() == 3
+    let q = page("See @fig-x.\n\n```r\n#| label: fig-x\n#| fig-cap: X\nplot(1)\n```", (2, 0), (2, 37))
+    assert blocks.wrong_with(q, "```r\nplot(2)\n```", false, []) == ["The rest of the page refers to @fig-x, so keep that label."]
+}
+
+test "code that is selected stays code" {
+    let p = page("```r\nx <- 1 * 2\ny_a_b <- 2\n```", (1, 0), (1, 10))
+    let l = blocks.land(p, "```r\nx <- 3 * 4 * 5\n```", false)
+    assert l.more.len() == 1 && l.more[0].kind is .R && l.more[0].text == "x <- 3 * 4 * 5"
+    assert blocks.land(p, "x <- 3 * 4 * 5\n", false).more[0].text == "x <- 3 * 4 * 5"
+    assert blocks.wrong_with(p, "x <- (3", false, []).len() == 1
+}
+
+test "a design is only taken when it is one" {
+    assert blocks.design_in("null").is_none()
+    assert blocks.design_in("{\"preset\":\"clay\",\"chartFont\":\"sans\"}") is .Some(d) && d.name() == "Terracotta" && d.colors.accent == "#B5502B"
+    assert blocks.design_in("{\"preset\":\"clay\",\"colors\":{\"accent\":\"red\\\"; quit()\"}}") is .Some(d) && d.colors.accent == "#B5502B"
+    let code = blocks.plain_design("graphite").r_code()
+    assert !code.contains("@accent@") && !code.contains("@grid@") && code.contains("\"#3366CC\"")
+}
+
+test "a request about a block of code takes the place of that block" {
+    let p = page("One\n\n```r\nplot(1)\n```\n\nThree", (2, 0), (2, 7))
+    assert p.whole_code()
+    let ed = blocks.Editor.empty()
+    let l = blocks.land(p, "```r\nplot(2)\n```\n\nIt shows two.", false)
+    let _ = ed.show_answer(l.base, l.more, false)
+    assert [b.text.clone() for b in ed.blocks] == ["Page", "One", "plot(2)", "It shows two.", "Three"]
+    assert ed.blocks[2].kind is .R && ed.blocks[2].id == "b2"
+    let bare = blocks.land(p, "plot(3)", false)
+    let _ = ed.show_answer(bare.base, bare.more, false)
+    assert ed.blocks[2].kind is .R && ed.blocks[2].text == "plot(3)"
+}

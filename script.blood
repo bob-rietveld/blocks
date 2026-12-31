@@ -635,7 +635,7 @@ priv fn alike(a: str, b: str) -> bool {
     let (head, tail): (u64, u64) = (0, 0)
     while head < most && a.byte(head) == b.byte(head) { head += 1 }
     while tail < most - head && a.byte(a.len() - 1 - tail) == b.byte(b.len() - 1 - tail) { tail += 1 }
-    (head + tail) * 3 >= std.num.max(a.len(), b.len())
+    (head + tail) * 2 >= most
 }
 
 /// Lets blocks that didn't change be the ones they were: with their colours, their results and their place in

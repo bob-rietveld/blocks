@@ -39,6 +39,8 @@ pub struct Front {
     /// The design of plots that was chosen here, and the one this person has in Substance, as JSON.
     pub look: str = ""
     pub house: str = ""
+    /// How this person wants Claude to write, from their settings in Substance.
+    pub wishes: str = ""
     pub over: Over = .None
     /// What is typed in the search, or to find on the page, and the row or place that was chosen.
     pub text: str = ""
@@ -55,14 +57,16 @@ pub struct Front {
     pub peeked: str = ""
 }
 
-pub fn Front.of(p: Prefs) -> Front { Front { shades: shades_of(p.shades), narrow: p.narrow, voice: p.voice, aloud: !p.silent, look: p.look.clone(), house: p.house.clone() } }
+pub fn Front.of(p: Prefs) -> Front { Front { shades: shades_of(p.shades), narrow: p.narrow, voice: p.voice, aloud: !p.silent, look: p.look.clone(), house: p.house.clone(), wishes: p.wishes.clone() } }
 
-pub fn Front.prefs(f: Front, dev: bool) -> Prefs { Prefs { dev, shades: f.shades.name(), narrow: f.narrow, voice: f.voice, silent: !f.aloud, look: f.look.clone(), house: f.house.clone() } }
+pub fn Front.prefs(f: Front, dev: bool) -> Prefs { Prefs { dev, shades: f.shades.name(), narrow: f.narrow, voice: f.voice, silent: !f.aloud, look: f.look.clone(), house: f.house.clone(), wishes: f.wishes.clone() } }
 
-/// Notes the design that this person's documents have in Substance.
-pub fn State.take_house(mut s: State, design: str) needs { std.sys.Fs } {
-    if design.is_empty() || design == s.front.house { return }
-    s.front.house = design.clone()
+/// Notes the design that this person's documents have in Substance, and how they want Claude to write.
+pub fn State.take_house(mut s: State, design: str, wishes: Option<str>) needs { std.sys.Fs } {
+    let was = (s.front.house.clone(), s.front.wishes.clone())
+    if !design.is_empty() { s.front.house = design.clone() }
+    if wishes is .Some(w) { s.front.wishes = w.clone() }
+    if was.0 == s.front.house && was.1 == s.front.wishes { return }
     let _ = write_prefs(s.dir, s.front.prefs(s.set.dev))
 }
 

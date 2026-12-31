@@ -666,11 +666,11 @@ priv fn draw_ai(s: State, l: Layout, mut v: ui.View<Msg>, h: f32) needs { Paint 
                 v.row("busy", ui.Box { h: .Fixed(40.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
                     v.system_symbol("i", "sparkles", 20.0, 14.0, 1, .Color { color: magenta() })
                     let st = v.style(ui.Style { font: ui.Font.sized(14.0, SANS), color: .Some(soft()) })
-                    v.text("n", if s.ai.answer.is_empty() { "Claude is thinking…" } else { "Claude is writing…" }, st)
+                    v.text("n", if !s.ai.first.is_empty() { "Claude is putting something right…" } else if s.ai.answer.is_empty() { "Claude is thinking…" } else { "Claude is writing…" }, st)
                 }
             } else {
                 let field = v.style(ui.Style { overlay: true, blocks_input: false, font: ui.Font.sized(14.5, SANS), color: if s.ai.prompt.is_empty() { .None } else { .Some(ink()) }, caret_ink: .Some(ink()), pad: ui.Insets { left: 10.0, right: 10.0, top: 8.0, bottom: 8.0 }, bg: .Some(paper()), border_w: 0.0 })
-                let hint = if s.ai.phase is .Ready { "Tell Claude what to change" } else if s.ed.selecting() { "Ask Claude to change the selection" } else { "Ask Claude to write something" }
+                let hint = if s.ai.phase is .Ready { "Tell Claude what to change" } else if s.ed.selecting() { "Ask Claude to change the selection" } else if s.ed.blocks[s.ed.caret.block].kind.is_code() && !s.ed.blocks[s.ed.caret.block].text.is_empty() { "Ask Claude to change this block, or to add something" } else { "Ask Claude to write something" }
                 v.row("say", ui.Box { h: .Fixed(40.0), align: .Center }) { mut v =>
                     v.field("prompt", hint, s.ai.prompt, ui.FieldSpec { w: .Fixed(w - 10.0 - (if s.can_talk() { 38.0 } else { 0.0 })), h: .Fixed(40.0), style: field }) { move t => .Prompt { text: move t } }
                     v.on_key(.Enter, ui.Mods {}, .Send)

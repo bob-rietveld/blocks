@@ -363,7 +363,7 @@ pub enum Chore {
 pub enum Notice {
     /// Without `folders` when this Substance can't tell them yet.
     /// `design` is that of this person's documents.
-    Docs { list: Vec<Doc>, folders: Option<Vec<FarFolder>>, design: str }
+    Docs { list: Vec<Doc>, folders: Option<Vec<FarFolder>>, design: str, wishes: Option<str> }
     Shelved { deed: Deed, id: str }
     /// Substance won't do this, or can't yet.
     Unshelved { deed: Deed, why: str, old: bool }
@@ -440,6 +440,9 @@ pub fn read_design(json: str) -> str {
     if design_in(raw) is .Some(good) { std.json.encode(good) } else { "" }
 }
 
+/// How the person wants Claude to write. None when this Substance doesn't tell.
+priv fn read_wishes(json: str) -> Option<str> { std.json.Cursor.new(json).opt_str("aiInstructions") catch { _ => .None } }
+
 pub fn read_document(json: str) -> Option<Base> {
     try {
         let c = std.json.Cursor.new(json)
@@ -510,7 +513,7 @@ pub fn do_chore(mut login: Login, c: Chore, news: std.sync.Channel<Word>) -> Not
     if a.status != 200 { return .Failed { file: move file, why: said(a), offline: a.status == 0 } }
     let odd = "Substance gave an answer that Blocks can't read."
     match c {
-        .List => .Docs { list: read_docs(a.body), folders: read_folders(a.body), design: read_design(a.body) }
+        .List => .Docs { list: read_docs(a.body), folders: read_folders(a.body), design: read_design(a.body), wishes: read_wishes(a.body) }
         .Shelve { .. } => .Failed { file: move file, why: move odd, offline: false }
         .Data { .. } => .Failed { file: move file, why: move odd, offline: false }
         .DataFile { .. } => .Failed { file: move file, why: move odd, offline: false }

@@ -20,6 +20,7 @@ pub struct Prefs {
     /// The design of plots; see `design.blood`.
     pub look: str = ""
     pub house: str = ""
+    pub wishes: str = ""
 }
 
 /// Whether this is a stand-in on this Mac, for a test. Its sign-in stays out of the keychain.
