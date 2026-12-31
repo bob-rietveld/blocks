@@ -49,7 +49,7 @@ pub const HAND_TOOLS: str = r##"
 {"name":"look_at","description":"Shows you a plot, diagram or picture that is on the open page, to see whether it reads well.","input_schema":{"type":"object","properties":{"part":{"type":"integer","description":"Its part, as read_page numbered them"}},"required":["part"]},"eager_input_streaming":true},
 {"name":"set_design","description":"Chooses the design of plots and diagrams for pages that are only on this Mac. Leave out what stays. Documents of Substance have the design that is chosen there.","input_schema":{"type":"object","properties":{"colours":{"type":"string","enum":["teal","terracotta","blue"]},"letters":{"type":"string","enum":["serif","sans"]},"grid":{"type":"string","enum":["none","faint"]},"text":{"type":"string","enum":["small","medium","large"]},"as_in_substance":{"type":"boolean","description":"Follows the design of the person's publication again"}}},"eager_input_streaming":true},
 {"name":"substance","description":"Lists the person's documents in Substance, or opens one as a page that stays the same as the document.","input_schema":{"type":"object","properties":{"do":{"type":"string","enum":["list","open"]},"id":{"type":"string","description":"With open, an id that list gave"}},"required":["do"]},"eager_input_streaming":true},
-{"name":"show","description":"Shows or changes something in the app. preview: the window with the page as readers get it. publish: the panel to send the page to Substance and publish it, where the person presses the button. data: the data files of the page. documents: the list of documents in Substance. find: find words on the page. shortcuts: the keyboard shortcuts. settings: the settings. light and dark: how the app looks. side_bar: hides or shows the side bar. voice: the panel to turn on dictating and asking out loud. show_code and hide_code: whether the R code of the page shows, or only what it gives. export_web, export_markdown: a window to save the page as a file. print: prints it or saves it as a PDF, from the browser.","input_schema":{"type":"object","properties":{"what":{"type":"string","enum":["preview","publish","data","documents","find","shortcuts","settings","light","dark","side_bar","voice","show_code","hide_code","export_web","export_markdown","print"]}},"required":["what"]},"eager_input_streaming":true}"##
+{"name":"show","description":"Shows or changes something in the app. preview: the window with the page as readers get it. publish: the panel to send the page to Substance and publish it, where the person presses the button. data: the data files of the page. documents: the list of documents in Substance. find: find words on the page. shortcuts: the keyboard shortcuts. settings: the settings. light and dark: how the app looks. side_bar: hides or shows the side bar. voice: the panel to turn on dictating and asking out loud. updates: looks for a new version of Blocks and shows the settings, where the person restarts it. show_code and hide_code: whether the R code of the page shows, or only what it gives. export_web, export_markdown: a window to save the page as a file. print: prints it or saves it as a PDF, from the browser.","input_schema":{"type":"object","properties":{"what":{"type":"string","enum":["preview","publish","data","documents","find","shortcuts","settings","light","dark","side_bar","voice","updates","show_code","hide_code","export_web","export_markdown","print"]}},"required":["what"]},"eager_input_streaming":true}"##
 
 /// What shows while a tool is used.
 pub fn doing_words(name: str) -> str {
@@ -714,6 +714,7 @@ priv fn State.show_thing(mut s: State, u: Use, mut cmds: ui.Cmds<Msg>) -> Given 
         "light" => .Front { press: .Shade { to: .Light } }
         "dark" => .Front { press: .Shade { to: .Dark } }
         "voice" => .Voice { press: .Open }
+        "updates" => { cmds.send(.SettingsOpen); .Update { press: .Look } }
         "side_bar" => .Front { press: .Side }
         "show_code" => .Code { show: true }
         "hide_code" => .Code { show: false }
@@ -723,7 +724,7 @@ priv fn State.show_thing(mut s: State, u: Use, mut cmds: ui.Cmds<Msg>) -> Given 
         _ => return no(u.id, "There is no such thing to show.")
     }
     cmds.send(move msg)
-    yes(u.id, match what { "publish" => "The panel is open. The person takes it from there.", "export_web" | "export_markdown" => "A window opens in which the person chooses where the file goes.", "print" => "The browser opens with its print window.", "voice" => "The panel is open. The person turns it on there.", _ => "Done." })
+    yes(u.id, match what { "publish" => "The panel is open. The person takes it from there.", "export_web" | "export_markdown" => "A window opens in which the person chooses where the file goes.", "print" => "The browser opens with its print window.", "voice" => "The panel is open. The person turns it on there.", "updates" => "Blocks is looking. The settings are open and show what it finds, under Updates.", _ => "Done." })
 }
 
 /// Whether a tool works on the page that is open.

@@ -877,6 +877,8 @@ priv fn draw_side(s: State, mut v: ui.View<Msg>) needs { Paint } {
             let said = v.style(ui.Style { font: ui.Font.sized(11.0, SANS), color: .Some(soft()), pad: ui.Insets { left: 14.0, right: 10.0, bottom: 8.0 } })
             v.text("why", s.shelf.why, said)
         }
+        if s.update.step is .Ready { side_row(mut v, "update", 0, "arrow.down.circle", "Restart to update", s.update.version, false, plain, .Update { press: .Restart }) }
+        else if s.update.step is .ByHand { side_row(mut v, "update", 0, "arrow.down.circle", "New version", s.update.version, false, plain, .Update { press: .Page }) }
         side_row(mut v, "settings", 0, "gearshape", "Settings", "⌘,", s.set.open, plain, .SettingsOpen)
     }
 }
@@ -960,7 +962,7 @@ priv fn draw_side_menu(s: State, mut v: ui.View<Msg>, vh: f32) needs { Paint } {
 /// What the whole app is set to, over the row at the bottom left.
 priv fn draw_settings(s: State, mut v: ui.View<Msg>, vh: f32) needs { Paint } {
     if !s.set.open { return }
-    let h: f32 = if s.set.design { 12.0 + 12.0 * ROW + 4.0 * 25.0 + 38.0 } else { 12.0 + 10.0 * ROW + 5.0 * 25.0 + 2.0 * 34.0 + (if s.set.say.is_empty() { 0.0 } else { 38.0 }) }
+    let h: f32 = if s.set.design { 12.0 + 12.0 * ROW + 4.0 * 25.0 + 38.0 } else { 12.0 + 12.0 * ROW + 6.0 * 25.0 + 2.0 * 34.0 + (if s.set.say.is_empty() { 0.0 } else { 38.0 }) + (if s.update.step is .ByHand { 38.0 } else { 0.0 }) }
     let clear = v.style(ui.Style { overlay: true, blocks_input: true })
     v.stack("setveil", ui.Box { w: .Fill, h: .Fill, style: clear }) { mut _v => {} }
     v.on_click(.SettingsClose)
@@ -1013,6 +1015,11 @@ priv fn draw_settings(s: State, mut v: ui.View<Msg>, vh: f32) needs { Paint } {
             row(mut v, 3, if s.set.dev { "circle" } else { "checkmark.circle.fill" }, "Substance", "The real one", false, if s.set.dev { soft() } else { accent() }, .Server { dev: false })
             row(mut v, 4, if s.set.dev { "checkmark.circle.fill" } else { "circle" }, "Dev server", "For trying new things", false, if s.set.dev { accent() } else { soft() }, .Server { dev: true })
             v.col("about", ui.Box { h: .Fixed(34.0) }) { mut v => v.text("t", "All your pages stay in the list. Each one is only sent to the server it belongs to.", small) }
+            v.col("h6", ui.Box { h: .Fixed(25.0), style: lead }) { mut v => v.text("t", "Updates", head) }
+            row(mut v, 10, if s.front.fresh { "checkmark.circle.fill" } else { "circle" }, "Update by itself", "", false, if s.front.fresh { accent() } else { soft() }, .Update { press: .Turn })
+            let (label, hint, press) = s.update.row()
+            row(mut v, 11, "arrow.down.circle", label, hint, false, soft(), .Update { press })
+            if s.update.step is .ByHand { v.col("why", ui.Box { h: .Fixed(38.0) }) { mut v => v.text("t", s.update.why, small) } }
             if !s.set.say.is_empty() { v.col("say", ui.Box { h: .Fixed(38.0) }) { mut v => v.text("t", s.set.say, small) } }
             v.space()
             v.text("version", "Blocks $VERSION", small)

@@ -72,4 +72,11 @@ Blocks is the companion of Substance on the Mac: write in blocks, run R, and pub
 
 ## Settings
 
-At the bottom left, or Cmd+,: the Claude key, speaking, the connection with Substance, light or dark, the design of plots and diagrams, and which server is used. The dev server is for trying new things.
+At the bottom left, or Cmd+,: the Claude key, speaking, the connection with Substance, light or dark, the design of plots and diagrams, which server is used, and updates. The dev server is for trying new things.
+
+## Updates
+
+- Blocks looks for a new version when it starts and every six hours, downloads it, and puts it in place when the person quits. **Restart to update** at the bottom left, or in **Settings**, does that at once. Pages stay as they are.
+- **Settings**, "Update by itself" turns that off. "Check for updates" there looks now, and then "Restart to update" puts it in place.
+- "New version" at the bottom left means that Blocks can't change itself where it is. Move it to Applications, or press it to download the new version.
+- "Built on this Mac" in the settings means a copy without a certificate, which doesn't update.
