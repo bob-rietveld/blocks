@@ -164,13 +164,40 @@ pub fn DataList.next_key(l: DataList) -> u64 {
 
 /// A file that came to this Mac.
 @derive(Eq, Show)
-pub struct Copy { pub file: str, pub format: str, pub size: u64, pub sha: str, pub url: str }
+pub struct Copy { pub file: str, pub format: str, pub size: u64, pub sha: str, pub url: str
+    /// The names of its columns, when its first line tells them.
+    pub heads: Vec<str> = []
+}
+
+/// The names in the first line of a CSV or TSV file, so that they are known before R has read it.
+pub fn heads_in(start: str) -> Vec<str> {
+    let line = start.replace("\r", "\n").split("\n")[0].clone()
+    if line.starts_with("\u{feff}") { line = line[3..line.len()].clone() }
+    let sep: u8 = ','
+    let most: u64 = 0
+    let seps: Vec<u8> = [',', ';', '\t', '|']
+    for c in seps { let n: u64 = 0; for i in 0..line.len() { if line.byte(i) == c { n += 1 } }; if n > most { most = n; sep = c } }
+    let out: Vec<str> = []
+    let word: Vec<u8> = []
+    let quoted = false
+    for i in 0..=line.len() {
+        if i == line.len() || (line.byte(i) == sep && !quoted) {
+            out.push((std.text.from_utf8(word) catch { _ => "" }).trim().clone())
+            word = []
+            continue
+        }
+        if line.byte(i) == '"' { quoted = !quoted } else { word.push(line.byte(i)) }
+    }
+    if out.len() == 1 && out[0].is_empty() { [] } else { out }
+}
+
+priv fn unread(heads: [str]) -> Vec<Column> { [Column { name: h.clone(), kind: "" } for h in heads] }
 
 /// Adds a file, and answers its number. One that is there already isn't added twice.
 pub fn DataList.add(mut l: DataList, c: Copy) -> u64 {
     for f in mut l.files { if !f.gone && f.sha == c.sha { f.have = c.sha.clone(); f.weight = c.size; return f.key } }
     let key = l.next_key()
-    l.files.push(DataFile { key, name: data_name(c.file, l.names(0)), file: c.file.clone(), format: c.format.clone(), size: c.size, sha: c.sha.clone(), url: c.url.clone(), have: c.sha.clone(), weight: c.size })
+    l.files.push(DataFile { key, name: data_name(c.file, l.names(0)), file: c.file.clone(), format: c.format.clone(), size: c.size, sha: c.sha.clone(), columns: unread(c.heads), url: c.url.clone(), have: c.sha.clone(), weight: c.size })
     key
 }
 
@@ -179,7 +206,7 @@ pub fn DataList.replace(mut l: DataList, key: u64, c: Copy) {
     let .Some(i) = l.find(key) else { return }
     let old = l.files[i].clone()
     if old.sha == c.sha { l.files[i].have = c.sha.clone(); l.files[i].weight = c.size; return }
-    l.files[i] = DataFile { key, name: old.name.clone(), file: c.file.clone(), format: c.format.clone(), size: c.size, sha: c.sha.clone(), url: c.url.clone(), have: c.sha.clone(), weight: c.size, heir: if old.id.is_empty() { old.heir.clone() } else { old.id.clone() } }
+    l.files[i] = DataFile { key, name: old.name.clone(), file: c.file.clone(), format: c.format.clone(), size: c.size, sha: c.sha.clone(), columns: unread(c.heads), url: c.url.clone(), have: c.sha.clone(), weight: c.size, heir: if old.id.is_empty() { old.heir.clone() } else { old.id.clone() } }
 }
 
 /// Takes one away. Substance has to hear of one that it has.

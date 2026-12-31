@@ -65,6 +65,10 @@ pub enum Msg {
     /// The menu at the bottom left.
     SettingsOpen
     SettingsClose
+    /// Shows the design of plots in the settings, or goes back.
+    SettingsDesign { on: bool }
+    /// Chooses one thing about it.
+    Design { part: str, to: str }
     Server { dev: bool }
     /// Shows or hides the R code of this page.
     Code { show: bool }
@@ -117,6 +121,11 @@ pub struct Ai {
     /// Claude's answer so far, in Markdown.
     pub answer: str = ""
     pub asked: str = ""
+    /// The request in the person's own words rather than one from the menu.
+    pub own: bool = false
+    /// An answer that something is wrong with, and what, while Claude mends it.
+    pub first: str = ""
+    pub wrong: Vec<str> = []
     pub run: u64 = 0
     pub from: Pos = Pos {}
     pub to: Pos = Pos {}
@@ -167,6 +176,8 @@ pub struct State {
     pub r_doing: str = ""
     /// The page and the code that R was last told to get ready for.
     pub r_warm: Option<(str, str)> = .None
+    /// Whether R is on this Mac, so that using it downloads nothing.
+    pub r_there: bool = false
     pub r_next: u64 = 1
     /// The number of the run that R has.
     pub r_sent: u64 = 0
@@ -303,7 +314,9 @@ pub fn State.items(s: State) -> Vec<Item> {
 pub fn State.offered(s: State) -> Vec<Offer> {
     if !(s.ai.phase is .Asking) { return [] }
     let picked = s.ed.selecting()
-    [o.clone() for o in offers() if o.on_selection == picked && matches(o.label, s.ai.prompt)]
+    let b = s.ed.blocks[s.ed.caret.block]
+    let failed = if b.gave is .Some(g) { b.kind is .R && (g.text.starts_with("! Error") || g.text.contains("\n! Error")) } else { false }
+    [o.clone() for o in offers() if o.on_selection == picked && (failed || !(o.task is .Mend)) && matches(o.label, s.ai.prompt)]
 }
 
 /// Whether the block shows something else than its text while the caret is elsewhere.
@@ -318,7 +331,8 @@ pub fn State.layout(mut s: State) needs { Ruler } {
     }
     if s.laid == s.ed.rev + 1 && s.lay.page_w == s.page_w { return }
     s.show_hidden(at)
-    s.wishes = dress(mut s.ed.blocks, at, s.draw.made, s.quiet())
+    let look = s.design().diagram_look()
+    s.wishes = dress(mut s.ed.blocks, at, s.draw.made, s.quiet(), look)
     let old = std.mem.replace(mut s.lay, Layout {})
     s.lay = Layout.after(s.ed.blocks, s.page_w, old.under)
     s.laid = s.ed.rev + 1
@@ -465,11 +479,14 @@ pub fn State.add_page_of(mut s: State, move blocks: Vec<Block>) needs { std.sys.
 }
 
 /// Moves the page to the Trash and opens the one next to it.
-pub fn State.drop_page(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+pub fn State.drop_page(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     s.save()
     s.remember()
     let cmd = std.sys.command("/usr/bin/trash")
     cmd.args = ["${s.dir}/${s.pages[s.open].file}"]
+    // Tests have a folder of their own for this.
+    let bin = std.os.env("BLOCKS_TEST_TRASH") catch { _ => "" }
+    if !bin.is_empty() { cmd = std.sys.command("/bin/mv"); cmd.args = ["${s.dir}/${s.pages[s.open].file}", move bin] }
     let _done = std.sys.Process.run(cmd) catch { _ => { s.note = "Couldn't delete"; s.front.gone = .None; return } }
     std.sys.Fs.remove("${s.dir}/substance/${s.pages[s.open].file}") catch { _ => {} }
     s.shelf.tree.forget(s.pages[s.open].file)
@@ -504,7 +521,7 @@ priv fn State.act(mut s: State, act: Act, mut cmds: ui.Cmds<Msg>) needs { Ruler 
             }
         }
         .Ask => s.open_ai()
-        .Do(task) => { s.open_ai(); for o in offers() { if o.task == task { s.ask(o.words, o.below, mut cmds) } } }
+        .Do(task) => { s.open_ai(); for o in offers() { if o.task == task { s.ask(o.words, o.below, false, mut cmds) } } }
         .Copy => s.ed.duplicate()
         .Remove => s.ed.remove_blocks()
         .Table => s.ed.add_table()
@@ -541,7 +558,7 @@ pub fn State.open_ai(mut s: State) {
     s.ai = Ai { phase: .Asking, base: .Some(s.ed.snap()), run: s.ai.run }
 }
 
-pub fn prompt_id() -> ui.Id { ui.key("root").child("main").child("ai").child("top").child("prompt") }
+pub fn prompt_id() -> ui.Id { ui.key("root").child("main").child("ai").child("top").child("say").child("prompt") }
 pub fn secret_id() -> ui.Id { ui.key("root").child("keys").child("panel").child("secret") }
 
 priv fn State.ai_shown(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Ruler } {
@@ -550,10 +567,22 @@ priv fn State.ai_shown(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Ruler } {
 }
 
 /// Sends a request to Claude about the page as it was when the panel opened.
-priv fn State.ask(mut s: State, words: str, below: bool, mut cmds: ui.Cmds<Msg>) {
-    let .Some(base) = s.ai.base else { return }
+priv fn State.ask(mut s: State, words: str, below: bool, own: bool, mut cmds: ui.Cmds<Msg>) {
+    let .Some(base) = s.ai.base.clone() else { return }
+    let below = below
     if s.ai.phase is .Ready { s.ai.asked = follow_up(words, s.ai.asked, s.ai.answer) }
     else {
+        // In a block of code a request is about that block, unless something else is selected.
+        let at = base.caret.block
+        let whole = base.caret == base.anchor && (own || !below) && base.blocks[at].kind.is_code() && !(base.blocks[at].kind is .Refs) && !base.blocks[at].text.trim().is_empty()
+        if whole {
+            let marked = base.clone()
+            marked.anchor = Pos { block: at, at: 0 }
+            marked.caret = Pos { block: at, at: marked.blocks[at].text.len() }
+            base = move marked
+            s.ai.base = .Some(base.clone())
+            below = false
+        }
         let from = if base.caret.before(base.anchor) { base.caret } else { base.anchor }
         let to = if base.caret.before(base.anchor) { base.anchor } else { base.caret }
         let before: Vec<Block> = [base.blocks[i].clone() for i in 0..from.block]
@@ -561,15 +590,20 @@ priv fn State.ask(mut s: State, words: str, below: bool, mut cmds: ui.Cmds<Msg>)
         let after: Vec<Block> = []
         if to.at < base.blocks[to.block].text.len() { after.push(base.blocks[to.block].part(to.at, base.blocks[to.block].text.len())) }
         for i in (to.block + 1)..base.blocks.len() { after.push(base.blocks[i].clone()) }
-        s.ai.asked = question(words, to_md(filled(before)), if from == to { "" } else { to_md(s.ed.selected()) }, to_md(filled(after)))
+        let inside = if whole { WHOLE.clone() } else if !base.in_code() { "" } else if base.blocks[from.block].kind is .R { "R code" } else { "the source of a block, which isn't Markdown" }
+        let picked = if from == to { "" } else if whole || base.whole_code() { to_script([base.blocks[at].clone()], true) } else if inside.is_empty() { to_script(s.ed.selected(), true) } else { base.blocks[from.block].text[from.at..to.at].clone() }
+        s.ai.asked = question(words, to_script(filled(before), true), picked, to_script(filled(after), true), s.brief(base.blocks), inside)
         s.ai.below = below
     }
     s.ai.prompt = ""
+    s.ai.own = own
+    s.ai.first = ""
+    s.ai.wrong = []
     s.send_ask(mut cmds)
 }
 
 /// Sends a request in the person's own words.
-pub fn State.ask_words(mut s: State, words: str, mut cmds: ui.Cmds<Msg>) { s.ask(words, !s.ed.selecting(), mut cmds) }
+pub fn State.ask_words(mut s: State, words: str, mut cmds: ui.Cmds<Msg>) { s.ask(words, !s.ed.selecting(), true, mut cmds) }
 
 /// The blocks that hold something.
 priv fn filled(blocks: [Block]) -> Vec<Block> { [b.clone() for b in blocks if !b.text.is_empty() || b.kind.is_solid()] }
@@ -579,7 +613,7 @@ priv fn State.send_ask(mut s: State, mut cmds: ui.Cmds<Msg>) {
     s.ai.answer = ""
     s.ai.note = ""
     s.ai.phase = .Writing
-    s.jobs.push(.Ask { run: s.ai.run, text: s.ai.asked.clone() })
+    s.jobs.push(.Ask { run: s.ai.run, text: if s.ai.first.is_empty() { s.ai.asked.clone() } else { mend(s.ai.asked, s.ai.first, s.ai.wrong) }, deep: s.ai.own })
     cmds.send(.Listen)
 }
 
@@ -590,10 +624,23 @@ pub fn State.hear(mut s: State, move n: News, mut cmds: ui.Cmds<Msg>) {
         .Done { run, cut_off } => {
             if run != s.ai.run || !(s.ai.phase is .Writing) { return }
             if s.ai.answer.trim().is_empty() { s.fail("Claude had nothing to add."); return }
+            if cut_off { s.ai.phase = .Ready; s.ai.note = "The answer was too long and stops early."; return }
+            let wrong = if s.ai.base is .Some(base) { wrong_with(base, s.ai.answer, s.ai.below, s.data_names()) } else { [] }
+            if !wrong.is_empty() && s.ai.first.is_empty() {
+                // Claude gets one chance to mend it.
+                s.ai.first = s.ai.answer.clone()
+                s.ai.wrong = move wrong
+                s.send_ask(mut cmds)
+                return
+            }
+            if wrong.len() > s.ai.wrong.len() { s.ai.answer = s.ai.first.clone(); wrong = s.ai.wrong.clone() }
             s.ai.phase = .Ready
-            s.ai.note = if cut_off { "The answer was too long and stops early." } else { "" }
+            s.ai.note = if wrong.is_empty() { "" } else { "Look at this: ${wrong[0]}" }
         }
-        .Failed { run, why } => { if run == s.ai.run && s.ai.phase is .Writing { s.fail(why) } }
+        .Failed { run, why } => {
+            if run != s.ai.run || !(s.ai.phase is .Writing) { return }
+            if s.ai.first.is_empty() { s.fail(why) } else { s.first_again() }
+        }
         .NeedKey { run, why } => {
             if run != s.ai.run || !(s.ai.phase is .Writing) { return }
             s.key_open = true
@@ -609,6 +656,13 @@ pub fn State.hear(mut s: State, move n: News, mut cmds: ui.Cmds<Msg>) {
     }
 }
 
+/// Shows the answer that couldn't be mended, with what is wrong.
+priv fn State.first_again(mut s: State) {
+    s.ai.answer = s.ai.first.clone()
+    s.ai.phase = .Ready
+    s.ai.note = "Look at this: ${s.ai.wrong[0]}"
+}
+
 priv fn State.fail(mut s: State, why: str) {
     if s.ai.base is .Some(base) { s.ed.put_back(base.clone()) }
     s.ai.answer = ""
@@ -619,10 +673,11 @@ priv fn State.fail(mut s: State, why: str) {
 /// Shows the answer so far in the page.
 pub fn State.show_answer(mut s: State) needs { Ruler, std.sys.Fs } {
     let .Some(base) = s.ai.base else { return }
-    if s.ai.answer.is_empty() { return }
-    let new = from_md(s.ai.answer)
-    settle(mut new, s.dir)
-    let (from, to) = s.ed.show_answer(base, new, s.ai.below)
+    // What is there stays until all of a mended answer is in.
+    if s.ai.answer.is_empty() || (!s.ai.first.is_empty() && s.ai.phase is .Writing) { return }
+    let l = land(base, s.ai.answer, s.ai.below)
+    settle(mut l.more, s.dir)
+    let (from, to) = s.ed.show_answer(l.base, l.more, s.ai.below)
     s.ai.from = from
     s.ai.to = to
     s.reveal(150.0)
@@ -634,16 +689,18 @@ priv fn State.close_ai(mut s: State, keep: bool, mut cmds: ui.Cmds<Msg>) needs {
     if move base is .Some(b) {
         if keep { s.ed.keep_from(move b); s.ed.go(s.ai.to, false) } else if !(s.ai.phase is .Asking) { s.ed.put_back(move b) }
     }
+    let (from, to) = (s.ai.from.block, s.ai.to.block)
     s.ai = Ai { run: s.ai.run }
     cmds.focus(page_id())
     s.edited(mut cmds)
+    if keep { s.run_new(from, to, mut cmds) }
 }
 
 /// Stops Claude and keeps what is there to look at.
 priv fn State.stop_ai(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Ruler } {
     s.stops.push(s.ai.run)
     s.ai.run += 1
-    if s.ai.answer.trim().is_empty() { s.fail("Stopped.") } else { s.ai.phase = .Ready }
+    if !s.ai.first.is_empty() { s.first_again() } else if s.ai.answer.trim().is_empty() { s.fail("Stopped.") } else { s.ai.phase = .Ready }
     s.ai_shown(mut cmds)
 }
 
@@ -1088,7 +1145,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler
             cmds.after(std.time.millis(560), .Blink { turn })
         }
         .Listen => {
-            if s.ai.phase is .Writing || s.key_open || s.desk.busy() || s.sync.busy || s.sync.next.is_some() || !s.jobs.is_empty() || !s.runs.is_empty() || !s.asks.is_empty() || s.set.turn_to.is_some() || !s.data.jobs.is_empty() || s.data.doing.len() > 0 || s.help.busy || s.voice.busy() || s.draw.asked.len() > 0 { cmds.after(std.time.millis(40), .Listen) }
+            if s.ai.phase is .Writing || s.key_open || s.desk.busy() || s.sync.busy || s.sync.next.is_some() || !s.jobs.is_empty() || !s.runs.is_empty() || !s.asks.is_empty() || s.set.turn_to.is_some() || !s.data.jobs.is_empty() || s.data.doing.len() > 0 || s.draw.asked.len() > 0 || s.help.busy || s.voice.busy() { cmds.after(std.time.millis(40), .Listen) }
         }
         .Save(rev) => { if rev == s.ed.rev { s.save(); s.warm_r(true) } }
         .Pick(at) => {
@@ -1108,15 +1165,15 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler
             let offers = s.offered()
             let words = s.ai.prompt.trim().clone()
             if s.ai.phase is .Ready && words.is_empty() { s.close_ai(true, mut cmds); return }
-            if s.ai.phase is .Failed && words.is_empty() { s.send_ask(mut cmds); return }
+            if s.ai.phase is .Failed && words.is_empty() { s.ai.first = ""; s.send_ask(mut cmds); return }
             if s.ai.phase is .Writing { return }
-            if !offers.is_empty() { let o = offers[std.num.min(s.ai.pick, offers.len() - 1)]; s.ask(o.words, o.below, mut cmds) }
+            if !offers.is_empty() { let o = offers[std.num.min(s.ai.pick, offers.len() - 1)]; s.ask(o.words, o.below, false, mut cmds) }
             else if !words.is_empty() { s.ask_words(words, mut cmds) }
         }
-        .Offered(task) => { for o in offers() { if o.task == task { s.ask(o.words, o.below, mut cmds) } } }
+        .Offered(task) => { for o in offers() { if o.task == task { s.ask(o.words, o.below, false, mut cmds) } } }
         .Stop => s.stop_ai(mut cmds)
         .Accept => s.close_ai(true, mut cmds)
-        .Retry => s.send_ask(mut cmds)
+        .Retry => { s.ai.first = ""; s.ai.wrong = []; s.send_ask(mut cmds) }
         .Close => {
             // The first escape only ends the speaking.
             if s.voice.active() && s.voice.to is .Ask && !s.key_open { s.drop_talk(); return }
@@ -1186,6 +1243,8 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler
         .Data(press) => s.on_data(press, mut cmds)
         .DataText(text) => { s.data.text = move text; s.data.say = "" }
         .SettingsOpen => { s.open_settings(mut cmds); cmds.send(.Listen) }
+        .SettingsDesign { on } => { s.set.design = on }
+        .Design { part, to } => { s.pick_design(part, to); cmds.send(.Listen) }
         .SettingsClose => { if s.set.turn_to is .None { s.set.open = false; cmds.focus(page_id()) } }
         .Server(dev) => { s.choose_server(dev); cmds.send(.Listen); cmds.focus(settings_id()) }
         .Front(press) => s.on_front(press, mut cmds)
@@ -1257,7 +1316,7 @@ priv fn State.end_link(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Ruler } {
 }
 
 /// Asks for files. A test gives them in `BLOCKS_TEST_PICK`, parted by colons.
-priv fn ask_files(title: str, kinds: [str], many: bool) -> Vec<str> needs { ui.desktop.Host, std.sys.Env } {
+pub fn ask_files(title: str, kinds: [str], many: bool) -> Vec<str> needs { ui.desktop.Host, std.sys.Env } {
     let given = std.os.env("BLOCKS_TEST_PICK") catch { _ => "" }
     if !given.is_empty() { return given.split(":") }
     let opts = ui.desktop.OpenFileOptions { title: .Some(title.clone()), allows_multiple: many, allowed_extensions: [k.clone() for k in kinds] }

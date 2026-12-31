@@ -74,6 +74,8 @@ pub struct Outcome {
     /// Whether it ran here, and when. What came from Substance has its own word on that.
     pub ours: bool = false
     @std.Json(omit_empty) pub at: str = ""
+    /// The design the plots are in, when Substance can put them in another one.
+    @std.Json(omit_empty) pub note: str = ""
 }
 
 @derive(Eq, Show)

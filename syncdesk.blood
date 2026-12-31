@@ -157,14 +157,15 @@ pub fn State.take_notice(mut s: State, move n: Notice, mut cmds: ui.Cmds<Msg>) n
             s.shelf.at = 0
             s.shelf.why = move why
         }
-        .Docs { list, folders } => { s.sync.docs = move list; s.take_folders(folders); s.sync.docs_say = if s.sync.docs.is_empty() { "There are no documents in Substance yet." } else { "" } }
+        .Docs { list, folders, design, wishes } => { s.take_house(design, wishes); s.sync.docs = move list; s.take_folders(folders); s.sync.docs_say = if s.sync.docs.is_empty() { "There are no documents in Substance yet." } else { "" } }
         .Listed { file, doc, deed, id } => s.take_deed(file, doc, deed, .Some(move id), "")
         .Unlisted { file, doc, deed, why, old } => { if old { s.data.old = true; return }; s.take_deed(file, doc, deed, .None, why) }
         .Address { file, key, url } => s.take_address(file, key, url)
-        .Version { file, version, data } => {
-            let .Some(base) = s.sync.base else { return }
+        .Version { file, version, data, design } => {
+            let .Some(base) = s.sync.base.clone() else { return }
             if !s.is_open(file) { return }
             s.take_list(data, base.doc)
+            if !design.is_empty() && design != base.design { let b = base.clone(); b.design = design.clone(); let _ = write_base(s.dir, file, b); s.sync.base = .Some(move b); s.laid = 0 }
             if version == base.version { return }
             s.sync.next = .Some(.Fetch { file: move file, doc: base.doc.clone() })
             if s.sync.clean != s.ed.rev { s.sync.say = "A new version is available" }
@@ -343,7 +344,7 @@ priv fn State.take_late_receipt(mut s: State, file: str, r: Receipt) needs { std
     let old = read_base(s.dir, file) ?? Base { doc: "", title: "", version: 0 }
     adopt(mut blocks, went, r.saved)
     let calm = r.conflicts == 0 && r.from == old.version
-    let next = Base { doc: r.doc.clone(), title: r.title.clone(), version: if calm { r.version } else { r.from }, url: r.url.clone(), article: old.article.clone(), may_edit: true, blocks: after_save(old, s.sync.order, r.saved) }
+    let next = Base { doc: r.doc.clone(), title: r.title.clone(), version: if calm { r.version } else { r.from }, url: r.url.clone(), article: old.article.clone(), may_edit: true, design: old.design.clone(), blocks: after_save(old, s.sync.order, r.saved) }
     if old.doc.is_empty() { sent = Sent { server: s.desk.server.clone(), doc: r.doc.clone(), url: r.url.clone() } }
     if !write_page(s.dir, file, blocks, sent) { return }
     let _ = write_base(s.dir, file, next)
@@ -359,7 +360,7 @@ priv fn State.take_receipt(mut s: State, file: str, r: Receipt) needs { std.sys.
     // The steps to undo learn the addresses too, or undoing would send the pictures again.
     for u in mut s.ed.undo { adopt(mut u.blocks, sent, r.saved) }
     let calm = r.conflicts == 0 && r.from == old.version
-    let next = Base { doc: r.doc.clone(), title: r.title.clone(), version: if calm { r.version } else { r.from }, url: r.url.clone(), article: old.article.clone(), may_edit: true, blocks: after_save(old, s.sync.order, r.saved) }
+    let next = Base { doc: r.doc.clone(), title: r.title.clone(), version: if calm { r.version } else { r.from }, url: r.url.clone(), article: old.article.clone(), may_edit: true, design: old.design.clone(), blocks: after_save(old, s.sync.order, r.saved) }
     let first = old.doc.is_empty()
     if first {
         s.sent = Sent { server: s.desk.server.clone(), doc: r.doc.clone(), url: r.url.clone() }

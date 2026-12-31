@@ -10,6 +10,11 @@ pub struct RCall { pub id: u64, pub page: str, pub code: str
     /// The data files of the page, and all of its R code: that says at which paths it looks for them.
     pub data: Vec<RFile> = []
     pub codes: Vec<str> = []
+    /// The R that gives plots the design of the page, and the colour behind them.
+    pub style: str = ""
+    pub paper: str = "#FFFFFF"
+    /// The design itself, as JSON: a plot carries it, so that it can be put in another one.
+    pub design: str = ""
 }
 
 /// A data file as R gets to know it. `kept` is its name in the folder of data files; empty when this Mac doesn't have it.
@@ -28,15 +33,16 @@ pub enum RNews {
     /// What R is busy with for a block.
     Doing { id: u64, what: str }
     /// `faces` has for each plot that is an SVG its pictures, for the light and for the dark page.
+    /// `note` is the design they are in, in Substance's words, when all of them follow the design by themselves.
     /// `broken` says that R isn't there for a next run.
-    Done { id: u64, text: str, plots: Vec<Vec<u8>>, faces: Vec<Vec<Vec<u8>>>, failed: bool, broken: bool }
+    Done { id: u64, text: str, plots: Vec<Vec<u8>>, faces: Vec<Vec<Vec<u8>>>, note: str, failed: bool, broken: bool }
     /// R ended. What was asked up to number `last` won't come.
     Ended { last: u64, why: str }
 }
 
 /// A line from the helper.
 @derive(std.Json)
-priv struct RLine { id: u64, state: str, text: str = "", failed: bool = false, plots: Vec<str> = [], faces: Vec<Vec<str>> = [], error: str = "", broken: bool = false }
+priv struct RLine { id: u64, state: str, text: str = "", failed: bool = false, plots: Vec<str> = [], faces: Vec<Vec<str>> = [], note: str = "", error: str = "", broken: bool = false }
 
 /// News in a line from the helper, or none when it isn't one.
 pub fn r_news(line: str) -> Option<RNews> {
@@ -55,7 +61,7 @@ pub fn r_news(line: str) -> Option<RNews> {
                 faces.push(move own)
             }
             let text = if l.error.is_empty() { cut_output(l.text) } else { "! Error: ${l.error}" }
-            .Some(.Done { id: l.id, text: move text, plots: move plots, faces: move faces, failed: l.failed || !l.error.is_empty(), broken: l.broken })
+            .Some(.Done { id: l.id, text: move text, plots: move plots, faces: move faces, note: l.note.clone(), failed: l.failed || !l.error.is_empty(), broken: l.broken })
         }
         _ => .None
     }
@@ -123,7 +129,7 @@ priv fn serve_r(flag: str, first: RAsk, before: u64, me: str, dir: str, data: st
 /// A job for the helper, as a line.
 pub fn r_line(a: RAsk) -> str {
     match a {
-        .Run { call: c } => "{\"id\":${c.id},\"page\":${std.json.encode(c.page)},\"code\":${std.json.encode(c.code)},\"data\":${std.json.encode(c.data)},\"codes\":${std.json.encode(c.codes)}}"
+        .Run { call: c } => "{\"id\":${c.id},\"page\":${std.json.encode(c.page)},\"code\":${std.json.encode(c.code)},\"data\":${std.json.encode(c.data)},\"codes\":${std.json.encode(c.codes)},\"design\":${std.json.encode(c.design)},\"style\":${std.json.encode(c.style)},\"paper\":${std.json.encode(c.paper)}}"
         .Warm { code } => "{\"id\":0,\"warm\":true,\"code\":${std.json.encode(code)}}"
         .Restart => ""
     }

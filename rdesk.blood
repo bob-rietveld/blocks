@@ -115,7 +115,8 @@ pub fn State.hand_over(mut s: State) {
     let p = s.runs[0]
     s.r_sent = p.id
     s.r_doing = ""
-    s.asks.push(.Run { call: RCall { id: p.id, page: p.file.clone(), code: if s.open < s.pages.len() && s.pages[s.open].file == p.file { with_controls(s.ed.blocks, p.code) } else { p.code.clone() }, data: p.data.clone(), codes: p.codes.clone() } })
+    let d = s.design()
+    s.asks.push(.Run { call: RCall { id: p.id, page: p.file.clone(), code: if s.open < s.pages.len() && s.pages[s.open].file == p.file { with_controls(s.ed.blocks, p.code) } else { p.code.clone() }, data: p.data.clone(), codes: p.codes.clone(), design: std.json.encode(d), style: d.r_code(), paper: d.colors.paper.clone() } })
 }
 
 /// Runs all R of the page, from the top down.
@@ -161,7 +162,7 @@ pub fn State.take_r(mut s: State, move n: RNews, mut cmds: ui.Cmds<Msg>) needs {
             if !why.is_empty() { s.note = move why }
             s.hand_over()
         }
-        .Done { id, text, plots, faces, failed, .. } => {
+        .Done { id, text, plots, faces, note, failed, .. } => {
             let at: Option<u64> = .None
             for i in 0..s.runs.len() { if s.runs[i].id == id { at = .Some(i) } }
             // Not there any more when R was stopped just then.
@@ -174,7 +175,7 @@ pub fn State.take_r(mut s: State, move n: RNews, mut cmds: ui.Cmds<Msg>) needs {
             for r in s.runs { if r.file == run.file { left = true } }
             if !left && s.is_open(run.file) { s.ask_values(asked_values(s.ed.blocks)) }
             s.hand_over()
-            let g = Outcome { code: run.code.clone(), text: move text, failed, ours: true, at: utc_now() }
+            let g = Outcome { code: run.code.clone(), text: move text, failed, ours: true, at: utc_now(), note: move note }
             for i in 0..plots.len() {
                 if keep_file(s.dir, plots[i], "plot-") is .Some(file) {
                     if i < faces.len() && faces[i].len() == 2 {

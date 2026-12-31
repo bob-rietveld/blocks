@@ -189,7 +189,7 @@ pub fn object_source(json: str) -> str {
         "rvalue" => "`r ${t.text}`"
         "footnote" => "^[${t.text}]"
         "citation" => t.text.clone()
-        "crossref" => "@${t.text}"
+        "crossref" => if attr_in(t.attrs, "numberOnly") == "true" { "[-@${t.text}]" } else { "@${t.text}" }
         _ => t.text.clone()
     }
 }
@@ -431,7 +431,7 @@ priv fn r_attrs(b: Block, attrs: str) -> str {
     put_text(mut out, "charts", "")
     let live = !g.plots.is_empty()
     for p in g.plots { if !p.src.ends_with(".svg") { live = false } }
-    put_text(mut out, "plotStyle", if live { PLOT_NOTE } else { "" })
+    put_text(mut out, "plotStyle", if live { if g.note.is_empty() { PLOT_NOTE } else { g.note } } else { "" })
     put_text(mut out, "status", if g.failed { "error" } else { "done" })
     put_text(mut out, "ranAt", g.at)
     put_text(mut out, "sentFor", code_print(g.code))

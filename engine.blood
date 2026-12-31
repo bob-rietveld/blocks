@@ -143,7 +143,7 @@ priv fn plain(status: str) -> Served { Served { status: status.clone(), kind: "t
 priv fn json(text: str) -> Served { Served { status: "200 OK", kind: "application/json", body: std.bytes.of_str(text) } }
 
 /// Which saved sessions fit this program: everything that has a say in how R starts.
-priv fn session_key() -> str { "$WEBR-${std.hash.xxh64(std.bytes.of_str("$R_FAST$R_PAGE$R_SETUP$PLOT_DEVICE$PLOT_STYLE$PLOT_SCRIPT"), 1)}" }
+priv fn session_key() -> str { "$WEBR-${std.hash.xxh64(std.bytes.of_str("$R_FAST$R_PAGE$R_SETUP$PLOT_DEVICE$PLOT_SCRIPT${plain_design("paper").r_code()}"), 1)}" }
 
 /// Where the head of a saved session ends.
 priv fn head_end(file: std.os.Fd) -> Option<u64> needs { std.sys.Fs } {
@@ -296,7 +296,15 @@ pub fn read_request(fd: std.os.Fd) -> Option<(str, Vec<u8>)> needs { std.sys.Net
 /// run R; see `drawer.blood`.
 priv struct Place { dir: str, secret: str, me: str, pack: Vec<str>, draws: bool
     /// The folder with data files; empty when there are none for this one.
-    data: str }
+    data: str
+    /// The folder with the app's own files, for its fonts.
+    stuff: str }
+
+priv fn letters_of(stuff: str, name: str) -> Served needs { std.sys.Fs } {
+    if name.contains("/") || name.contains("..") || !name.ends_with(".ttf") { return plain("404 Not Found") }
+    let body = std.sys.Fs.read("$stuff/fonts/$name") catch { _ => return plain("404 Not Found") }
+    Served { status: "200 OK", kind: "font/ttf", body: move body }
+}
 
 /// Answers requests one after another. A few of these run side by side. `session` is the saved session, or an
 /// empty file when there is none. It stays open, so that it is the same one until the end when a newer one
@@ -317,7 +325,7 @@ priv fn answer_all(listener: std.os.Fd, session: std.os.Fd, k: Place, jobs: std.
                     "" => Served { status: "200 OK", kind: "text/html; charset=utf-8", body: std.bytes.of_str(if k.draws { DRAW_PAGE } else { R_PAGE }) }
                     "plots.js" => Served { status: "200 OK", kind: "text/javascript; charset=utf-8", body: std.bytes.of_str(PLOT_SCRIPT) }
                     "plots.R" => Served { status: "200 OK", kind: "text/plain; charset=utf-8", body: std.bytes.of_str(PLOT_DEVICE) }
-                    "style.R" => Served { status: "200 OK", kind: "text/plain; charset=utf-8", body: std.bytes.of_str(PLOT_STYLE) }
+                    "style.R" => Served { status: "200 OK", kind: "text/plain; charset=utf-8", body: std.bytes.of_str(plain_design("paper").r_code()) }
                     "setup.R" => Served { status: "200 OK", kind: "text/plain; charset=utf-8", body: std.bytes.of_str(R_SETUP) }
                     "next" => match jobs.recv_timeout(15_000_000_000) {
                         .Ok(line) => Served { status: "200 OK", kind: "application/json", body: std.bytes.of_str(line) }
@@ -335,7 +343,7 @@ priv fn answer_all(listener: std.os.Fd, session: std.os.Fd, k: Place, jobs: std.
                     // The page goes on at once, while this line of the server waits for the end.
                     "pack" => { begun = .Some(std.text.from_utf8_slice(asked.1) catch { _ => "" }); plain("204 No Content") }
                     "say" => { tell(asked.1); plain("204 No Content") }
-                    _ => if path.starts_with("data/") { piece_of_data(k.data, path[5..path.len()]) }
+                    _ => if path.starts_with("fonts/") { letters_of(k.stuff, path[6..path.len()]) } else if path.starts_with("data/") { piece_of_data(k.data, path[5..path.len()]) }
                         else if path.starts_with("saved/") { saved(session, path[6..path.len()]) }
                         else if path.starts_with("pack/") && !k.pack.is_empty() { pack_step(k, session, path[5..path.len()], asked.1) }
                         else { supply(k.dir, path, serial) }
@@ -415,7 +423,7 @@ priv fn give_up(dir: str) needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
 
 /// Runs the helper, which reads data files from the folder `data`. It ends when its standard input does. With names of packages, it saves a session with
 /// those instead, and ends when that is done.
-pub fn run_engine(dir: str, data: str, pack: Vec<str>, draws: bool) -> u8 needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks, WebKit } {
+pub fn run_engine(dir: str, data: str, pack: Vec<str>, draws: bool) -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks, WebKit } {
     let bytes = std.sys.Random.bytes(24) catch { _ => return 1 }
     let packs = !pack.is_empty()
     if packs { std.sys.Fs.make_dir_all(dir) catch { _ => return 1 } }
@@ -425,7 +433,7 @@ pub fn run_engine(dir: str, data: str, pack: Vec<str>, draws: bool) -> u8 needs 
     if packs { std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { _ => return 0 } }
     let there = std.sys.Fs.exists("$dir/session") catch { _ => false }
     let session = std.sys.Fs.open(if packs { "$dir/session.new" } else if there { "$dir/session" } else { "/dev/null" }, if packs { .ReadWriteCreateTrunc } else { .Read }) catch { _ => return 1 }
-    let k = Place { dir: dir.clone(), secret: std.enc.base64_str(bytes, .UrlNoPad), me: std.sys.Process.self_path() catch { _ => "" }, pack: pack.clone(), draws, data: data.clone() }
+    let k = Place { dir: dir.clone(), secret: std.enc.base64_str(bytes, .UrlNoPad), me: std.sys.Process.self_path() catch { _ => "" }, pack: pack.clone(), draws, data: data.clone(), stuff: resources() }
     defer std.sys.Fs.close_quiet(move session)
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { _ => return 1 }
     defer std.sys.Net.close_quiet(move listener)

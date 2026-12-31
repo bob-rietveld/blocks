@@ -1,0 +1,15 @@
+namespace blocks_tests
+
+test "a skill goes to Claude without its first lines" {
+    assert blocks.skill_text("---\nname: a\ndescription: b\n---\n\n# A\n\nText\n\n---\n\nMore\n") == "# A\n\nText\n\n---\n\nMore"
+    assert blocks.skill_text("# A\n") == "# A"
+}
+
+test "skills are read from the folder, and one that is gone does no harm" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r/skills")?
+        std.sys.write_text("/r/skills/charts.md", "---\nname: charts\n---\n# Charts\n")?
+        assert blocks.load_skills("/r", ["tables", "charts"]) == "<skill name=\"charts\">\n# Charts\n</skill>"
+    }
+    assert blocks.writer_rules("<skill>").contains("<skill>")
+}

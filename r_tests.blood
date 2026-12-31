@@ -91,7 +91,7 @@ test "results are kept with the page, and arrive on the page that asked" {
         let job = s.ed.blocks[1].job
         s.save()
         assert s.show(1)
-        s.take_r(.Done { id: job, text: "[1] 2", plots: [], faces: [], failed: false, broken: false }, mut cmds)
+        s.take_r(.Done { id: job, text: "[1] 2", plots: [], faces: [], note: "", failed: false, broken: false }, mut cmds)
         assert s.runs.is_empty()
         for b in s.ed.blocks { assert b.gave is .None }
         assert s.show(0)
@@ -109,7 +109,7 @@ test "results are kept with the page, and arrive on the page that asked" {
         let late = s.ed.blocks[1].job
         s.stop_block(1)
         assert s.runs.is_empty() && s.asks.len() == 2 && s.ed.blocks[1].job == 0
-        s.take_r(.Done { id: late, text: "late", plots: [], faces: [], failed: false, broken: false }, mut cmds)
+        s.take_r(.Done { id: late, text: "late", plots: [], faces: [], note: "", failed: false, broken: false }, mut cmds)
         assert s.ed.blocks[1].gave is .Some(g) && g.text == "[1] 2"
     }
 }
@@ -205,7 +205,7 @@ test "plots as SVG are kept with their pictures, and missing pictures are asked 
         s.ed.type_text("plot(1)")
         s.run_block(1, mut cmds)
         let job = s.ed.blocks[1].job
-        s.take_r(.Done { id: job, text: "", plots: [std.bytes.of_str(PLOT)], faces: [[std.bytes.of_str("light"), std.bytes.of_str("dark")]], failed: false, broken: false }, mut cmds)
+        s.take_r(.Done { id: job, text: "", plots: [std.bytes.of_str(PLOT)], faces: [[std.bytes.of_str("light"), std.bytes.of_str("dark")]], note: "clay/sans/faint/large/light+live", failed: false, broken: false }, mut cmds)
         let .Some(g) = s.ed.blocks[1].gave.clone() else { assert false
             return }
         assert g.plots.len() == 1 && g.plots[0].w == 1440 && g.plots[0].src.ends_with(".svg")
@@ -214,7 +214,7 @@ test "plots as SVG are kept with their pictures, and missing pictures are asked 
         assert std.sys.Fs.read_text("${s.dir}/images/${blocks.plot_face(src, true)}")? == "dark"
         assert g.shows(blocks.plot_face(src, true), true) && !g.shows(blocks.plot_face(src, true), false)
         // Substance hears that they follow the design by themselves, but not of a plot that is a picture.
-        assert blocks.tops(s.ed.blocks)[0].json.contains("\"plotStyle\":\"${blocks.PLOT_NOTE}\"")
+        assert blocks.tops(s.ed.blocks)[0].json.contains("\"plotStyle\":\"clay/sans/faint/large/light+live\"")
         let picture = s.ed.blocks[1].clone()
         picture.gave = .Some(blocks.Outcome { code: picture.text.clone(), ours: true, plots: [blocks.Plot { src: "plot-a.png", w: 10, h: 10 }] })
         assert blocks.tops([blocks.Block.new(.Title, "T"), move picture])[0].json.contains("\"plotStyle\":\"\"")

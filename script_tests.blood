@@ -1,0 +1,103 @@
+/// Pages as Claude reads and writes them.
+namespace blocks.script_tests
+
+/// What a text becomes when it is read and written again.
+priv fn again(text: str) -> str { blocks.to_script(blocks.from_script(text, []), false) }
+
+priv fn stays(text: str) {
+    let out = again(text)
+    if out != text { dbg(out.clone()) }
+    assert out == text
+    assert again(out) == out
+}
+
+test "every kind of block reads back as it was written" {
+    stays("Some **bold**, *italic*, ~~struck~~ and `code` with a [link](https://a.example/b).")
+    stays("## Two\n\n#### Four\n\n> Said\n\n---\n\n- a\n    - b\n- c\n1. one\n2. two\n- [ ] do\n- [x] done")
+    stays("```r\nx <- 1\n```\n\n```python\nprint(1)\n```\n\n```mermaid\nflowchart LR\n  a --> b\n```")
+    stays("$$$$\nE = mc^2 \\label{eq-mass}\n$$$$")
+    stays("```caption\nlabel: fig-weight\nWeight *by* kind\n```")
+    stays("```control\nname: width\nlabel: Bin width (g)\nkind: slider\nmin: 100\nmax: 500\nstep: 50\nvalue: 200\n```")
+    stays("```control\nname: y\nlabel: Axis\nkind: choice\noptions: a, b\nvalue: b\n```")
+    stays("```bibtex\n@article{smith2020, author = {Smith, A.}, title = {T}, year = {2020}}\n```")
+    stays("```note\nlook: warning\ntitle: Careful\nfold: closed\n\nMind the gap.\n\n- one\n- two\n```")
+    stays("```tab\nname: First\n\nText\n```\n\n```tab\nname: Second\n\nMore\n```")
+    stays("```button\nlink: https://a.example\n\nRead on\n```")
+    stays("````quarto-dashboard\n---\nformat: dashboard\n---\n\n```{r}\nx\n```\n````")
+    stays("| a | b |\n| --- | --- |\n| $$x$$ | 2 |")
+}
+
+test "things in a sentence read back as they were written" {
+    stays("The mean is `r round(mean(x), 1)`, with $\\bar{x}_1 = 3$.^[A *note*, see [@smith2020].] And [see @smith2020, p. 3; @lee2019] in @fig-weight and [-@tbl-a].")
+    let b = blocks.from_script("The mean is `r mean(x)` in $$a_b*c*$$ of @fig-w.^[N]", [])
+    assert b.len() == 1
+    let kinds: Vec<str> = []
+    for i in 0..b[0].text.len() { if b[0].is_object(i) { kinds.push(blocks.thing_of(b[0].extra(b[0].marks[i])).kind.clone()) } }
+    assert kinds == ["rvalue", "math", "crossref", "footnote"]
+}
+
+test "money, mail and names of people stay text" {
+    for text in ["It costs $5 to $10.", "Write to a@b.example or @somebody.", "A [plain] bracket"] {
+        let b = blocks.from_script(text, [])
+        assert b.len() == 1
+        assert b[0].text == text
+        assert blocks.from_script(blocks.to_script(b, false), [])[0].text == text
+    }
+}
+
+test "a work that is known can be cited without brackets" {
+    let b = blocks.from_script("As @smith2020 [p. 3] says.\n\n```bibtex\n@book{smith2020, title = {T}}\n```", [])
+    assert b[0].is_object(3)
+    assert blocks.thing_of(b[0].extra(b[0].marks[3])).text == "@smith2020 [p. 3]"
+}
+
+test "columns and toggles" {
+    stays("````columns\n```column\nwidth: 2\n\nLeft\n```\n\n```column\n- right\n```\n````")
+    stays("- [>] Folded\n\n    ```r\n    x\n    ```\n\n    Inside\n\nOutside")
+    let b = blocks.from_script("- [>] Folded\n\n    ```r\n    x\n    ```\n\n    Inside\n\nOutside", [])
+    assert b.len() == 4
+    assert b[0].kind is .Toggle && b[1].kind is .R && b[1].text == "x"
+    assert [x.depth for x in b] == [0, 1, 1, 0]
+}
+
+test "equations in other people's spelling" {
+    let b = blocks.from_script("\\[\na = b\n\\]\n\n$$$$ c = d $$$$ {#eq-two}\n\nand \\(e\\)", [])
+    assert b.len() == 3
+    assert b[0].kind is .Math && b[0].text == "a = b"
+    assert b[1].text == "c = d \\label{eq-two}"
+    assert b[2].is_object(4)
+}
+
+test "a block without a form of its own comes back whole" {
+    let film = blocks.Block { kind: .Media, src: "video", id: "v1", attrs: "{\"url\":\"https://a.example/f.mp4\",\"name\":\"f.mp4\"}" }
+    let page: Vec<blocks.Block> = [blocks.Block.new(.Title, "T"), move film]
+    let text = blocks.to_script(page, false)
+    assert text.contains("```keep\nv1\n")
+    let (back, lost) = blocks.read_script(text, page)
+    assert lost.is_empty()
+    assert back[1].kind is .Media && back[1].attr("url") == "https://a.example/f.mp4"
+    let (none, gone) = blocks.read_script("```keep\nnope\n```", page)
+    assert none.is_empty()
+    assert gone == ["nope"]
+}
+
+test "what doesn't change keeps its colours, results and place" {
+    let a = blocks.Block { kind: .Text, id: "a", attrs: "{\"textColor\":\"red\"}" }
+    a.add("One", 0, "")
+    let r = blocks.Block.new(.R, "1 + 1")
+    r.id = "r"
+    r.gave = .Some(blocks.Outcome { code: "1 + 1", text: "2", ours: true, at: "" })
+    let c = blocks.Block.new(.Text, "Three")
+    c.id = "c"
+    let old: Vec<blocks.Block> = [move a, move r, move c]
+    let new = blocks.from_script("One\n\nNew\n\n```r\n1 + 2\n```\n\nThree!", [])
+    blocks.carry_over(mut new, old)
+    assert [b.id.clone() for b in new] == ["a", "", "r", "c"]
+    assert new[0].attr("textColor") == "red"
+    assert new[2].gave is .Some(g) && g.code == "1 + 1"
+}
+
+test "half an answer never breaks" {
+    let whole = "# T\n\nA $$x$$ and `r y` ^[n] [@k]\n\n````columns\n```column\nwidth: 2\n\nq\n```\n````\n\n```control\nname: a\nmin: 1\n```\n\n$$$$\nx\n$$$$\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\n<r-output>\n1\n</r-output>"
+    for n in 0..=whole.len() { let _ = blocks.from_script(whole[0..n], []) }
+}

@@ -13,7 +13,7 @@ A small Mac app for writing in blocks, with Claude built in. It is the companion
 - **Data files:** "Data" at the top right has the CSV, TSV and Parquet files that the R code on the page reads. They work without internet.
 - **Claude:** press Cmd+J to ask for text or changes. You need your own Claude API key, which is kept in the Mac's keychain.
 - **Preview:** a window with the page as readers get it, which follows what you type. Nothing leaves your Mac.
-- **Help:** a chat that knows Substance's own guide and this app, and can do things for you. It uses the same Claude key.
+- **Help:** a chat that knows Substance's own guide and this app, and can do nearly everything in the app for you. It uses the same Claude key.
 - **Voice:** dictate on the page with Cmd+Shift+D, and ask Claude and the help chat out loud. It is off until you turn it on, and then downloads a speech model that runs on your Mac.
 - **Search:** Cmd+P finds pages by their title and by what is on them, and everything the app can do. Cmd+F finds words on the page.
 - **Export:** Markdown, a web page in one file, or print and PDF.
@@ -22,7 +22,7 @@ A small Mac app for writing in blocks, with Claude built in. It is the companion
 - **More blocks:** equations, diagrams, notes, tabs, columns, sliders and other controls, references, footnotes and dashboards, the way Substance has them.
 - **Substance:** open your documents, change them on your Mac, and publish them as articles. Publishing always asks first.
 
-Settings, at the bottom left, has the Claude key, the connection with Substance, light or dark, and which server is used. The buttons at the top right are about the page that is open.
+Settings, at the bottom left, has the Claude key, the connection with Substance, light or dark, the design of plots and diagrams, and which server is used. The buttons at the top right are about the page that is open.
 
 Pages are saved on your Mac, in `~/Library/Application Support/Blocks`.
 
@@ -55,6 +55,10 @@ R doesn't have to be installed. Blocks runs [webR](https://docs.r-wasm.org/webr/
 - Stop ends R, so its variables are gone and the page has to run again from the top.
 - R can't go on the web, and of the files on your Mac it can only read the data files you gave the page. Interactive charts and maps don't show.
 - A page goes to Substance with its R code and the results. Results of code that you changed since are left out.
+
+### The design
+
+Plots and diagrams follow the design of the document in Substance: its colours, letters, grid lines and size of text. Pages that are only on your Mac follow your publication, or what you choose in Settings under "Plots and diagrams…". Claude knows the design too. This needs a Substance with [bob-rietveld/substance#261](https://github.com/bob-rietveld/substance/pull/261); with an older one you get the choice in Settings, or Substance's own default.
 
 ### Data files
 
@@ -93,7 +97,16 @@ Choose "Speaking to Blocks…" in Settings. Blocks then downloads Rumble-2-Flash
 
 ![The help chat](docs/help.png)
 
-The question mark at the top right, or Cmd+/, opens a chat that answers questions about Blocks and Substance. It reads the guide that Substance's own help chat has, which comes with the app. It can read the open page, open and make pages, and open the panels of the app. It can't change your text, and it never sends or publishes: you press that button. Questions go to Claude with your own key, with the page only when the question needs it.
+The question mark at the top right, or Cmd+/, opens a chat that answers questions about Blocks and Substance. It reads the guide that Substance's own help chat has, which comes with the app. Ask it to do something and it does it: change the open page, make pages and sort them in folders, import documents, add data files and pictures, run R code and look at the plots, choose the design, export and print.
+
+- What it writes is checked before it lands. A citation, label or data file that doesn't exist goes back to Claude, which also sees the errors of R and mends its code.
+- Cmd+Z takes back a change on a page. A page it deletes goes to the Trash.
+- It only opens files that you name in your question or choose in a window.
+- It never sends or publishes: you press that button.
+
+Help and Cmd+J have skills of their own, in [resources/skills](resources/skills): how to write R that runs here, charts, tables, articles and dashboards, and for Help how to do whole jobs. They started from the skills of Substance, and say what works differently in the app.
+
+Questions go to Claude with your own key, together with the title of the open page, the names and columns of its data files, its references and its design. The text of a page goes along when the question needs it.
 
 ## Build it
 

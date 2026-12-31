@@ -1,0 +1,220 @@
+/// Looks over what Claude wrote before it stays on a page: references that lead nowhere, controls that
+/// can't work, code that can't run. What is found goes back to Claude, which knows how to mend it.
+namespace blocks
+
+/// The names of what can be referred to: figures, tables and equations.
+pub fn labels_of(blocks: [Block]) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in blocks {
+        let l = match b.kind { .Caption => b.attr("label"), .Math => equation_label(b.text), .R => if code_caption(b.text) is .Some(c) { c.0.clone() } else { "" }, _ => "" }
+        if is_label(l) { out.push(move l) }
+    }
+    out
+}
+
+priv fn says(mut out: Vec<str>, words: str) { if !out.contains(words) { out.push(words.clone()) } }
+
+/// What is wrong with `new`, blocks that Claude wrote. `rest` is what else is on the page, and `data` has the
+/// names of its data files.
+pub fn problems(new: [Block], rest: [Block], data: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let keys: Set<str> = Set.new()
+    for list in [rest, new] { for b in list { if b.kind is .Refs { for w in read_works(b.text) { let _ = keys.insert(w.key.clone()) } } } }
+    let old = labels_of(rest)
+    let mine = labels_of(new)
+    for i in 0..mine.len() {
+        if old.contains(mine[i]) { says(mut out, "The label ${mine[i]} is already used by something else on the page. Give this one another label.") }
+        for j in 0..i { if mine[j] == mine[i] { says(mut out, "The label ${mine[i]} is used twice.") } }
+    }
+    let names: Vec<str> = []
+    for b in rest { if b.kind is .Control { names.push(b.attr("name")) } }
+    for i in 0..new.len {
+        let b = new[i]
+        for x in b.extras {
+            let t = thing_of(x)
+            if t.kind == "crossref" && !old.contains(t.text) && !mine.contains(t.text) { says(mut out, "@${t.text} refers to a label that nothing on the page has.") }
+            if t.kind == "citation" { for (key, _, _) in cited(t.text) { if !keys.contains(key) { says(mut out, "@$key is cited, but it isn't in the list of works. Cite only works in the list or that the person gave, and otherwise take the citation out.") } } }
+            if t.kind == "footnote" {
+                let parts = t.text.split("[@")
+                for j in 1..parts.len() { for (key, _, _) in cited("@${parts[j].split("]")[0]}") { if !keys.contains(key) { says(mut out, "@$key is cited in a footnote, but it isn't in the list of works.") } } }
+            }
+            if t.kind == "math" && !braces_fit(t.text) { says(mut out, "The braces of the equation ${t.text} don't match.") }
+            if t.kind == "rvalue" { if code_trouble(t.text) is .Some(why) { says(mut out, "The R value `r ${t.text}` $why") } }
+        }
+        match b.kind {
+            .R => code_problems(b.text, data, mut out)
+            .Control => {
+                let name = b.attr("name")
+                if !is_variable(name) { says(mut out, "A control needs a name that R can use for a variable, and ${std.json.encode(name)} isn't one.") }
+                else if names.contains(name) { says(mut out, "There are two controls called $name.") }
+                control_problems(b, mut out)
+                names.push(move name)
+            }
+            .Caption => {
+                let l = b.attr("label")
+                if !(l.starts_with("fig-") || l.starts_with("tbl-")) || l.len() == 4 { says(mut out, "A caption needs a label that starts with fig- or tbl-, and ${std.json.encode(l)} doesn't.") }
+                if i > 0 && !(new[i - 1].kind is .R || new[i - 1].kind is .Image || new[i - 1].kind is .Table || new[i - 1].kind is .Diagram || new[i - 1].kind is .Media || new[i - 1].kind is .Dash || new[i - 1].kind is .App || new[i - 1].kind is .Other) { says(mut out, "The caption $l has to be directly under its picture, R code or table.") }
+            }
+            .Math => if !braces_fit(b.text) { says(mut out, "The braces of an equation don't match: ${b.text.lines()[0]}") }
+            .Diagram => if !is_diagram(b.text) { says(mut out, "A diagram has to start with a kind that Mermaid knows, such as \"flowchart LR\".") }
+            .Dash => {
+                if !b.text.trim().starts_with("---") || !b.text.contains("format: dashboard") { says(mut out, "A dashboard starts with a title and \"format: dashboard\" between lines of ---.") }
+                if b.text.contains("server: shiny") { says(mut out, "A dashboard can't have \"server: shiny\".") }
+                data_problems(b.text, data, mut out)
+            }
+            .Refs => {
+                let works = read_works(b.text)
+                let marks: u64 = 0
+                for l in b.text.lines() { let t = l.trim(); if t.starts_with("@") && !t.starts_with("@comment") && !t.starts_with("@string") { marks += 1 } }
+                if works.len() < marks || (marks == 0 && !b.text.trim().is_empty()) { says(mut out, "A work in the bibtex fence can't be read. Each one is like @article{smith2020, author = {Smith, Ann}, title = {…}, year = {2020}}.") }
+            }
+            .Image => {
+                if !b.src.is_empty() && !b.src.starts_with("http") {
+                    let there = false
+                    for r in rest { if r.kind is .Image && r.src == b.src { there = true } }
+                    if !there { says(mut out, "There is no picture images/${b.src} on the page. Only repeat pictures that are there.") }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Code that sets what a control sets cuts the control off.
+    for b in new { if b.kind is .R { for n in names { if sets(b.text, n) { says(mut out, "The R code sets $n, but the control $n does that. Take that line out of the code.") } } } }
+    out
+}
+
+priv fn control_problems(b: Block, mut out: Vec<str>) {
+    let name = b.attr("name")
+    match b.attr("kind") {
+        "switch" => {}
+        "choice" => if b.options().len() < 2 { says(mut out, "The choice $name needs two or more options.") }
+        // A value that it can't have was already put right when it was read.
+        _ => {
+            let (low, high, step) = (b.num("min", 0.0), b.num("max", 0.0), b.num("step", 0.0))
+            if !(high > low) || !(step > 0.0) { says(mut out, "The slider $name needs a min below its max, and a step above 0.") }
+            else if (high - low) / step > 200.0 { says(mut out, "The slider $name has more than 200 steps. Make its step larger.") }
+        }
+    }
+}
+
+priv fn code_problems(code: str, data: [str], mut out: Vec<str>) {
+    if code.trim().is_empty() { says(mut out, "An R fence is empty."); return }
+    if code_trouble(code) is .Some(why) { says(mut out, "The R code that starts with ${std.json.encode(start_of(code))} $why") }
+    for (what, instead) in [("install.packages(", "Load packages with library(); they install by themselves."), ("setwd(", "Leave it out."), ("shinyApp(", "Use controls instead."), ("runApp(", "Use controls instead."), ("file.choose(", "Read data with dataset().")] {
+        if bare_code(code).contains(what) { says(mut out, "R code can't use $what). $instead") }
+    }
+    data_problems(code, data, mut out)
+}
+
+priv fn start_of(code: str) -> str {
+    for l in code.lines() { let t = l.trim(); if !t.is_empty() && !t.starts_with("#") { return if t.len() > 60 { t[0..t.floor_char_boundary(60)].clone() } else { t.clone() } } }
+    ""
+}
+
+/// The data files that code asks for and the page doesn't have.
+priv fn data_problems(code: str, data: [str], mut out: Vec<str>) {
+    for q in ["\"", "'"] {
+        let parts = code.split("dataset($q")
+        for i in 1..parts.len() {
+            if parts[i - 1].ends_with("_") || parts[i - 1].ends_with(".") { continue }
+            let end = parts[i].find(q) catch { _ => continue }
+            let name = parts[i][0..end].clone()
+            let there = false
+            for d in data { if d == name { there = true } }
+            if !there { says(mut out, "There is no data file called ${std.json.encode(name)} on the page. ${if data.len == 0 { "It has none." } else { let all: Vec<str> = [d.clone() for d in data]; "It has: ${std.text.join(all, ", ")}." }}") }
+        }
+    }
+}
+
+/// Code without what is in its comments and strings, which become spaces.
+pub fn bare_code(code: str) -> str { scan(code).0.clone() }
+
+/// Why R can't read this, when brackets or quotes don't match.
+pub fn code_trouble(code: str) -> Option<str> { scan(code).1.clone() }
+
+priv fn scan(code: str) -> (str, Option<str>) {
+    let out: Vec<u8> = []
+    let open: Vec<u8> = []
+    let i: u64 = 0
+    while i < code.len() {
+        let c = code.byte(i)
+        if c == '#' {
+            while i < code.len() && code.byte(i) != '\n' { out.push(' '); i += 1 }
+            continue
+        }
+        if (c == 'r' || c == 'R') && i + 2 < code.len() && (code.byte(i + 1) == '"' || code.byte(i + 1) == '\'') && (i == 0 || !(is_alnum(code.byte(i - 1)) || code.byte(i - 1) == '_' || code.byte(i - 1) == '.')) {
+            // A raw string: r"(…)", with dashes and other brackets if wanted.
+            let j = i + 2
+            let dashes = ""
+            while j < code.len() && code.byte(j) == '-' { dashes.push("-"); j += 1 }
+            let close = if j < code.len() { match code.byte(j) { '(' => ")", '[' => "]", '{' => "}", _ => "" } } else { "" }
+            if !close.is_empty() {
+                let mark = "$close$dashes${if code.byte(i + 1) == '"' { "\"" } else { "'" }}"
+                let end = code.find_from(mark, j) catch { _ => return (std.text.from_utf8(out) catch { _ => "" }, .Some("has a raw string that isn't closed.")) }
+                for _ in i..(end + mark.len()) { out.push(' ') }
+                i = end + mark.len()
+                continue
+            }
+        }
+        if c == '"' || c == '\'' || c == '`' {
+            let j = i + 1
+            while j < code.len() && code.byte(j) != c { j += if code.byte(j) == '\\' && c != '`' { 2 } else { 1 } }
+            if j >= code.len() { return (std.text.from_utf8(out) catch { _ => "" }, .Some("has a string that isn't closed.")) }
+            for _ in i..=j { out.push(' ') }
+            i = j + 1
+            continue
+        }
+        if c == '(' || c == '[' || c == '{' { open.push(c) }
+        if c == ')' || c == ']' || c == '}' {
+            let want: u8 = if c == ')' { '(' } else if c == ']' { '[' } else { '{' }
+            let had = open.pop() catch { _ => 0 }
+            if had != want { return (std.text.from_utf8(out) catch { _ => "" }, .Some("has a closing bracket too many, or of another kind than the one it closes.")) }
+        }
+        out.push(if c < 128 { c } else { ' ' })
+        i += 1
+    }
+    (std.text.from_utf8(out) catch { _ => "" }, if open.is_empty() { .None } else { .Some("has a bracket that isn't closed.") })
+}
+
+/// Whether code gives a variable a value of its own.
+pub fn sets(code: str, name: str) -> bool {
+    if name.is_empty() { return false }
+    for l in bare_code(code).lines() {
+        let t = l.trim()
+        if !t.starts_with(name) { continue }
+        let more = t[name.len()..t.len()].trim()
+        if more.starts_with("<-") || more.starts_with("<<-") || (more.starts_with("=") && !more.starts_with("==")) {
+            // Inside a call, `name = ` names an argument; those lines are indented.
+            if more.starts_with("=") && (l.starts_with(" ") || l.starts_with("\t")) { continue }
+            return true
+        }
+    }
+    false
+}
+
+pub fn braces_fit(tex: str) -> bool {
+    let deep: i64 = 0
+    let i: u64 = 0
+    while i < tex.len() {
+        let c = tex.byte(i)
+        if c == '\\' { i += 2; continue }
+        if c == '{' { deep += 1 }
+        if c == '}' { deep -= 1; if deep < 0 { return false } }
+        i += 1
+    }
+    deep == 0
+}
+
+priv fn is_diagram(text: str) -> bool {
+    let head = false
+    let first = ""
+    for l in text.lines() {
+        let t = l.trim()
+        if t == "---" { head = !head; continue }
+        if head || t.is_empty() || t.starts_with("%%") { continue }
+        first = t.clone()
+        break
+    }
+    for k in ["flowchart", "graph", "sequenceDiagram", "classDiagram", "stateDiagram", "erDiagram", "gantt", "pie", "journey", "timeline", "mindmap", "gitGraph", "quadrantChart", "requirementDiagram", "C4", "sankey", "xychart", "block", "packet", "kanban", "architecture", "radar", "treemap", "venn", "ishikawa", "zenuml", "info", "treeView", "swimlane", "wardley", "eventmodeling"] { if first.starts_with(k) { return true } }
+    false
+}

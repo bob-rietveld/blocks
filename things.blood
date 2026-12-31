@@ -7,7 +7,7 @@ namespace blocks
 @derive(Eq, Show)
 pub struct Drawn { pub src: str = "", pub w: f32 = 0.0, pub h: f32 = 0.0, pub deep: f32 = 0.0, pub why: str = "" }
 
-/// Something to draw: `kind` is inline, math or mermaid.
+/// Something to draw: `kind` is inline, math or mermaid. Before a diagram may come a line with its colours, as JSON.
 @derive(Eq, Show)
 pub struct Wish { pub kind: str, pub text: str }
 
@@ -210,9 +210,10 @@ pub fn with_controls(blocks: [Block], code: str) -> str {
     "${code[0..at]}$set${code[at..code.len()]}"
 }
 
-/// R that answers the values of all `asked` at once, each after a \x02.
+/// R that answers the values of all `asked` at once, each after a \x02. It looks where the code of the page keeps
+/// its variables, which isn't the global environment: every page has its own.
 pub fn values_code(asked: [str]) -> str {
-    let out = ".blocks_value <- function(code) {\n  number <- function(v) {\n    digits <- getOption(\"digits\")\n    exact <- grepl(\"\\\\b(round|signif)\\\\s*\\\\(\", code) || is.integer(v) || !is.finite(v) || abs(v - round(v, 4)) <= 1e-9 * abs(v)\n    format(v, digits = if (exact || digits != 7) digits else 3)\n  }\n  show <- function(x) {\n    if (is.null(x)) return(\"\")\n    if (is.factor(x)) x <- as.character(x)\n    if (!is.atomic(x)) return(paste0(\"<\", paste(class(x), collapse = \"/\"), \">\"))\n    x <- if (is.numeric(x) && !is.object(x)) vapply(x, number, \"\") else trimws(format(x))\n    paste(x, collapse = \", \")\n  }\n  tryCatch(show(eval(parse(text = code), envir = globalenv())), error = function(e) paste0(\"\\001\", conditionMessage(e)))\n}\n"
+    let out = ".blocks_value <- function(code) {\n  page <- parent.env(environment())\n  number <- function(v) {\n    digits <- getOption(\"digits\")\n    exact <- grepl(\"\\\\b(round|signif)\\\\s*\\\\(\", code) || is.integer(v) || !is.finite(v) || abs(v - round(v, 4)) <= 1e-9 * abs(v)\n    format(v, digits = if (exact || digits != 7) digits else 3)\n  }\n  show <- function(x) {\n    if (is.null(x)) return(\"\")\n    if (is.factor(x)) x <- as.character(x)\n    if (!is.atomic(x)) return(paste0(\"<\", paste(class(x), collapse = \"/\"), \">\"))\n    x <- if (is.numeric(x) && !is.object(x)) vapply(x, number, \"\") else trimws(format(x))\n    paste(x, collapse = \", \")\n  }\n  tryCatch(show(eval(parse(text = code), envir = page)), error = function(e) paste0(\"\\001\", conditionMessage(e)))\n}\n"
     out.push("cat(paste0(\"\\002\", c(")
     for i in 0..asked.len { if i > 0 { out.push(", ") }; out.push(".blocks_value(${std.json.encode(asked[i])})") }
     out.push("), collapse = \"\"), \"\\n\")\nrm(.blocks_value)")
@@ -315,7 +316,8 @@ pub fn read_works(text: str) -> Vec<Work> {
 }
 
 /// Where the brace that opens at `at` closes, one further; 0 when it doesn't.
-priv fn close_of(text: str, at: u64) -> u64 {
+/// Where the braces that open at `at` close, or 0.
+pub fn close_of(text: str, at: u64) -> u64 {
     let deep: u64 = 0
     for i in at..text.len() {
         if text.byte(i) == '{' { deep += 1 }
@@ -476,7 +478,7 @@ pub fn tab_set(blocks: [Block], i: u64) -> Vec<u64> {
 
 /// Works out how the blocks look now. `at` is the block with the caret, whose source shows. Answers
 /// what still has to be drawn.
-pub fn dress(mut blocks: Vec<Block>, at: u64, made: Map<str, Drawn>, quiet: bool = false) -> Vec<Wish> {
+pub fn dress(mut blocks: Vec<Block>, at: u64, made: Map<str, Drawn>, quiet: bool = false, look: str = "") -> Vec<Wish> {
     let wishes: Vec<Wish> = []
     let names: Vec<Named> = []
     let works: Vec<Work> = []
@@ -545,7 +547,7 @@ pub fn dress(mut blocks: Vec<Block>, at: u64, made: Map<str, Drawn>, quiet: bool
         if blocks[i].kind is .R { blocks[i].shut = !own && !blocks[i].text.trim().is_empty() && (quiet || blocks[i].attr("folded") == "true") }
         if blocks[i].kind is .Dash { blocks[i].shut = !own }
         if (blocks[i].kind is .Math || blocks[i].kind is .Diagram) && !blocks[i].text.trim().is_empty() {
-            let w = if blocks[i].kind is .Math { Wish { kind: "math", text: drawn_equation(blocks[i].text) } } else { Wish { kind: "mermaid", text: blocks[i].text.clone() } }
+            let w = if blocks[i].kind is .Math { Wish { kind: "math", text: drawn_equation(blocks[i].text) } } else { Wish { kind: "mermaid", text: if look.is_empty() { blocks[i].text.clone() } else { "$look\n${blocks[i].text}" } } }
             if made.lookup(w.key()) is .Some(d) {
                 blocks[i].src = d.src.clone()
                 blocks[i].px_w = std.num.max(d.w, 1.0).to_u64()

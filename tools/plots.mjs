@@ -16,12 +16,6 @@ function part(path, names, given = '') {
   return `(() => {\n${given}${code}\nreturn { ${names} };\n})()`;
 }
 const run = (code, what) => new Function(`return ${code}`)()[what];
-/** Replaces a piece that has to be there. */
-function swap(text, old, now) {
-  if (text.split(old).length !== 2) throw new Error(`Substance changed: ${old}`);
-  return text.replace(old, () => now);
-}
-
 const look = part('convex/docStyleConfig.ts', 'resolveStyle, DEFAULT_DOC_STYLE');
 const svg = part('src/lib/plotSvg.ts', 'colourMatcher, markPlot, plotMark, recolourPlot, plotStyleNote');
 const plots = part('src/lib/plots.ts', 'svgToPng, plotInDesign, MAX_SVG_BYTES', 'const { colourMatcher, markPlot, plotMark, recolourPlot } = svg;\n');
@@ -30,14 +24,6 @@ const { resolveStyle, DEFAULT_DOC_STYLE, note } = new Function(`const a = ${look
 const light = resolveStyle(DEFAULT_DOC_STYLE, 'light');
 
 const device = run(part('src/lib/plotDevice.ts', 'PLOT_DEVICE_SETUP', 'const WEBR_PLOT_PACKAGES = [];\n').replaceAll('import.meta.url', '""'), 'PLOT_DEVICE_SETUP');
-let style = run(part('src/lib/rStyle.ts', 'rStyleCode', 'const PLOT_SIZE = {}, plotSize = null, wantsInteractive = null;\n'), 'rStyleCode')(light, 'r');
-// Variables of the pages stay apart from it, and ggplot2 isn't loaded for code that doesn't use it.
-style = swap(style, '}, envir = globalenv())', '}, envir = as.environment("substance"))');
-style = swap(style, 'options(substance.plot.zoom = .apply)\n  .apply()', `.zoom <- 1
-  there <- function() "ggplot2" %in% loadedNamespaces()
-  options(substance.plot.zoom = function(zoom) { .zoom <<- zoom; if (there()) .apply(zoom) })
-  if (there()) .apply() else setHook(packageEvent("ggplot2", "onLoad"), function(...) .apply(.zoom))`);
-
 const script = `const look = ${look};
 const svg = ${svg};
 const plots = ${plots};
@@ -45,7 +31,20 @@ const { resolveStyle, DEFAULT_DOC_STYLE } = look;
 /** The design that R draws in. */
 export const LIGHT = resolveStyle(DEFAULT_DOC_STYLE, 'light');
 export const MOST = plots.MAX_SVG_BYTES;
-export const mark = (text) => svg.markPlot(text, LIGHT);
+/** The design of a page, from what design.blood says of it. A colour that isn't the preset's own is the writer's. */
+export function lookOf(json) {
+  if (!json) return LIGHT;
+  const { preset, chartFont, gridlines, textSize, colors } = JSON.parse(json);
+  const same = (a, b) => a.toLowerCase() === b.toLowerCase();
+  let settings = { preset, chartFont, gridlines, textSize };
+  const plain = resolveStyle(settings, 'light').colors;
+  if (!same(plain.paper, colors.paper) || !same(plain.ink, colors.ink)) settings = { ...settings, paper: colors.paper, ink: colors.ink };
+  if (!same(resolveStyle(settings, 'light').colors.accent, colors.accent)) settings = { ...settings, accent: colors.accent };
+  return { ...resolveStyle(settings, 'light'), colors };
+}
+export const mark = (text, look) => svg.markPlot(text, look);
+/** What a block says about plots in a design that follow it by themselves. */
+export const noteOf = (look) => svg.plotStyleNote(look.key, true);
 export const base64 = (blob) => new Promise((done, fail) => {
   const reader = new FileReader();
   reader.onload = () => done(reader.result.slice(reader.result.indexOf(',') + 1));
@@ -98,21 +97,17 @@ export async function face(text, mode) {
   } finally { URL.revokeObjectURL(url); }
 }
 `;
-for (const text of [script, device, style]) if (text.includes('"###')) throw new Error('This can not stand in a Blood text.');
+for (const text of [script, device]) if (text.includes('"###')) throw new Error('This can not stand in a Blood text.');
 
 writeFileSync(new URL('../rplots.blood', import.meta.url), `/// How plots are drawn as SVG, and put in the design for a light or a dark page. Made from Substance by
 /// \`tools/plots.mjs\`: change it there, not here.
 namespace blocks
 
-/// What a block says about plots that follow the design, in Substance's words: the design they are drawn in.
+/// What a block says about plots in the usual design, in Substance's words.
 pub const PLOT_NOTE: str = ${JSON.stringify(note(light.key, true))}
 
 /// Draws plots with svglite: \`.substance_plots_open()\` and \`.substance_plots_close()\`.
 pub const PLOT_DEVICE: str = r###"${device}
-"###
-
-/// Gives plots the look of the page, for ggplot2 and for R's own.
-pub const PLOT_STYLE: str = r###"${style}
 "###
 
 /// Recolours a plot and makes a picture of it. The two hidden pages load this.
