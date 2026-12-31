@@ -1,0 +1,368 @@
+/// The look of the window, and what is open around the page: the menu of the page, the search, the
+/// list of shortcuts, and the undo of a page that was deleted. `frontview.blood` draws it.
+namespace blocks
+
+/// What is open. One of them at a time.
+@derive(Copy, Eq)
+pub enum Over { None, More, Quick, Find, Keys }
+
+pub enum FrontPress {
+    Shade { to: Shades }, Side, More, Quick, Find, Keys, Shut
+    /// Another row of the search, or another place where the words are.
+    Step { by: i64 }
+    Choose { at: u64 }
+    /// Shows the page as readers get it.
+    Look
+    Save { web: bool }
+    Print, Move, Drop, Undo
+}
+
+/// A page that was deleted, to put it back.
+pub struct Gone { pub file: str, pub title: str, pub text: Vec<u8>, pub base: Option<Vec<u8>>, pub leaf: Option<Leaf> }
+
+/// A row of the search.
+pub struct QuickRow { pub symbol: str, pub label: str, pub hint: str, pub goal: Goal }
+pub enum Goal { Page { file: str }, Do { what: u64 } }
+
+/// Where words are on the page.
+@derive(Copy, Eq, Show)
+pub struct Spotted { pub block: u64, pub from: u64, pub to: u64 }
+
+pub struct Front {
+    /// What was chosen, and whether that is dark at the moment.
+    pub shades: Shades = .System
+    pub dark: bool = false
+    pub narrow: bool = false
+    pub over: Over = .None
+    /// What is typed in the search, or to find on the page, and the row or place that was chosen.
+    pub text: str = ""
+    pub pick: u64 = 0
+    pub rows: Vec<QuickRow> = []
+    pub found: Vec<Spotted> = []
+    /// The edit that `found` was made after.
+    pub at_rev: u64 = 0
+    pub gone: Option<Gone> = .None
+    /// For how many seconds that has been offered.
+    pub gone_for: u64 = 0
+    /// Whether the window of the preview is open, and which page it has.
+    pub peeking: bool = false
+    pub peeked: str = ""
+}
+
+pub fn Front.of(p: Prefs) -> Front { Front { shades: shades_of(p.shades), narrow: p.narrow } }
+
+pub fn Front.prefs(f: Front, dev: bool) -> Prefs { Prefs { dev, shades: f.shades.name(), narrow: f.narrow } }
+
+/// The width of the side bar.
+pub fn Front.side(f: Front) -> f32 { if f.narrow { 0.0 } else { SIDE } }
+
+/// Follows macOS when it turns dark or light.
+pub fn State.look_again(mut s: State) needs { ui.WindowHost, std.sys.Env, std.sys.Fs } {
+    s.front.dark = match s.front.shades { .Dark => true, .Light => false, .System => mac_is_dark() }
+    let _ = ui.WindowHost.set_theme(s.window, if s.front.dark { 0 } else { 1 })
+}
+
+pub fn State.set_shades(mut s: State, to: Shades) needs { ui.WindowHost, std.sys.Env, std.sys.Fs } {
+    s.front.shades = to
+    s.look_again()
+    let _ = write_prefs(folder(), s.front.prefs(s.set.dev))
+}
+
+pub fn State.turn_side(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    s.front.narrow = !s.front.narrow
+    let _ = write_prefs(folder(), s.front.prefs(s.set.dev))
+}
+
+
+pub fn quick_id() -> ui.Id { ui.key("root").child("quick").child("panel").child("words") }
+pub fn find_id() -> ui.Id { ui.key("root").child("findfield").child("words") }
+pub fn over_id() -> ui.Id { ui.key("root").child("over").child("panel") }
+
+// --- Finding ------------------------------------------------------------------
+
+/// Where `words` are in the text, whether in capitals or not.
+pub fn places_of(blocks: [Block], words: str) -> Vec<Spotted> {
+    let out: Vec<Spotted> = []
+    let look = lower(words)
+    if look.is_empty() { return out }
+    for i in 0..blocks.len {
+        if blocks[i].text.len() < look.len() { continue }
+        let text = lower(blocks[i].text)
+        let from: u64 = 0
+        while true {
+            let at = text.find_from(look, from) catch { _ => break }
+            out.push(Spotted { block: i, from: at, to: at + look.len() })
+            from = at + look.len()
+        }
+    }
+    out
+}
+
+/// Looks for the words again after an edit.
+pub fn State.find_again(mut s: State) {
+    if !(s.front.over is .Find) || s.front.at_rev == s.ed.rev + 1 { return }
+    s.front.found = places_of(s.ed.blocks, s.front.text)
+    s.front.at_rev = s.ed.rev + 1
+    s.front.pick = std.num.min(s.front.pick, std.num.max(s.front.found.len(), 1) - 1)
+}
+
+/// Selects the place that was chosen and brings it in sight.
+priv fn State.show_place(mut s: State) needs { Ruler } {
+    if s.front.pick >= s.front.found.len() { return }
+    let p = s.front.found[s.front.pick]
+    s.ed.go(Pos { block: p.block, at: p.from }, false)
+    s.ed.go(Pos { block: p.block, at: p.to }, true)
+    s.reveal(90.0)
+}
+
+/// The things that the search can do besides opening a page.
+const DEEDS: [(str, str, str); 13] = [
+    ("New page", "square.and.pencil", "⌘N"), ("New folder", "folder.badge.plus", ""), ("Import a document", "square.and.arrow.down", "⌘O"), ("Open from Substance", "icloud", "")
+    ("Preview this page", "eye", "⇧⌘P"), ("Publish this page", "paperplane", ""), ("Data files of this page", "tablecells", ""), ("Find in this page", "magnifyingglass", "⌘F")
+    ("Help", "questionmark.circle", "⌘/"), ("Keyboard shortcuts", "keyboard", ""), ("Settings", "gearshape", "⌘,"), ("Light or dark", "circle.lefthalf.filled", ""), ("Hide or show the side bar", "sidebar.left", "⌘\\")
+]
+
+priv fn deed(what: u64, dark: bool) -> Msg {
+    match what {
+        0 => .NewPage
+        1 => .AskFolder
+        2 => .Import
+        3 => .DocsOpen
+        4 => .Front { press: .Look }
+        5 => .Desk { press: .Open }
+        6 => .Data { press: .Open }
+        7 => .Front { press: .Find }
+        8 => .Help { press: .Open }
+        9 => .Front { press: .Keys }
+        10 => .SettingsOpen
+        11 => .Front { press: .Shade { to: if dark { .Light } else { .Dark } } }
+        _ => .Front { press: .Side }
+    }
+}
+
+/// The words around a place in a text, on one line.
+pub fn around(text: str, at: u64) -> str {
+    let from = text.floor_char_boundary(at - std.num.min(at, 24))
+    let to = text.floor_char_boundary(std.num.min(at + 60, text.len()))
+    let out = text[from..to].clone().replace("\n", " ").replace(CELL, " ").replace(ROW_END, " ").replace(OBJECT, "")
+    if from > 0 { "…$out" } else { out }
+}
+
+/// The rows of the search: pages by their title, then by what is on them, then what can be done.
+pub fn State.look_up(mut s: State) {
+    let words = lower(s.front.text.trim())
+    let out: Vec<QuickRow> = []
+    let inside: Vec<QuickRow> = []
+    for i in 0..s.pages.len() {
+        if out.len() >= 8 { break }
+        let p = s.pages[i]
+        if words.is_empty() {
+            if i != s.open && out.len() < 5 { out.push(QuickRow { symbol: "doc.text", label: p.title.clone(), hint: "", goal: .Page { file: p.file.clone() } }) }
+            continue
+        }
+        if lower(p.title).contains(words) { out.push(QuickRow { symbol: "doc.text", label: p.title.clone(), hint: if i == s.open { "Open now" } else { "" }, goal: .Page { file: p.file.clone() } }) }
+        else if inside.len() < 6 {
+            let at = lower(p.text).find(words) catch { _ => continue }
+            inside.push(QuickRow { symbol: "text.magnifyingglass", label: p.title.clone(), hint: around(p.text, at), goal: .Page { file: p.file.clone() } })
+        }
+    }
+    for k in 0..DEEDS.len {
+        if words.is_empty() && (k == 7 || k == 11) || !lower(DEEDS[k].0).contains(words) { continue }
+        inside.push(QuickRow { symbol: DEEDS[k].1.clone(), label: DEEDS[k].0.clone(), hint: DEEDS[k].2.clone(), goal: .Do { what: k } })
+    }
+    for r in inside { if out.len() < 11 { out.push(r.clone()) } }
+    s.front.rows = move out
+    s.front.pick = 0
+}
+
+priv fn State.choose_row(mut s: State, at: u64, mut cmds: ui.Cmds<Msg>) needs { Ruler, std.sys.Fs, std.sys.Clock } {
+    if at >= s.front.rows.len() { return }
+    let words = s.front.text.trim().clone()
+    let goal = s.front.rows[at].goal.clone()
+    s.shut_front(mut cmds)
+    match goal {
+        .Do(what) => cmds.send(deed(what, s.front.dark))
+        .Page(file) => {
+            for i in 0..s.pages.len() {
+                if s.pages[i].file != file { continue }
+                if i != s.open && !(s.can_leave() && s.show(i)) { return }
+                let by_title = lower(s.pages[i].title).contains(lower(words))
+                if !words.is_empty() && !by_title { let all = places_of(s.ed.blocks, words); if !all.is_empty() { s.front.found = move all; s.front.pick = 0; s.show_place(); s.front.found = [] } }
+                break
+            }
+        }
+    }
+}
+
+/// Closes what is open around the page.
+pub fn State.shut_front(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    s.front.over = .None
+    s.front.text = ""
+    s.front.pick = 0
+    s.front.found = []
+    s.front.rows = []
+    cmds.focus(page_id())
+}
+
+priv fn State.open_front(mut s: State, over: Over, mut cmds: ui.Cmds<Msg>) {
+    s.menu = .None
+    s.link_open = false
+    s.shelf.menu = .None
+    s.set.open = false
+    s.front.over = over
+    s.front.pick = 0
+    s.front.text = ""
+    s.front.found = []
+    s.front.rows = []
+    s.front.at_rev = 0
+    cmds.focus(match over { .Quick => quick_id(), .Find => find_id(), .None => page_id(), _ => over_id() })
+}
+
+pub fn State.front_text(mut s: State, move text: str) needs { Ruler } {
+    s.front.text = move text
+    if s.front.over is .Quick { s.look_up(); return }
+    if !(s.front.over is .Find) { return }
+    s.front.at_rev = 0
+    s.front.pick = 0
+    s.find_again()
+    // The first one after the caret, so that typing on doesn't jump back.
+    let here = s.ed.range().0
+    for i in 0..s.front.found.len() { let p = s.front.found[i]; if p.block > here.block || p.block == here.block && p.from >= here.at { s.front.pick = i; break } }
+    s.show_place()
+}
+
+/// Whether a panel is open that the page has to wait for.
+pub fn State.is_covered(s: State) -> bool { !(s.ai.phase is .Off) || s.key_open || s.desk.open || s.data.open || s.sync.picking || s.shelf.asking.is_some() }
+
+pub fn State.on_front(mut s: State, press: FrontPress, mut cmds: ui.Cmds<Msg>) needs { Ruler, ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    match press {
+        .Shade(to) => { s.set_shades(to); if !s.set.open { cmds.focus(page_id()) } }
+        .Side => { s.turn_side(); cmds.focus(page_id()) }
+        .More => { if !s.is_covered() { s.open_front(.More, mut cmds) } }
+        .Keys => { if !s.is_covered() { s.open_front(.Keys, mut cmds) } }
+        .Quick => { if !s.is_covered() { s.open_front(.Quick, mut cmds); s.look_up() } }
+        .Find => {
+            if s.is_covered() { return }
+            let picked = if s.ed.selecting() && s.ed.range().0.block == s.ed.range().1.block { let (a, z) = s.ed.range(); s.ed.blocks[a.block].text[a.at..z.at].clone() } else { "" }
+            s.open_front(.Find, mut cmds)
+            if !picked.is_empty() && picked.len() < 80 && !picked.contains(OBJECT) && !picked.contains(CELL) { s.front_text(move picked) }
+        }
+        .Shut => s.shut_front(mut cmds)
+        .Step(by) => {
+            let n = if s.front.over is .Quick { s.front.rows.len() } else { s.front.found.len() }
+            if n == 0 { return }
+            s.front.pick = (s.front.pick + (if by < 0 { n - 1 } else { 1 })) % n
+            if s.front.over is .Find { s.show_place() }
+        }
+        .Choose(at) => s.choose_row(if at == std.u64.MAX { s.front.pick } else { at }, mut cmds)
+        .Look => { s.shut_front(mut cmds); s.save(); s.jobs.push(.Peek); cmds.send(.Listen) }
+        .Save(web) => { s.shut_front(mut cmds); s.jobs.push(.Export { web }); cmds.send(.Listen) }
+        .Print => { s.shut_front(mut cmds); s.print_page() }
+        .Move => { let file = s.pages[s.open].file.clone(); s.shut_front(mut cmds); s.ask_shelf(.Move { thing: .Page { file: move file } }, "", mut cmds) }
+        .Drop => { s.shut_front(mut cmds); cmds.send(.DropPage) }
+        .Undo => { s.put_back_page(); cmds.focus(page_id()) }
+    }
+}
+
+// --- A page that was deleted --------------------------------------------------
+
+/// Remembers the open page before it goes to the Trash.
+pub fn State.remember(mut s: State) needs { std.sys.Fs } {
+    let file = s.pages[s.open].file.clone()
+    let text = std.sys.Fs.read("${s.dir}/$file") catch { _ => { s.front.gone = .None; return } }
+    let base: Option<Vec<u8>> = .None
+    if std.sys.Fs.exists("${s.dir}/substance/$file") catch { _ => false } { base = try std.sys.Fs.read("${s.dir}/substance/$file") }
+    let leaf: Option<Leaf> = if s.shelf.tree.leaf(file) is .Some(i) { .Some(s.shelf.tree.leaves[i].clone()) } else { .None }
+    s.front.gone = .Some(Gone { file, title: title_of(s.ed.blocks), text: move text, base: move base, leaf: move leaf })
+    s.front.gone_for = 0
+}
+
+/// Puts it back where it was.
+pub fn State.put_back_page(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let gone = std.mem.replace(mut s.front.gone, .None)
+    let .Some(g) = move gone else { return }
+    if !(s.ai.phase is .Off) || !s.can_leave() { s.front.gone = .Some(move g); return }
+    let ok = true
+    std.sys.Fs.write_atomic("${s.dir}/${g.file}", g.text) catch { _ => { ok = false } }
+    if g.base is .Some(b) { std.sys.Fs.write_atomic("${s.dir}/substance/${g.file}", b) catch { _ => { ok = false } } }
+    if !ok { s.note = "Couldn't put the page back. It is in the Trash."; return }
+    if g.leaf is .Some(l) { s.shelf.tree.leaves.push(l.clone()); s.save_tree() }
+    s.pages = list_pages(s.dir, s.server())
+    for i in 0..s.pages.len() { if s.pages[i].file == g.file { let _ = s.show(i); break } }
+}
+
+/// The offer to put a page back goes after some seconds.
+pub fn State.beat_front(mut s: State) {
+    if s.front.gone is .None { return }
+    s.front.gone_for += 1
+    if s.front.gone_for > 11 { s.front.gone = .None }
+}
+
+// --- Out of the app -----------------------------------------------------------
+
+const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+/// A day as readers see it, from the number of days since 1970.
+pub fn day_text(days: i64) -> str {
+    // Howard Hinnant's way: years that start in March, in groups of 400.
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    "$d ${MONTHS[(m - 1).to_u64()]} $y"
+}
+
+priv fn today() -> str needs { std.sys.Clock } { day_text(std.time.wall_ns() / 86_400_000_000_000) }
+
+/// The title as the name of a file.
+pub fn name_for(title: str) -> str {
+    let out = ""
+    for c in title.chars() { if out.len() > 80 { break }; if c < 32 || c == '/' || c == ':' || c == '\\' { out.push("-") } else { out.push_char(c) } }
+    let t = out.trim().clone()
+    while t.starts_with(".") { t = t[1..t.len()].clone() }
+    if t.is_empty() { "Untitled" } else { t }
+}
+
+/// The page for the window of the preview, when it doesn't have it yet.
+pub fn State.next_peek(mut s: State, front: bool) -> Option<Peek> needs { std.sys.Fs, std.sys.Clock } {
+    if !front && (!s.front.peeking || s.saved != s.ed.rev) || s.pages.is_empty() { return .None }
+    let now = "${s.pages[s.open].file} ${s.ed.rev} ${s.draw.made.len()}"
+    if !front && now == s.front.peeked { return .None }
+    s.front.peeking = true
+    s.front.peeked = move now
+    .Some(Peek { title: title_of(s.ed.blocks), article: article_of(s.ed.blocks, s.draw.made, .Near, today()), front })
+}
+
+/// Asks where to, and writes the page as one file: a web page, or Markdown.
+pub fn State.export_page(mut s: State, web: bool) needs { ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let title = title_of(s.ed.blocks)
+    let kind = if web { "html" } else { "md" }
+    let given = std.os.env("BLOCKS_TEST_SAVE") catch { _ => "" }
+    let opts = ui.desktop.SaveFileOptions { title: .Some(if web { "Export as a web page" } else { "Export as Markdown" }), prompt: .Some("Export"), directory: .None, default_name: .Some("${name_for(title)}.$kind"), allowed_extensions: [kind.clone()] }
+    let to: Option<str> = if given.is_empty() { ui.desktop.save_file(opts) catch { _ => { s.note = "Couldn't export"; return } } } else { .Some("$given.$kind") }
+    let .Some(path) = to else { return }
+    let text = if web { web_page(title, article_of(s.ed.blocks, s.draw.made, .Inside { dir: s.dir.clone() }, today()), resources(), false) } else { to_md(s.ed.blocks) }
+    s.note = "Exported"
+    std.sys.Fs.write_atomic(path, text) catch { _ => { s.note = "Couldn't export" } }
+}
+
+/// Opens the page in the browser, which asks where to print it or saves it as a PDF.
+priv fn State.print_page(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let title = title_of(s.ed.blocks)
+    let dir = "${s.dir}/print"
+    let path = "$dir/${name_for(title)}.html"
+    std.sys.Fs.make_dir_all(dir) catch { _ => {} }
+    // Those of before have been printed.
+    for f in std.sys.Fs.list(dir) catch { _ => [] } { if f.name.ends_with(".html") { std.sys.Fs.remove("$dir/${f.name}") catch { _ => {} } } }
+    let text = web_page(title, article_of(s.ed.blocks, s.draw.made, .Inside { dir: s.dir.clone() }, today()), resources(), true)
+    std.sys.Fs.write_atomic(path, text) catch { _ => { s.note = "Couldn't print"; return } }
+    if !(std.os.env("BLOCKS_TEST_SAVE") catch { _ => "" }).is_empty() { return }
+    let cmd = std.sys.command("/usr/bin/open")
+    cmd.args = [move path]
+    let _done = std.sys.Process.run(cmd) catch { _ => { s.note = "Couldn't print"; return } }
+}

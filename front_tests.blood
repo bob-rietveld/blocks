@@ -1,0 +1,159 @@
+/// The page as readers get it, the search, a deleted page, and the help chat.
+namespace blocks.front_tests
+
+priv fn html(page: Vec<blocks.Block>) -> str {
+    provide { std.sys.MemFs } { blocks.article_of(page, Map.new(), .Near, "31 December 2026") }
+}
+
+test "text on the page can't become code on the web page" {
+    let b = blocks.Block.new(.Text, "<script>alert(1)</script> & \"x\"")
+    let out = html([blocks.Block.new(.Title, "<b>T</b>"), move b])
+    assert !out.contains("<script")
+    assert !out.contains("<b>T")
+    assert out.contains("&lt;script&gt;alert(1)&lt;/script&gt; &amp;")
+}
+
+test "only addresses of the web become links on the web page" {
+    let all = blocks.from_md("[good](https://substance.page/a?b=1&c=2)")
+    all.insert(0, blocks.Block.new(.Title, "T"))?
+    let out = html(all)
+    assert out.contains("href=\"https://substance.page/a?b=1&amp;c=2\"")
+    let bad = blocks.Block { text: "click", urls: ["javascript:alert(1)"], marks: [blocks.LINK for _ in 0..5] }
+    let out2 = html([blocks.Block.new(.Title, "T"), move bad])
+    assert !out2.contains("javascript")
+    assert out2.contains("click")
+}
+
+test "lists, a table and a quote on the web page" {
+    let all = blocks.from_md("- a\n    - b\n- c\n\n1. one\n2. two\n\n| x | y |\n| --- | --- |\n| 1 | 2 |\n\n> q")
+    all.insert(0, blocks.Block.new(.Title, "T"))?
+    let out = html(all)
+    for (open, shut) in [("<ul", "</ul>"), ("<ol", "</ol>"), ("<li", "</li>"), ("<table", "</table>"), ("<tr", "</tr>"), ("<blockquote", "</blockquote>")] {
+        assert out.split(open).len() == out.split(shut).len()
+        assert out.contains(open)
+    }
+    assert out.split("<ul").len() == 3
+    assert out.split("<ol").len() == 2
+}
+
+test "days as readers see them" {
+    assert blocks.day_text(0) == "1 January 1970"
+    assert blocks.day_text(11016) == "29 February 2000"
+    assert blocks.day_text(20818) == "31 December 2026"
+}
+
+test "a title as the name of a file" {
+    assert blocks.name_for("a/b: c") == "a-b- c"
+    assert blocks.name_for("../..") == "-.."
+    assert blocks.name_for("  ") == "Untitled"
+    assert blocks.name_for("Über 日本") == "Über 日本"
+}
+
+test "finding words on a page" {
+    let all: Vec<blocks.Block> = [blocks.Block.new(.Title, "Nile"), blocks.Block.new(.Text, "The nile, the NILE."), blocks.Block.new(.Text, "aaaa")]
+    let found = blocks.places_of(all, "nile")
+    assert found.len() == 3
+    assert found[2] == blocks.Spotted { block: 1, from: 14, to: 18 }
+    assert blocks.places_of(all, "aa").len() == 2
+    assert blocks.places_of(all, "").is_empty()
+}
+
+test "the words around a place are cut between letters" {
+    let text = "日本語日本語日本語日本語 here 日本語日本語日本語日本語日本語日本語日本語日本語"
+    for at in 0..text.len() { if text.is_char_boundary(at) { assert !blocks.around(text, at).is_empty() } }
+}
+
+test "a deleted page comes back where it was" {
+    provide { std.sys.Host, blocks.FlatRuler } {
+        let td = std.r#test.TempDir.with_prefix("blocks")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.join("pages")?
+        let s = blocks.State.start(dir, blocks.SUBSTANCE, 0)
+        s.add_page()
+        s.ed.type_text("Second")
+        s.save()
+        let file = s.pages[s.open].file.clone()
+        let had = std.sys.Fs.read_text("$dir/$file")?
+        s.shelf.tree.leaves.push(blocks.Leaf { file: file.clone(), quiet: true })
+        s.remember()
+        std.sys.Fs.remove("$dir/$file")?
+        s.shelf.tree.forget(file)
+        s.pages.remove(s.open)?
+        assert s.show(0)
+        s.put_back_page()
+        assert s.pages[s.open].file == file
+        assert std.sys.Fs.read_text("$dir/$file")? == had
+        assert s.quiet()
+        assert s.front.gone is .None
+    }
+}
+
+test "the search finds titles first, then what is on a page, then what the app can do" {
+    let s = blocks.State { ed: blocks.Editor.empty(), pages: [blocks.Page { file: "3.json", title: "Trees", text: "about a preview" }, blocks.Page { file: "2.json", title: "Preview notes", text: "" }] }
+    s.front.over = .Quick
+    s.front.text = "PREVIEW"
+    s.look_up()
+    assert [r.label.clone() for r in s.front.rows] == ["Preview notes", "Trees", "Preview this page"]
+}
+
+// --- The help chat ------------------------------------------------------------
+
+const TOLD: str = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"S1\"}}\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hé \\\"you\\\"\"}}\n"
+const TOOL: str = "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"read_guide\",\"input\":{}}}\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"page\\\": \\\"r\"}}\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\".md\\\"}\"}}\n"
+
+test "an answer goes back to Claude as it came, wherever the bytes were cut" {
+    let bytes = std.bytes.of_str("$TOLD$TOOL")
+    for cut in 0..bytes.len() {
+        let a = blocks.HelpAnswer {}
+        let text = a.feed(bytes.slice(0, cut))
+        text.push(a.feed(bytes.slice(cut, bytes.len())))
+        assert text == "Hé \"you\""
+        let (json, uses) = a.content()
+        assert json == "[{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"S1\"},{\"type\":\"text\",\"text\":\"Hé \\\"you\\\"\"},{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"read_guide\",\"input\":{\"page\": \"r.md\"}}]"
+        assert uses.len() == 1 && uses[0].ok
+    }
+}
+
+test "what a model did before another took over is left out, except its words" {
+    let a = blocks.HelpAnswer {}
+    let _ = a.feed(std.bytes.of_str("$TOLD${TOOL}data: {\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"fallback\",\"from\":{\"model\":\"a\"},\"to\":{\"model\":\"b\"}}}\ndata: {\"type\":\"content_block_start\",\"index\":4,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"zz\"}}\n"))
+    let (json, uses) = a.content()
+    assert json == "[{\"type\":\"text\",\"text\":\"Hé \\\"you\\\"\"},{\"type\":\"fallback\",\"from\":{\"model\":\"a\"},\"to\":{\"model\":\"b\"}},{\"type\":\"redacted_thinking\",\"data\":\"zz\"}]"
+    assert uses.is_empty()
+}
+
+test "a tool with broken input isn't used" {
+    let a = blocks.HelpAnswer {}
+    let _ = a.feed(std.bytes.of_str("data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"make_page\",\"input\":{}}}\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"mark\"}}\n"))
+    let (json, uses) = a.content()
+    assert !uses[0].ok
+    let _ = std.json.Value.parse(json)?
+}
+
+test "the request to Claude is JSON, with the talk in it" {
+    let body = blocks.help_body("be \"kind\"", ["{\"role\":\"user\",\"content\":\"a\"}", "{\"role\":\"assistant\",\"content\":[]}"])
+    let c = std.json.Cursor.new(body)
+    assert c.field("messages")?.index(1)?.str_or("role", "")? == "assistant"
+    assert c.field("system")?.index(0)?.str_or("text", "")? == "be \"kind\""
+    assert c.field("tools")?.index(5)?.str_or("name", "")? == "show"
+}
+
+test "a page from an answer has one title" {
+    let p = blocks.page_of_md("# Report\n\nText")
+    assert p[0].kind is .Title && p[0].text == "Report" && p.len() == 2
+    let q = blocks.page_of_md("Text")
+    assert q[0].kind is .Title && q[0].text.is_empty() && q[1].text == "Text"
+}
+
+test "an answer stays inside its panel" {
+    provide { blocks.FlatRuler } {
+        let (bits, h) = blocks.chat_bits("One **two** three four five six seven eight nine ten eleven twelve [thirteen fourteen](https://a.b)\n\n- item\n\n```\nx <- 1\n```", 200.0)
+        assert h > 80.0
+        for b in bits { assert b.x + b.w <= 200.5 && b.y + b.h <= h + 0.5 }
+    }
+}
+
+test "macOS says that it is dark only with the whole name" {
+    assert blocks.says_dark(std.bytes.of_str("bplist00..\x5f\x10\x13AppleInterfaceStyle.."))
+    assert !blocks.says_dark(std.bytes.of_str("bplist00..\x5f\x10\x25AppleInterfaceStyleSwitchesAutomatically"))
+}

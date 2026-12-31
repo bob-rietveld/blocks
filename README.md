@@ -9,21 +9,23 @@ A small Mac app for writing in blocks, with Claude built in. It is the companion
 ## What it does
 
 - **Blocks:** headings, lists, to-dos, quotes, code, tables and pictures. Type `/` to choose one, or use Markdown.
-- **R:** type `/r` or ```` ```{r} ```` for a block of R code, and press Cmd+Enter to run it. Tables, plots and text show under the code. "Hide R code" at the top leaves only the results on that page; click a result to see its code. `library(tidyverse)` and other packages load by themselves.
+- **R:** type `/r` or ```` ```{r} ```` for a block of R code, and press Cmd+Enter to run it. Tables, plots and text show under the code. "Hide R code" under the three dots leaves only the results on that page; click a result to see its code. `library(tidyverse)` and other packages load by themselves.
 - **Data files:** "Data" at the top right has the CSV, TSV and Parquet files that the R code on the page reads. They work without internet.
 - **Claude:** press Cmd+J to ask for text or changes. You need your own Claude API key, which is kept in the Mac's keychain.
+- **Preview:** a window with the page as readers get it, which follows what you type. Nothing leaves your Mac.
+- **Help:** a chat that knows Substance's own guide and this app, and can do things for you. It uses the same Claude key.
+- **Search:** Cmd+P finds pages by their title and by what is on them, and everything the app can do. Cmd+F finds words on the page.
+- **Export:** Markdown, a web page in one file, or print and PDF.
 - **Import:** Word, Excel, PowerPoint, OpenDocument, RTF, EPUB, PDF, web pages, CSV and Markdown.
 - **Folders:** put pages in folders, and folders in folders. They stay the same as the folders in Substance.
 - **More blocks:** equations, diagrams, notes, tabs, columns, sliders and other controls, references, footnotes and dashboards, the way Substance has them.
 - **Substance:** open your documents, change them on your Mac, and publish them as articles. Publishing always asks first.
 
-Settings, at the bottom left, has the Claude key, the connection with Substance and which server that is. The buttons at the top right are about the page that is open.
+Settings, at the bottom left, has the Claude key, the connection with Substance, light or dark, and which server is used. The buttons at the top right are about the page that is open.
 
 Pages are saved on your Mac, in `~/Library/Application Support/Blocks`.
 
 ## Substance
-
-![A document from Substance open in Blocks](docs/document.png)
 
 Choose "Open from Substance" in the sidebar for a list of your documents. A page of your own becomes a private document when you send it from the Substance panel. From then on the page and the document stay the same:
 
@@ -66,6 +68,18 @@ Press "Data" at the top right to add files, or to fetch one from a web address. 
 
 This needs a Substance that has the addresses for it ([bob-rietveld/substance#254](https://github.com/bob-rietveld/substance/pull/254)). With an older one the list stays on this Mac.
 
+## Preview
+
+![The preview of a page](docs/preview.png)
+
+"Preview" at the top right, or Cmd+Shift+P, shows the page the way Substance shows an article, with the same type, tables and tabs. It changes as you type. The name and colours of your publication aren't in it, and sliders don't move there.
+
+## Help
+
+![The help chat](docs/help.png)
+
+The question mark at the top right, or Cmd+/, opens a chat that answers questions about Blocks and Substance. It reads the guide that Substance's own help chat has, which comes with the app. It can read the open page, open and make pages, and open the panels of the app. It can't change your text, and it never sends or publishes: you press that button. Questions go to Claude with your own key, with the page only when the question needs it.
+
 ## Build it
 
 You need a Mac with Apple silicon, macOS 15 or later, Apple's command line tools (`xcode-select --install`) and Blood 0.0.26.
@@ -75,7 +89,7 @@ You need a Mac with Apple silicon, macOS 15 or later, Apple's command line tools
 open Blocks.app
 ```
 
-The build is signed for local use only.
+The build is signed for local use only. `tools/release.sh` makes a zip of it, about 3.5 MB. To give that to other people without a warning from macOS, it has to be signed and notarized with an Apple developer account.
 
 ## Not there yet
 

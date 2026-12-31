@@ -84,6 +84,12 @@ pub enum Msg {
     /// The panel for data files.
     Data { press: DataPress }
     DataText { text: str }
+    /// What is around the page: see `front.blood`.
+    Front { press: FrontPress }
+    FrontText { text: str }
+    /// The help chat: see `help.blood`.
+    Help { press: HelpPress }
+    HelpText { text: str }
 }
 
 pub enum Drag {
@@ -181,6 +187,8 @@ pub struct State {
     pub draw: Drawing = Drawing {}
     pub set: Settings = Settings {}
     pub shelf: Shelf = Shelf {}
+    pub front: Front = Front {}
+    pub help: Help = Help {}
     /// The logo on the graphics card; 0 when it isn't there.
     pub logo: u32 = 0
     /// Pictures of equations and diagrams that have to be made.
@@ -331,7 +339,7 @@ priv fn State.scroll_to(mut s: State, y: f32) {
 }
 
 /// Scrolls so the caret is in sight, with `room` points below it.
-priv fn State.reveal(mut s: State, room: f32) needs { Ruler } {
+pub fn State.reveal(mut s: State, room: f32) needs { Ruler } {
     s.layout()
     let line = s.lay.lines[s.lay.line_of(s.ed.caret)]
     if line.y < s.scroll + BAR + 12.0 { s.scroll_to(line.y - BAR - 24.0) }
@@ -367,6 +375,7 @@ pub fn State.save(mut s: State) needs { std.sys.Fs } {
     let rev = s.ed.rev
     let blocks = if s.ai.base is .Some(base) { base.blocks.clone() } else { s.ed.blocks.clone() }
     s.pages[s.open].title = title_of(blocks)
+    s.pages[s.open].text = text_of(blocks)
     if write_page(s.dir, s.pages[s.open].file, blocks, s.sent) { s.saved = rev; s.note = "Saved" } else { s.note = "Couldn't save" }
 }
 
@@ -388,6 +397,7 @@ pub fn State.show(mut s: State, at: u64) -> bool needs { std.sys.Fs, std.sys.Clo
     s.form = .None
     s.note = ""
     s.follow()
+    if s.front.over is .Find { s.front.over = .None; s.front.found = [] }
     let first = if s.ed.blocks[0].text.is_empty() { Pos {} } else { s.ed.last() }
     s.ed.go(first, false)
     true
@@ -453,9 +463,10 @@ pub fn State.add_page_of(mut s: State, move blocks: Vec<Block>) needs { std.sys.
 /// Moves the page to the Trash and opens the one next to it.
 pub fn State.drop_page(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     s.save()
+    s.remember()
     let cmd = std.sys.command("/usr/bin/trash")
     cmd.args = ["${s.dir}/${s.pages[s.open].file}"]
-    let _done = std.sys.Process.run(cmd) catch { _ => { s.note = "Couldn't delete"; return } }
+    let _done = std.sys.Process.run(cmd) catch { _ => { s.note = "Couldn't delete"; s.front.gone = .None; return } }
     std.sys.Fs.remove("${s.dir}/substance/${s.pages[s.open].file}") catch { _ => {} }
     s.shelf.tree.forget(s.pages[s.open].file)
     s.save_tree()
@@ -929,6 +940,11 @@ priv fn State.chord(mut s: State, ch: u32, mods: ui.Mods, mut cmds: ui.Cmds<Msg>
         'd' => s.ed.duplicate()
         'n' => { cmds.send(.NewPage); return }
         'j' => { s.open_ai(); s.ai_shown(mut cmds); return }
+        'p' => { cmds.send(.Front { press: if mods.shift { .Look } else { .Quick } }); return }
+        'f' => { cmds.send(.Front { press: .Find }); return }
+        'g' => { if s.front.over is .Find { cmds.send(.Front { press: .Step { by: if mods.shift { -1 } else { 1 } } }) }; return }
+        '/' => { cmds.send(.Help { press: if s.help.open { .Close } else { .Open } }); return }
+        '\\' => { cmds.send(.Front { press: .Side }); return }
         _ => return
     }
     s.edited(mut cmds)
@@ -952,7 +968,7 @@ priv fn State.on_key(mut s: State, key: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cm
         .Delete => { s.ed.delete(mods.opt); s.edited(mut cmds) }
         .Space => { s.ed.space(); s.edited(mut cmds) }
         .Tab => { s.ed.indent(!mods.shift); s.edited(mut cmds) }
-        .Escape => { if s.ed.selecting() { let c = s.ed.caret; s.ed.go(c, false) } }
+        .Escape => { if s.front.over is .Find { cmds.send(.Front { press: .Shut }) } else if s.ed.selecting() { let c = s.ed.caret; s.ed.go(c, false) } }
         .Up => { if mods.cmd && mods.shift { s.ed.shift(false); s.edited(mut cmds) } else { s.arrow(key, mods) } }
         .Down => { if mods.cmd && mods.shift { s.ed.shift(true); s.edited(mut cmds) } else { s.arrow(key, mods) } }
         .Left => s.arrow(key, mods)
@@ -992,7 +1008,7 @@ priv fn State.on_text(mut s: State, text: str, mut cmds: ui.Cmds<Msg>) needs { R
     s.edited(mut cmds)
 }
 
-priv fn State.on_event(mut s: State, ev: ui.InputEvent, mut cmds: ui.Cmds<Msg>) needs { Ruler, ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Process } {
+priv fn State.on_event(mut s: State, ev: ui.InputEvent, mut cmds: ui.Cmds<Msg>) needs { Ruler, ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Env } {
     s.page_w = ev.rect.w
     s.page_h = ev.rect.h
     s.layout()
@@ -1012,7 +1028,7 @@ priv fn State.on_event(mut s: State, ev: ui.InputEvent, mut cmds: ui.Cmds<Msg>) 
             if !(s.menu is .None) && n > 0 { s.pick = if dy > 0.0 { std.num.min(s.pick + 1, n - 1) } else { s.pick - std.num.min(s.pick, 1) }; return }
             s.scroll_to(s.scroll + dy); s.hover = .None
         }
-        .Focus => { s.focused = true; s.wake(mut cmds) }
+        .Focus => { s.focused = true; s.look_again(); s.wake(mut cmds) }
         .Blur => { s.focused = false; s.composing = "" }
         .Key { key } => { if s.ai.phase is .Off { s.wake(mut cmds); s.composing = ""; s.on_key(key, ev.mods, mut cmds) } }
         .Text { text } => { if s.ai.phase is .Off { s.wake(mut cmds); s.composing = ""; s.on_text(text, mut cmds) } }
@@ -1033,10 +1049,10 @@ priv fn State.pointer(s: State, x: f32, y: f32, away: bool) needs { ui.WindowHos
 
 /// Tells macOS where the caret is, so accents and other input methods work.
 priv fn State.place_ime(s: State) needs { Ruler, ui.WindowHost } {
-    if !s.focused || !(s.ai.phase is .Off) || s.key_open || s.desk.open || s.data.open || s.set.open || s.shelf.asking.is_some() { return }
+    if !s.focused || !(s.ai.phase is .Off) || s.key_open || s.desk.open || s.data.open || s.set.open || s.shelf.asking.is_some() || !(s.front.over is .None) { return }
     let line = s.lay.lines[s.lay.line_of(s.ed.caret)]
     let x = s.lay.x_of(s.ed.blocks, s.ed.caret)
-    let one: [ui.ImeCursor; 1] = [ui.ImeCursor.at(ui.Rect { x: SIDE + x, y: line.y - s.scroll, w: 2.0, h: line.h }, 0, 0)]
+    let one: [ui.ImeCursor; 1] = [ui.ImeCursor.at(ui.Rect { x: s.front.side() + x, y: line.y - s.scroll, w: 2.0, h: line.h }, 0, 0)]
     let _ = ui.WindowHost.set_ime_cursor(s.window, one)
 }
 
@@ -1064,7 +1080,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler
             cmds.after(std.time.millis(560), .Blink { turn })
         }
         .Listen => {
-            if s.ai.phase is .Writing || s.key_open || s.desk.busy() || s.sync.busy || s.sync.next.is_some() || !s.jobs.is_empty() || !s.runs.is_empty() || !s.asks.is_empty() || s.set.turn_to.is_some() || !s.data.jobs.is_empty() || s.data.doing.len() > 0 { cmds.after(std.time.millis(40), .Listen) }
+            if s.ai.phase is .Writing || s.key_open || s.desk.busy() || s.sync.busy || s.sync.next.is_some() || !s.jobs.is_empty() || !s.runs.is_empty() || !s.asks.is_empty() || s.set.turn_to.is_some() || !s.data.jobs.is_empty() || s.data.doing.len() > 0 || s.help.busy { cmds.after(std.time.millis(40), .Listen) }
         }
         .Save(rev) => { if rev == s.ed.rev { s.save(); s.warm_r(true) } }
         .Pick(at) => {
@@ -1114,6 +1130,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler
         .NewPage => { if s.ai.phase is .Off && s.can_leave() { s.add_page(); cmds.focus(page_id()) } }
         .DropPage => { if s.ai.phase is .Off { s.drop_page(); cmds.focus(page_id()) } }
         .CopyAll => {
+            s.front.over = .None
             s.note = if ui.engine.host_clipboard_write(s.window, to_md(s.ed.blocks)) { "Copied as Markdown" } else { "Couldn't copy" }
             cmds.focus(page_id())
         }
@@ -1121,6 +1138,8 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler
         .Beat(turn) => {
             if turn != s.sync.beat { return }
             s.beat()
+            s.beat_front()
+            if turn == s.sync.beat { s.look_again() }
             if s.sync.next.is_some() || s.sync.busy || !s.data.jobs.is_empty() || !s.runs.is_empty() { cmds.send(.Listen) }
             cmds.after(std.time.millis(1000), .Beat { turn })
         }
@@ -1158,7 +1177,11 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler
         .SettingsOpen => { s.open_settings(mut cmds); cmds.send(.Listen) }
         .SettingsClose => { if s.set.turn_to is .None { s.set.open = false; cmds.focus(page_id()) } }
         .Server(dev) => { s.choose_server(dev); cmds.send(.Listen); cmds.focus(settings_id()) }
-        .Code(show) => { s.show_code(show); cmds.focus(page_id()) }
+        .Front(press) => s.on_front(press, mut cmds)
+        .FrontText(text) => s.front_text(move text)
+        .Help(press) => s.on_help(press, mut cmds)
+        .HelpText(text) => { s.help.text = move text }
+        .Code(show) => { s.front.over = .None; s.show_code(show); cmds.focus(page_id()) }
         .FoldFolder(id) => {
             if s.shelf.tree.find(id) is .Some(i) { s.shelf.tree.folders[i].folded = !s.shelf.tree.folders[i].folded; s.save_tree() }
             cmds.focus(page_id())
@@ -1208,6 +1231,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler
         .Import => { if s.ai.phase is .Off && !s.key_open { s.jobs.push(.PickDocs) } }
     }
     s.layout()
+    s.find_again()
 }
 
 /// Closes the panel for a link, with the caret after the words.

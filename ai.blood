@@ -49,6 +49,9 @@ pub enum Job {
     /// Not for Claude: things to ask for with a macOS panel.
     PickPicture
     PickDocs
+    /// Shows the page in the window of the preview, or writes it to a file.
+    Peek
+    Export { web: bool }
     Desk { want: Want }
 }
 

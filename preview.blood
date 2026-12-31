@@ -1,0 +1,177 @@
+/// The preview: a window that shows the open page as its readers will get it, and that follows what is
+/// typed. It is this same program, started again as `blocks --preview FOLDER FONTS`. Nothing is sent
+/// anywhere: the page comes in on standard input, and a small server that only this Mac can reach hands
+/// it to the web view. The window closes with Blocks.
+namespace blocks
+
+/// What the page may do: show what this server gives, and nothing from elsewhere.
+const PREVIEW_RULES: str = "default-src 'none'; img-src 'self' data:; font-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'"
+
+/// A page to show. With `front`, its window opens or comes to the front.
+pub struct Peek { pub title: str, pub article: str, pub front: bool }
+
+@derive(std.Json)
+priv struct Shown { title: str, article: str, front: bool }
+
+const PREVIEW_STYLE: str = r##"
+html{scroll-padding-top:60px}
+.bar{position:sticky;top:0;z-index:2;display:flex;align-items:center;justify-content:space-between;gap:8px 20px;padding:8px 20px;background:#2b2523;color:#f8f5f1;font:13.5px/1.4 var(--sans)}
+.bar p{display:flex;flex-wrap:wrap;gap:2px 12px;align-items:baseline;margin:0}
+.bar strong{font-weight:600;letter-spacing:.06em;text-transform:uppercase;font-size:12px;color:#e2c07c}
+.bar button{flex:none;padding:5px 12px;border:1px solid rgb(248 245 241/45%);border-radius:2px;background:none;color:inherit;font:inherit;font-weight:500;cursor:pointer}
+.bar button:hover{background:rgb(248 245 241/12%)}
+.bar button:focus-visible{outline:2px solid #e2c07c;outline-offset:2px}
+"##
+
+/// Asks for changes, keeps the place on the page, and has links open in the browser.
+const PREVIEW_SCRIPT: str = r##"
+let seen='';const main=document.querySelector('main');
+const post=(to,body)=>fetch(to,{method:'POST',body:body||''}).catch(()=>{});
+async function look(){try{const r=await fetch('page?'+seen);if(r.status===200){const p=await r.json();seen=p.stamp;
+const open=[...main.querySelectorAll('.pub-tab-row')].map((x)=>[...x.children].findIndex((b)=>b.getAttribute('aria-selected')==='true'));
+const y=scrollY;main.innerHTML=p.article;[...main.querySelectorAll('.pub-tab-row')].forEach((x,i)=>{if(open[i]>0&&x.children[open[i]])x.children[open[i]].click()});scrollTo(0,y);}}catch{}setTimeout(look,400);}
+look();
+document.addEventListener('click',(e)=>{const a=e.target.closest&&e.target.closest('a[href]');if(!a)return;const to=a.getAttribute('href');if(to.startsWith('#'))return;e.preventDefault();post('go',to);});
+document.querySelector('.bar button').addEventListener('click',()=>post('close'));
+addEventListener('keydown',(e)=>{if((e.metaKey&&(e.key==='w'||e.key==='q'))||e.key==='Escape'){e.preventDefault();post('close');}});
+"##
+
+/// The page around the article.
+pub fn preview_page() -> str {
+    "<!doctype html><html lang=\"\"><meta charset=\"utf-8\"><title>Preview</title><style>${near_fonts()}$WEB_STYLE$PREVIEW_STYLE</style><body><aside class=\"bar\" aria-label=\"Preview\"><p><strong>Preview</strong><span>How readers see this page once you publish it. Only you see this window.</span></p><button type=\"button\">Back to editing</button></aside><main></main><script>$TAB_SCRIPT$PREVIEW_SCRIPT</script></body></html>"
+}
+
+/// The files that the page can ask for: pictures of the pages and the app's own fonts.
+priv fn preview_file(dir: str, fonts: str, path: str) -> Option<(str, Vec<u8>)> needs { std.sys.Fs } {
+    let (file, kind): (str, str) = if path.starts_with("images/") && is_picture_name(path[7..path.len()]) { ("$dir/$path", if path.ends_with(".png") { "image/png" } else if path.ends_with(".gif") { "image/gif" } else if path.ends_with(".webp") { "image/webp" } else { "image/jpeg" }) }
+        else if path.starts_with("fonts/") && path.ends_with(".ttf") && is_picture_name(path[6..path.len()].clone()) { ("$fonts/$path", "font/ttf") }
+        else { return .None }
+    let body = std.sys.Fs.read(file) catch { _ => return .None }
+    .Some((kind.clone(), move body))
+}
+
+priv fn answer_preview(listener: std.os.Fd, secret: str, dir: str, fonts: str, now: view std.sync.Mutex<str>) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    while true {
+        let fd = std.sys.Net.accept(listener) catch { _ => { std.time.sleep(std.time.millis(20)); continue } }
+        let (status, kind, body): (str, str, Vec<u8>) = ("404 Not Found", "text/plain", [])
+        let ends = false
+        if read_request(fd) is .Some(asked) {
+            let parts = asked.0.split(" ")
+            if parts.len() >= 2 && parts[1].starts_with("/$secret/") {
+                let path = parts[1][(secret.len() + 2)..parts[1].len()].clone()
+                if path.is_empty() { status = "200 OK"; kind = "text/html; charset=utf-8"; body = std.bytes.of_str(preview_page()) }
+                else if path.starts_with("page?") {
+                    let text = now.with { mut t => t.clone() }
+                    let stamp = "${std.hash.xxh64(std.bytes.of_str(text), 1)}"
+                    if text.is_empty() || path[5..path.len()] == stamp { status = "204 No Content" }
+                    else { status = "200 OK"; kind = "application/json"; body = std.bytes.of_str("{\"stamp\":\"$stamp\",\"article\":${std.json.encode(text)}}") }
+                }
+                else if path == "close" { status = "204 No Content"; ends = true }
+                else if path == "go" {
+                    status = "204 No Content"
+                    let to = web_address(std.text.from_utf8_slice(asked.1) catch { _ => "" })
+                    if !to.is_empty() { let cmd = std.sys.command("/usr/bin/open"); cmd.args = [move to]; let _done: Option<std.sys.Output> = try std.sys.Process.run(cmd) }
+                }
+                else if preview_file(dir, fonts, path) is .Some(f) { status = "200 OK"; kind = f.0.clone(); body = f.1.clone() }
+            }
+        }
+        let head = "HTTP/1.1 $status\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nContent-Security-Policy: $PREVIEW_RULES\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+        std.sys.Net.send(fd, std.bytes.of_str(head)) catch { _ => {} }
+        if !body.is_empty() { std.sys.Net.send(fd, body) catch { _ => {} } }
+        std.sys.Net.shutdown_write(fd) catch { _ => {} }
+        std.sys.Net.close_quiet(move fd)
+        if ends { std.os.exit(0) }
+    }
+}
+
+/// Takes in the page each time it changes, and ends the program when Blocks is gone.
+priv fn read_pages(now: view std.sync.Mutex<str>, sight: std.sync.Atomic<u64>) needs { std.sys.Stdio, std.os.Libc } {
+    let rest: Vec<u8> = []
+    let chunk = std.bytes.Bytes.new()
+    while true {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk) catch { _ => 0 }
+        if n == 0 { std.os.exit(0) }
+        for b in chunk.view_of() {
+            if b != '\n' { rest.push(b); continue }
+            let line = std.text.from_utf8_slice(rest) catch { _ => "" }
+            rest.clear()
+            let p = std.json.decode<Shown>(line) catch { _ => continue }
+            now.with { mut t => t = p.article.clone() }
+            if p.front { let _ = sight.fetch_add(1, .Relaxed) }
+        }
+    }
+}
+
+/// Runs the window. `shows` is false in a test, which then only has the server, whose address goes to standard output.
+pub fn run_preview(dir: str, fonts: str, shows: bool) -> u8 needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks, WebKit } {
+    let bytes = std.sys.Random.bytes(24) catch { _ => return 1 }
+    let secret = std.enc.base64_str(bytes, .UrlNoPad)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { _ => return 1 }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) catch { _ => return 1 }
+    let address = "http://127.0.0.1:$port/$secret/"
+    let now = std.sync.Mutex.new("")
+    let sight = std.sync.Atomic.new(0u64)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..5 { tasks.push_linear(fork { answer_preview(listener, secret, dir, fonts, now) }) }
+        tasks.push_linear(fork { read_pages(now, sight) })
+        if shows { provide { std.mem.Arena } { show_window(address, "Preview", sight) }; std.os.exit(0) } else { std.sys.Stdio.write_out(std.bytes.of_str("$address\n")) catch { _ => {} } }
+        tasks.drain_with { move task => task.join_ok() }
+    }
+    let _ = std.sync.Mutex.into_inner(move now)
+    0
+}
+
+priv fn peek_line(p: Peek) -> str { "${std.json.encode(Shown { title: p.title.clone(), article: p.article.clone(), front: p.front })}\n" }
+
+/// Shows pages in one window until that is closed.
+priv fn serve_preview(first: Peek, me: str, dir: str, fonts: str, peeks: std.sync.Channel<Peek>) needs { std.sys.Process } {
+    let cmd = std.sys.command(me)
+    cmd.args = ["--preview", dir.clone(), fonts.clone()]
+    let how = std.sys.SpawnOptions.piped()
+    how.stdout = .Null
+    how.stderr = .Null
+    let child = std.sys.spawn_io(cmd, how) catch { _ => return }
+    let ok = true
+    child.write_all(peek_line(first)) catch { _ => { ok = false } }
+    while ok {
+        match peeks.recv_timeout(300_000_000) {
+            .Ok(p) => { child.write_all(peek_line(p)) catch { _ => { ok = false } } }
+            .Err(e) => { if !(e is .Timeout) { break } }
+        }
+        let over = child.try_wait() catch { _ => .None }
+        if over is .Some(_) { break }
+    }
+    child.abort()
+}
+
+priv fn preview_worker(me: str, dir: str, fonts: str, peeks: std.sync.Channel<Peek>, shut: std.sync.Channel<u64>) needs { std.sys.Process } {
+    while true {
+        let p = peeks.recv() catch { _ => return }
+        // A change to a page whose window was closed meanwhile.
+        if !p.front { continue }
+        serve_preview(p, me, dir, fonts, peeks)
+        let _ = shut.send(1)
+    }
+}
+
+/// Runs `body` with a worker that has the window of the preview. The second channel says when it was closed.
+@inline
+pub fn with_preview(body: |std.sync.Channel<Peek>, std.sync.Channel<u64>| -> ()) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    let peeks = std.sync.Channel.unbounded<Peek>()
+    let shut = std.sync.Channel.unbounded<u64>()
+    let dir = folder()
+    let fonts = resources()
+    let me = std.sys.Process.self_path() catch { _ => "" }
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        tasks.push_linear(fork { preview_worker(me, dir, fonts, peeks, shut) })
+        body(peeks, shut)
+        std.sync.Channel.close(peeks)
+        tasks.drain_with { move task => task.join_ok() }
+    }
+    std.sync.Channel.release(move peeks)
+    std.sync.Channel.release(move shut)
+}

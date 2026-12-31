@@ -117,6 +117,15 @@ pub struct Page {
     pub doc: str = ""
     /// Whether its document is on another server than the one in use.
     pub away: bool = false
+    /// What is on it, for the search.
+    pub text: str = ""
+}
+
+/// The words on a page below its title.
+pub fn text_of(blocks: [Block]) -> str {
+    let out = ""
+    for i in 1..blocks.len { if !blocks[i].text.is_empty() { out.push(blocks[i].text); out.push("\n") } }
+    out
 }
 
 /// Where everything is kept.
@@ -142,7 +151,7 @@ pub fn list_pages(dir: str, home: str) -> Vec<Page> needs { std.sys.Fs } {
         let .Some((blocks, sent)) = read_page(dir, f.name) else { continue }
         let follows = std.sys.Fs.exists("$dir/substance/${f.name}") catch { _ => false }
         let away = sent.is_away(home)
-        out.push(Page { file: f.name.clone(), title: title_of(blocks), doc: if follows && !away { sent.doc.clone() } else { "" }, away })
+        out.push(Page { file: f.name.clone(), title: title_of(blocks), doc: if follows && !away { sent.doc.clone() } else { "" }, away, text: text_of(blocks) })
     }
     out.sort_by { a, b => b.file.cmp(a.file) }
     out

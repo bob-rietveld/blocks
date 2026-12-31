@@ -1,0 +1,386 @@
+/// Draws the bar at the top and what opens from it: the menu of the page, the search, finding on the
+/// page, the shortcuts, the undo of a deleted page, and the help chat.
+namespace blocks
+
+/// The flat colours that Substance's bar has. They are the same in light and dark, with dark words on them.
+priv fn flat_yellow() -> ui.Color { ui.Color.srgb(238, 218, 164, 1.0) }
+priv fn flat_pale() -> ui.Color { ui.Color.srgb(211, 223, 224, 1.0) }
+priv fn flat_blue() -> ui.Color { ui.Color.srgb(150, 183, 194, 1.0) }
+priv fn on_flat() -> ui.Color { ui.Color.srgb(38, 32, 34, 1.0) }
+
+priv fn flat(mut v: ui.View<Msg>, name: str, label: str, color: ui.Color, move msg: Msg) needs { Paint } {
+    let look = v.style(ui.Style { bg: .Some(color), hover_bg: .Some(ui.Color.over_srgb(color, ui.Color.srgb(255, 255, 255, 1.0), 0.28)), pad: ui.Insets.xy(13.0, 0.0) })
+    v.row(name, ui.Box { w: .Hug, h: .Fixed(BAR), align: .Center, style: look }) { mut v =>
+        let st = v.style(ui.Style { font: ui.Font.sized(13.0, SANS_MEDIUM), color: .Some(on_flat()) })
+        v.text("n", label, st)
+    }
+    v.on_click(move msg)
+    v.describe_click_label(label)
+}
+
+/// A button with only a symbol.
+priv fn dot(mut v: ui.View<Msg>, name: str, symbol: str, label: str, on: bool, move msg: Msg) needs { Paint } {
+    let look = v.style(ui.Style { bg: .Some(if on { border() } else { paper() }), hover_bg: .Some(surface()), pad: ui.Insets.xy(5.0, 5.0) })
+    v.stack(name, ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), style: look }) { mut v => v.system_symbol("i", symbol, 20.0, 14.0, 1, .Color { color: soft() }) }
+    v.on_click(move msg)
+    v.describe_click_label(label)
+}
+
+pub fn draw_bar(s: State, mut v: ui.View<Msg>, w: f32) needs { Paint } {
+    let back = v.style(ui.Style { bg: .Some(paper()) })
+    v.row("bar", ui.Box { w: .Fixed(w), h: .Fixed(BAR), align: .Center, gap: 8.0, style: back }) { mut v =>
+        // Without the side bar the window's own buttons are here.
+        v.spacer("lead", .Fixed(if s.front.side() > 0.0 { 6.0 } else { 74.0 }), .Fixed(1.0))
+        dot(mut v, "side", "sidebar.left", if s.front.side() > 0.0 { "Hide the side bar" } else { "Show the side bar" }, false, .Front { press: .Side })
+        let small = v.style(ui.Style { font: ui.Font.sized(13.0, SANS), color: .Some(soft()) })
+        let quiet = v.style(ui.Style { font: ui.Font.sized(12.5, SANS), color: .Some(faint()) })
+        let busy = s.ed.rev != s.saved && s.note != "Couldn't save"
+        let now = s.standing_now()
+        let note = if !now.is_empty() { move now } else if busy { "Editing…" } else { s.note.clone() }
+        let n = s.ed.word_count()
+        let count = "$n ${if n == 1 { "word" } else { "words" }}"
+        let f = ui.Font.sized(12.5, SANS)
+        let left = w - (if s.front.side() > 0.0 { 396.0 } else { 464.0 }) - v.measure_text(note, f)
+        let wide = v.measure_text(count, f)
+        let counted = left > wide + 170.0
+        let room = std.num.max(left - (if counted { wide + 8.0 } else { 0.0 }), 0.0)
+        if room > 30.0 { let title = clip(mut v, title_of(s.ed.blocks), ui.Font.sized(13.0, SANS), room); v.text("title", title, small) }
+        v.text("note", note, quiet)
+        v.space()
+        if counted { v.text("count", count, quiet) }
+        v.row("tools", ui.Box { w: .Hug, h: .Fixed(BAR), align: .Center }) { mut v =>
+            dot(mut v, "more", "ellipsis", "More for this page", s.front.over is .More, .Front { press: if s.front.over is .More { .Shut } else { .More } })
+            dot(mut v, "ask", "questionmark.circle", "Help", s.help.open, .Help { press: if s.help.open { .Close } else { .Open } })
+            v.spacer("g", .Fixed(8.0), .Fixed(1.0))
+            let files = s.data.list.shown().len()
+            flat(mut v, "data", if files == 0 { "Data" } else { "Data $files" }, flat_yellow(), .Data { press: .Open })
+            flat(mut v, "look", "Preview", flat_pale(), .Front { press: .Look })
+            flat(mut v, "desk", "Publish", flat_blue(), .Desk { press: .Open })
+        }
+    }
+}
+
+priv fn front_reply(move e: ui.InputEvent) -> ui.Reply<Msg> {
+    if e.kind is .Key { key } {
+        if key is .Escape { return .Send(.Front { press: .Shut }) }
+        if e.mods.cmd { return .Pass }
+    }
+    if e.kind is .Key { .. } || e.kind is .Text { .. } { .Take } else { .Pass }
+}
+
+/// What is under a menu, and closes it.
+priv fn under(mut v: ui.View<Msg>, name: str, dim: bool, label: str) needs { Paint } {
+    let look = v.style(if dim { ui.Style { overlay: true, blocks_input: true, bg: .Some(veil()) } } else { ui.Style { overlay: true, blocks_input: true } })
+    v.stack(name, ui.Box { w: .Fill, h: .Fill, style: look }) { mut _v => {} }
+    v.on_click(.Front { press: .Shut })
+    v.describe_click_label(label)
+}
+
+/// The shortcuts that work wherever the caret is.
+pub fn draw_chords(s: State, mut v: ui.View<Msg>) {
+    let cmd = ui.Mods { cmd: true }
+    let more = ui.Mods { cmd: true, shift: true }
+    v.key(.Char { ch: 'p' }, cmd, .Front { press: .Quick })
+    v.key(.Char { ch: 'p' }, more, .Front { press: .Look })
+    v.key(.Char { ch: 'f' }, cmd, .Front { press: .Find })
+    v.key(.Char { ch: '/' }, cmd, .Help { press: if s.help.open { .Close } else { .Open } })
+    v.key(.Char { ch: '\\' }, cmd, .Front { press: .Side })
+    if s.front.over is .Find { v.key(.Char { ch: 'g' }, cmd, .Front { press: .Step { by: 1 } }); v.key(.Char { ch: 'g' }, more, .Front { press: .Step { by: -1 } }) }
+}
+
+pub fn draw_front(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) needs { Paint } {
+    match s.front.over {
+        .More => draw_more(s, mut v, vw)
+        .Quick => draw_quick(s, mut v, vw, vh)
+        .Keys => draw_keys(mut v, vw, vh)
+        _ => {}
+    }
+    draw_undo(s, mut v, vw, vh)
+}
+
+priv fn draw_more(s: State, mut v: ui.View<Msg>, vw: f32) needs { Paint } {
+    let code = false
+    for b in s.ed.blocks { if b.kind is .R { code = true; break } }
+    let list: Vec<(str, str, str, Msg)> = [
+        ("magnifyingglass", "Find in this page", "⌘F", .Front { press: .Find })
+        ("doc.on.doc", "Copy as Markdown", "", .CopyAll)
+        ("arrow.down.doc", "Export as Markdown…", "", .Front { press: .Save { web: false } })
+        ("safari", "Export as a web page…", "", .Front { press: .Save { web: true } })
+        ("printer", "Print or save as PDF…", "", .Front { press: .Print })
+    ]
+    if code { list.push(("chevron.left.forwardslash.chevron.right", if s.quiet() { "Show R code" } else { "Hide R code" }, "", .Code { show: s.quiet() })) }
+    list.push(("keyboard", "Keyboard shortcuts", "", .Front { press: .Keys }))
+    list.push(("folder", "Move to…", "", .Front { press: .Move }))
+    list.push(("trash", "Delete", "", .Front { press: .Drop }))
+    let h = list.len().to_f32() * ROW + 12.0
+    under(mut v, "overveil", false, "Close the menu")
+    let over = v.style(ui.Style { overlay: true, blocks_input: false })
+    let right = 258.0 + s.help_room(s.front.side(), vw)
+    v.stack("over", ui.Box { w: .Fill, h: .Fill, style: over, pad: ui.Insets { left: std.num.max(vw - right - 30.0, 8.0), top: BAR + 2.0 } }) { mut v =>
+        let look = small_card(mut v, 6.0)
+        v.col("panel", ui.Box { w: .Fixed(262.0), h: .Fixed(h), style: look }) { mut v =>
+            for i in 0..list.len() { let it = list[i]; row(mut v, i, it.0, it.1, it.2, false, soft(), it.3.clone()) }
+        }
+        v.on_input { move e => front_reply(move e) }
+        v.describe_label("More for this page")
+    }
+}
+
+/// A field with the look of the app.
+priv fn type_field(mut v: ui.View<Msg>, name: str, hint: str, text: str, size: f32, edged: bool, make: fn(str) -> Msg) needs { Paint } {
+    let st = v.style(ui.Style { overlay: true, blocks_input: false, font: ui.Font.sized(size, SANS), color: if text.is_empty() { .None } else { .Some(ink()) }, caret_ink: .Some(ink()), pad: ui.Insets.xy(10.0, 7.0), bg: .Some(paper()), border: .Some(if edged { edge() } else { paper() }), border_w: 1.0 })
+    v.field(name, hint, text, ui.FieldSpec { h: .Fixed(size + 22.0), style: st }) { move t => make(t) }
+}
+
+priv fn draw_quick(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) needs { Paint } {
+    under(mut v, "quickveil", true, "Close the search")
+    let n = s.front.rows.len()
+    let w: f32 = 560.0
+    let h = 58.0 + (if n == 0 { 44.0 } else { n.to_f32() * 36.0 + 8.0 })
+    let over = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.stack("quick", ui.Box { w: .Fill, h: .Fill, style: over, pad: ui.Insets { left: std.num.max((vw - w) / 2.0, 8.0), top: std.num.max((vh - 480.0) / 3.0, 40.0) } }) { mut v =>
+        let look = small_card(mut v, 8.0)
+        v.col("panel", ui.Box { w: .Fixed(w), h: .Fixed(h), gap: 4.0, style: look }) { mut v =>
+            type_field(mut v, "words", "Search pages, or say what to do", s.front.text, 16.0, false) { t => .FrontText { text: t.clone() } }
+            v.on_key(.Escape, ui.Mods {}, .Front { press: .Shut })
+            v.on_key(.Enter, ui.Mods {}, .Front { press: .Choose { at: std.u64.MAX } })
+            v.on_key(.Down, ui.Mods {}, .Front { press: .Step { by: 1 } })
+            v.on_key(.Up, ui.Mods {}, .Front { press: .Step { by: -1 } })
+            if n == 0 { let st = v.style(ui.Style { font: ui.Font.sized(13.5, SANS), color: .Some(soft()), pad: ui.Insets.xy(10.0, 8.0) }); v.text("none", "Nothing found. Words on a page count too.", st) }
+            v.col("rows", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                for i in 0..n {
+                    let r = s.front.rows[i]
+                    let on = i == s.front.pick
+                    let back = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(if on { surface() } else { paper() }), hover_bg: .Some(surface()), pad: ui.Insets.xy(10.0, 0.0) })
+                    v.row_at("row", i, ui.Box { h: .Fixed(36.0), align: .Center, gap: 10.0, style: back }) { mut v =>
+                        v.system_symbol("i", r.symbol, 18.0, 13.0, 0, .Color { color: soft() })
+                        let name = v.style(ui.Style { font: ui.Font.sized(14.0, SANS), color: .Some(ink()) })
+                        let side = v.style(ui.Style { font: ui.Font.sized(12.5, SANS), color: .Some(faint()) })
+                        let label = clip(mut v, r.label, ui.Font.sized(14.0, SANS), if r.hint.is_empty() { 480.0 } else { 230.0 })
+                        v.text("n", label, name)
+                        v.space()
+                        if !r.hint.is_empty() { let hint = clip(mut v, r.hint, ui.Font.sized(12.5, SANS), 235.0); v.text("h", hint, side) }
+                    }
+                    v.on_click(.Front { press: .Choose { at: i } })
+                    v.describe_click_label(r.label)
+                }
+            }
+        }
+    }
+}
+
+/// The small bar to find words on the page.
+pub fn draw_find(s: State, mut v: ui.View<Msg>, w: f32) needs { Paint } {
+    if !(s.front.over is .Find) { return }
+    let over = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.stack("find", ui.Box { w: .Fixed(w), h: .Fixed(BAR + 60.0), style: over, pad: ui.Insets { left: std.num.max(w - 396.0, 8.0), top: BAR + 6.0 } }) { mut v =>
+        let look = small_card(mut v, 6.0)
+        v.row("panel", ui.Box { w: .Fixed(380.0), h: .Fixed(46.0), align: .Center, gap: 2.0, style: look }) { mut v =>
+            v.stack("w", ui.Box { w: .Fixed(196.0), h: .Fixed(34.0) }) { mut _v => {} }
+            let n = s.front.found.len()
+            let st = v.style(ui.Style { font: ui.Font.sized(12.5, SANS), color: .Some(soft()) })
+            v.text("n", if s.front.text.is_empty() { "" } else if n == 0 { "Not found" } else { "${s.front.pick + 1} of $n" }, st)
+            v.space()
+            dot(mut v, "up", "chevron.up", "The one before", false, .Front { press: .Step { by: -1 } })
+            dot(mut v, "down", "chevron.down", "The next one", false, .Front { press: .Step { by: 1 } })
+            dot(mut v, "shut", "xmark", "Close", false, .Front { press: .Shut })
+        }
+    }
+}
+
+const CHORDS: [(str, str); 26] = [
+    ("Search pages and actions", "⌘P"), ("New page", "⌘N"), ("Import a document", "⌘O"), ("Preview the page", "⇧⌘P"), ("Find on the page", "⌘F"), ("Next, one before", "⌘G  ⇧⌘G")
+    ("Ask Claude", "⌘J"), ("Help", "⌘/"), ("Settings", "⌘,"), ("Side bar", "⌘\\"), ("Undo, redo", "⌘Z  ⇧⌘Z"), ("Copy the block below", "⌘D"), ("Paste as plain text", "⇧⌘V")
+    ("Choose a block", "/"), ("Bold, italic", "⌘B  ⌘I"), ("Code, strikethrough", "⌘E  ⇧⌘S"), ("Heading", "#  ##  ###"), ("List, numbers", "-   1."), ("To-do", "[]"), ("Quote", ">"), ("Code block, R code", "```   ```{r}"), ("Divider", "---")
+    ("Put an item under another", "tab"), ("Run an R block", "⌘↩"), ("Run all R blocks", "⇧⌘↩"), ("Close what is open", "esc")
+]
+
+priv fn draw_keys(mut v: ui.View<Msg>, vw: f32, vh: f32) needs { Paint } {
+    under(mut v, "keysveil", true, "Close the shortcuts")
+    let over = v.style(ui.Style { overlay: true, blocks_input: false })
+    let w: f32 = 640.0
+    let h: f32 = 24.0 + 40.0 + 13.0 * 28.0 + 20.0
+    v.stack("over", ui.Box { w: .Fill, h: .Fill, style: over, pad: ui.Insets { left: (vw - w) / 2.0, top: std.num.max((vh - h) / 2.5, 6.0) } }) { mut v =>
+        let look = small_card(mut v, 22.0)
+        v.col("panel", ui.Box { w: .Fixed(w), h: .Fixed(h), style: look }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(40.0), align: .Start }) { mut v =>
+                let big = v.style(ui.Style { font: ui.Font.sized(21.0, TITLE_FACE), color: .Some(ink()) })
+                v.text("t", "Keyboard shortcuts", big)
+                v.space()
+                dot(mut v, "shut", "xmark", "Close", false, .Front { press: .Shut })
+            }
+            let name = v.style(ui.Style { font: ui.Font.sized(13.5, SANS), color: .Some(ink()) })
+            let keys = v.style(ui.Style { font: ui.Font.sized(13.0, SANS_MEDIUM), color: .Some(soft()) })
+            for i in 0..13 {
+                v.row_at("line", i, ui.Box { h: .Fixed(28.0), align: .Center, gap: 32.0 }) { mut v =>
+                    for k in 0..2 {
+                        let c = CHORDS[i + k * 13]
+                        v.row_at("half", k, ui.Box { w: .Fixed(282.0), h: .Fixed(28.0), align: .Center }) { mut v => v.text("n", c.0, name); v.space(); v.text("k", c.1, keys) }
+                    }
+                }
+            }
+        }
+        v.on_input { move e => front_reply(move e) }
+        v.describe_label("Keyboard shortcuts")
+    }
+}
+
+/// The offer to put a deleted page back.
+priv fn draw_undo(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) needs { Paint } {
+    let .Some(g) = s.front.gone else { return }
+    let over = v.style(ui.Style { overlay: true, blocks_input: false })
+    let w: f32 = 380.0
+    v.stack("gone", ui.Box { w: .Fill, h: .Fill, style: over, pad: ui.Insets { left: std.num.max((vw - w) / 2.0, 0.0), top: std.num.max(vh - 62.0, 0.0) } }) { mut v =>
+        let look = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ink()), pad: ui.Insets { left: 16.0, right: 6.0 } })
+        v.row("panel", ui.Box { w: .Fixed(w), h: .Fixed(42.0), align: .Center, gap: 10.0, style: look }) { mut v =>
+            let st = v.style(ui.Style { font: ui.Font.sized(13.5, SANS), color: .Some(paper()) })
+            let name = clip(mut v, "Deleted “${g.title}”", ui.Font.sized(13.5, SANS), 260.0)
+            v.text("t", name, st)
+            v.space()
+            let back = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(ink()), hover_bg: .Some(ui.Color.over_srgb(ink(), paper(), 0.15)), pad: ui.Insets.xy(12.0, 0.0) })
+            v.row("undo", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, style: back }) { mut v =>
+                let b = v.style(ui.Style { font: ui.Font.sized(13.5, SANS_BOLD), color: .Some(orange()) })
+                v.text("n", "Undo", b)
+            }
+            v.on_click(.Front { press: .Undo })
+            v.describe_click_label("Undo")
+        }
+    }
+}
+
+// --- The help chat ------------------------------------------------------------
+
+priv fn help_wheel(move e: ui.InputEvent) -> ui.Reply<Msg> { if e.kind is .Wheel { dy } { .Send(.Help { press: .Roll { by: dy } }) } else { .Pass } }
+
+pub fn draw_help(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) needs { Paint } {
+    if !s.help.open { return }
+    let x = vw - HELP_W
+    let clear = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.stack("help", ui.Box { w: .Fill, h: .Fill, style: clear, pad: ui.Insets { left: x } }) { mut v =>
+        let back = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(paper()), border: .Some(border()), border_w: 1.0, clip_children: true })
+        v.stack("back", ui.Box { w: .Fixed(HELP_W), h: .Fixed(vh), style: back }) { mut _v => {} }
+        v.on_input { move e => help_wheel(move e) }
+        v.describe_label("Help")
+        let foot: f32 = if s.help.needs_key { 142.0 } else if !s.help.why.is_empty() { 108.0 } else { 66.0 }
+        draw_talk(s, mut v, vh - foot)
+        let bar = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(paper()), pad: ui.Insets { left: 18.0, right: 9.0 } })
+        v.row("head", ui.Box { w: .Fixed(HELP_W - 2.0), h: .Fixed(BAR - 1.0), align: .Center, style: bar }) { mut v =>
+            let big = v.style(ui.Style { font: ui.Font.sized(17.0, SANS_BOLD), color: .Some(ink()) })
+            v.text("t", "Help", big)
+            v.space()
+            if !s.help.turns.is_empty() { dot(mut v, "new", "square.and.pencil", "New chat", false, .Help { press: .New }) }
+            dot(mut v, "shut", "xmark", "Close the help", false, .Help { press: .Close })
+        }
+        slab(mut v, "line", 0, 0.0, BAR - 1.0, HELP_W, 1.0, ui.Style { overlay: true, blocks_input: false, bg: .Some(border()) })
+        let low = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(paper()) })
+        v.stack("lowback", spot_box(1.0, vh - foot, HELP_W - 2.0, foot - 1.0)) { mut v => v.rect("r", ui.Box { w: .Fixed(HELP_W - 2.0), h: .Fixed(foot - 1.0), style: low }) }
+        if s.help.needs_key || !s.help.why.is_empty() {
+            v.stack("say", spot_box(18.0, vh - foot + 4.0, HELP_W - 36.0, foot - 66.0)) { mut v =>
+                v.col("c", ui.Box { w: .Fixed(HELP_W - 36.0), h: .Fixed(foot - 66.0), gap: 8.0 }) { mut v =>
+                    let st = v.style(ui.Style { font: ui.Font.sized(13.0, SANS), color: .Some(if s.help.needs_key { soft() } else { red() }) })
+                    v.text("t", if s.help.needs_key { "${s.help.why}${if s.help.why.is_empty() { "" } else { " " }}The help chat answers with Claude, and needs your own API key for it." } else { s.help.why.clone() }, st)
+                    if s.help.needs_key { v.row("r", ui.Box { w: .Fill, h: .Fixed(28.0) }) { mut v => push(mut v, "key", "Add your key", true, .KeyOpen) } }
+                }
+            }
+        }
+        v.stack("foot", spot_box(16.0, vh - 56.0, HELP_W - 32.0, 42.0)) { mut v =>
+            v.row("r", ui.Box { w: .Fixed(HELP_W - 32.0), h: .Fixed(40.0), align: .Center }) { mut v =>
+                v.space()
+                if s.help.busy { push(mut v, "stop", "Stop", false, .Help { press: .Stop }) } else { push(mut v, "send", "Send", true, .Help { press: .Send }) }
+            }
+        }
+    }
+}
+
+/// The field is a child of the panel itself, so that it keeps the focus whatever is around it.
+pub fn draw_help_field(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) needs { Paint } {
+    if !s.help.open { return }
+    let clear = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("helpfield", ui.Box { w: .Fixed(vw - 16.0 - 74.0), h: .Fixed(vh - 14.0), style: clear, pad: ui.Insets { left: vw - HELP_W + 16.0, top: vh - 55.0 } }) { mut v =>
+        type_field(mut v, "words", if s.help.turns.is_empty() { "Ask a question" } else { "Ask something else" }, s.help.text, 14.0, true) { t => .HelpText { text: t.clone() } }
+        v.on_key(.Escape, ui.Mods {}, .Help { press: .Close })
+        v.on_key(.Enter, ui.Mods {}, .Help { press: .Send })
+    }
+}
+
+pub fn draw_find_field(s: State, mut v: ui.View<Msg>, left: f32, w: f32) needs { Paint } {
+    if !(s.front.over is .Find) { return }
+    let clear = v.style(ui.Style { overlay: true, blocks_input: false })
+    let x = left + std.num.max(w - 396.0, 8.0) + 7.0
+    v.col("findfield", ui.Box { w: .Fixed(x + 194.0), h: .Fixed(BAR + 48.0), style: clear, pad: ui.Insets { left: x, top: BAR + 12.0 } }) { mut v =>
+        type_field(mut v, "words", "Find on this page", s.front.text, 13.0, false) { t => .FrontText { text: t.clone() } }
+        v.on_key(.Escape, ui.Mods {}, .Front { press: .Shut })
+        v.on_key(.Enter, ui.Mods {}, .Front { press: .Step { by: 1 } })
+        v.on_key(.Enter, ui.Mods { shift: true }, .Front { press: .Step { by: -1 } })
+    }
+}
+
+/// How high the whole talk is.
+pub fn State.talk_height(s: State) -> f32 {
+    let h: f32 = 20.0
+    for t in s.help.turns { if t.mine { h += t.h + 18.0 + 16.0 } else if t.h > 0.0 { h += t.h + 22.0 } }
+    if !s.help.doing.is_empty() { h += 30.0 }
+    h
+}
+
+/// Draws the talk between the head and `low`. It starts at the top, and ends at the bottom once it is longer.
+priv fn draw_talk(s: State, mut v: ui.View<Msg>, low: f32) needs { Paint } {
+    if s.help.turns.is_empty() { draw_ideas(mut v); return }
+    let room = low - BAR
+    let all = s.talk_height()
+    let y = BAR + 18.0 - std.num.max(all - room - std.num.min(s.help.up, std.num.max(all - room, 0.0)), 0.0)
+    for i in 0..s.help.turns.len() {
+        let t = s.help.turns[i]
+        if !t.mine && t.h == 0.0 { continue }
+        let tall = t.h + (if t.mine { 34.0 } else { 22.0 })
+        if y + tall > 0.0 && y < low {
+            let left: f32 = 18.0
+            if t.mine {
+                let wide: f32 = 0.0
+                for b in t.bits { wide = std.num.max(wide, b.x + b.w) }
+                left = HELP_W - 18.0 - wide - 13.0
+                slab(mut v, "mine", i, left - 13.0, y, wide + 26.0, t.h + 18.0, ui.Style { overlay: true, blocks_input: false, bg: .Some(surface()) })
+            }
+            let top = y + (if t.mine { 9.0 } else { 0.0 })
+            for k in 0..t.bits.len() {
+                let b = t.bits[k]
+                let by = top + b.y
+                if by + b.h < BAR - 20.0 || by > low { continue }
+                let ix = i * 10000 + k
+                if b.chip { slab(mut v, "chip", ix, left + b.x - (if b.text.is_empty() { 0.0 } else { 2.0 }), by + (if b.text.is_empty() { 0.0 } else { 2.0 }), b.w + (if b.text.is_empty() { 0.0 } else { 4.0 }), b.h - (if b.text.is_empty() { 0.0 } else { 4.0 }), ui.Style { overlay: true, blocks_input: false, bg: .Some(surface()) }) }
+                if b.text.is_empty() { continue }
+                words(mut v, "bit", ix, left + b.x, by + (b.h - b.font.size_pt * 1.25) / 2.0 + (if b.font.face == FACE_ITALIC || b.font.face == FACE_BOLD_ITALIC { 3.0 } else { 0.0 }), b.w, b.text, b.font, if b.quiet { soft() } else { ink() })
+                if !b.url.is_empty() && by > BAR {
+                    slab(mut v, "under", ix, left + b.x, by + b.h - 3.0, b.w, 1.0, ui.Style { overlay: true, blocks_input: false, bg: .Some(soft()) })
+                    v.stack_at("go", ix, spot_box(left + b.x, by, b.w, b.h)) { mut v =>
+                        let hit = v.style(ui.Style { overlay: true, blocks_input: true })
+                        v.stack("hit", ui.Box { w: .Fixed(b.w), h: .Fixed(b.h), style: hit }) { mut _v => {} }
+                        v.on_click(.Help { press: .Follow { url: b.url.clone() } })
+                        v.describe_click_label(b.text)
+                    }
+                }
+            }
+        }
+        y += tall
+    }
+    if !s.help.doing.is_empty() && y < low { words(mut v, "doing", 0, 18.0, y, HELP_W - 36.0, s.help.doing, ui.Font.sized(14.0, SANS), faint()) }
+}
+
+priv fn draw_ideas(mut v: ui.View<Msg>) needs { Paint } {
+    v.stack("ideas", spot_box(18.0, BAR + 20.0, HELP_W - 36.0, 320.0)) { mut v =>
+        v.col("c", ui.Box { w: .Fixed(HELP_W - 36.0), h: .Fixed(320.0), gap: 8.0 }) { mut v =>
+            let st = v.style(ui.Style { font: ui.Font.sized(14.5, SANS), color: .Some(soft()) })
+            v.text("t", "Ask how something works in Blocks or Substance, or say what to do.", st)
+            v.spacer("g", .Fill, .Fixed(6.0))
+            for i in 0..HELP_IDEAS.len {
+                let look = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(paper()), hover_bg: .Some(surface()), border: .Some(edge()), hover_border: .Some(edge()), border_w: 1.0, pad: ui.Insets.xy(12.0, 0.0) })
+                v.row_at("idea", i, ui.Box { h: .Fixed(38.0), align: .Center, style: look }) { mut v =>
+                    let name = v.style(ui.Style { font: ui.Font.sized(13.5, SANS), color: .Some(ink()) })
+                    v.text("n", HELP_IDEAS[i], name)
+                }
+                v.on_click(.Help { press: .Idea { at: i } })
+                v.describe_click_label(HELP_IDEAS[i])
+            }
+        }
+    }
+}
