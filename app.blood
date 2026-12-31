@@ -172,6 +172,8 @@ pub struct State {
     pub r_doing: str = ""
     /// The page and the code that R was last told to get ready for.
     pub r_warm: Option<(str, str)> = .None
+    /// Whether R is on this Mac, so that using it downloads nothing.
+    pub r_there: bool = false
     pub r_next: u64 = 1
     /// The number of the run that R has.
     pub r_sent: u64 = 0
@@ -1305,7 +1307,7 @@ priv fn State.end_link(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Ruler } {
 }
 
 /// Asks for files. A test gives them in `BLOCKS_TEST_PICK`, parted by colons.
-priv fn ask_files(title: str, kinds: [str], many: bool) -> Vec<str> needs { ui.desktop.Host, std.sys.Env } {
+pub fn ask_files(title: str, kinds: [str], many: bool) -> Vec<str> needs { ui.desktop.Host, std.sys.Env } {
     let given = std.os.env("BLOCKS_TEST_PICK") catch { _ => "" }
     if !given.is_empty() { return given.split(":") }
     let opts = ui.desktop.OpenFileOptions { title: .Some(title.clone()), allows_multiple: many, allowed_extensions: [k.clone() for k in kinds] }

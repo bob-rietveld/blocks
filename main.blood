@@ -13,6 +13,7 @@ priv fn turn(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, calls: std.syn
         if new { s.laid = 0 }
         while words.try_recv().ok() is .Some(w) { s.take_word(move w, mut cmds) }
         while told.try_recv().ok() is .Some(n) { s.take_help(move n, mut cmds) }
+        s.settle_help()
         while spoken.try_recv().ok() is .Some(n) { s.take_voice(move n, mut cmds) }
         while kept.try_recv().ok() is .Some(n) { s.take_file(move n) }
         let any = false
@@ -21,6 +22,7 @@ priv fn turn(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, calls: std.syn
         if any && !(s.ai.phase is .Writing) && !(s.ai.phase is .Off) && !s.key_open { cmds.focus(prompt_id()) }
     }
     update(mut s, move msg, mut cmds)
+    if !s.r_there { s.r_there = std.sys.Fs.exists("${r_folder()}/session") catch { _ => false } }
     for r in s.stops { let _ = stop.send(r) }
     s.stops.clear()
     for r in s.desk_stops { let _ = halt.send(r) }

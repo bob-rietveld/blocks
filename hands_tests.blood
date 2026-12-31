@@ -1,0 +1,82 @@
+/// The tools of the help chat.
+namespace blocks_tests
+
+priv fn sheet(text: str) -> Vec<blocks.Block> {
+    let all: Vec<blocks.Block> = [blocks.Block.new(.Title, "Page")]
+    for b in blocks.from_script(text, []) { all.push(b.clone()) }
+    let ed = blocks.Editor.new(move all)
+    ed.seed = "b"
+    ed.tidy()
+    for i in 0..ed.blocks.len() { ed.blocks[i].id = "b$i" }
+    ed.blocks
+}
+
+priv fn texts(b: [blocks.Block]) -> Vec<str> { [x.text.clone() for x in b] }
+
+test "the tools are JSON, each with a schema" {
+    let c = std.json.Cursor.new("[${blocks.HAND_TOOLS}]")
+    let n: u64 = 0
+    while c.next_elem()? is .Some(t) { assert !t.str_or("name", "")?.is_empty() && t.field("input_schema")?.str_or("type", "")? == "object"; n += 1 }
+    assert n == 17
+}
+
+test "a page is read in parts that belong together" {
+    let p = sheet("One\n\n- a\n    - b\n- c\n\n````columns\n```column\nx\n```\n```column\ny\n```\n````\n\nEnd")
+    let parts = blocks.pieces_of(p)
+    assert parts.len() == 4
+    assert parts[1] == (2, 5)
+    let (text, all) = blocks.numbered(p)
+    assert all.len() == 4 && text.contains("<part n=\"4\">\nEnd\n</part>")
+}
+
+test "changes of a page land where they belong, all at once" {
+    let p = sheet("One\n\nTwo\n\nThree")
+    let r = blocks.swapped(p, [blocks.Swap { from: 3, to: 4, text: "" }, blocks.Swap { from: 1, to: 2, text: "First\n\nMore" }, blocks.Swap { from: 3, to: 3, text: "## Between" }], [], false)
+    let .Ok(got) = r else { assert false; return }
+    assert texts(got.0) == ["Page", "First", "More", "Two", "Between"]
+    assert got.0[3].id == "b2" && got.1.len() == 3
+}
+
+test "two changes of one part are refused" {
+    let p = sheet("One\n\nTwo")
+    assert blocks.swapped(p, [blocks.Swap { from: 1, to: 3, text: "x" }, blocks.Swap { from: 2, to: 3, text: "y" }], [], false) is .Err(_)
+}
+
+test "what is wrong changes nothing, unless it was sent back often enough" {
+    let p = sheet("One")
+    let bad = "See @fig-none, and [@nobody2020].\n\n```r\ndataset(\"sales\")\n```"
+    let .Err(wrong) = blocks.swapped(p, [blocks.Swap { from: 2, to: 2, text: bad.clone() }], ["people"], false) else { assert false; return }
+    assert wrong.len() == 3
+    assert blocks.swapped(p, [blocks.Swap { from: 2, to: 2, text: bad }], ["people"], true) is .Ok(_)
+}
+
+test "a label that the page refers to can't be taken away" {
+    let p = sheet("As @eq-a says.\n\n$$$$\nx \\label{eq-a}\n$$$$")
+    let .Err(wrong) = blocks.swapped(p, [blocks.Swap { from: 2, to: 3, text: "" }], [], false) else { assert false; return }
+    assert wrong[0].contains("@eq-a")
+}
+
+test "a new work joins the list of the page" {
+    let p = sheet("One\n\n```bibtex\n@book{a2000, title = {A}, year = {2000}}\n```")
+    let .Ok(got) = blocks.swapped(p, [blocks.Swap { from: 1, to: 2, text: "Now [@b2001].\n\n```bibtex\n@book{b2001, title = {B}, year = {2001}}\n```" }], [], false) else { assert false; return }
+    assert got.0.len() == 3 && got.0[2].text.contains("a2000") && got.0[2].text.contains("b2001")
+}
+
+test "R code that didn't change keeps what it gave" {
+    let p = sheet("One\n\n```r\n1 + 1\n```")
+    p[2].gave = .Some(blocks.Outcome { code: "1 + 1", text: "[1] 2" })
+    let .Ok(got) = blocks.swapped(p, [blocks.Swap { from: 1, to: 3, text: "Uno\n\n```r\n1 + 1\n```" }], [], false) else { assert false; return }
+    assert got.0[2].gave is .Some(_) && got.0[2].id == "b2"
+}
+
+test "the first line of a data file tells its columns" {
+    assert blocks.heads_in("a,\"b, c\",d\r\n1,2,3") == ["a", "b, c", "d"]
+    assert blocks.heads_in("x;y") == ["x", "y"]
+    assert blocks.heads_in("") == []
+}
+
+test "a picture goes to Claude as one" {
+    let g = blocks.Given { id: "t", said: "Look", pic: "AAAA", mime: "image/png" }
+    let c = std.json.Cursor.new(g.json())
+    assert c.field("content")?.index(0)?.field("source")?.str_or("media_type", "")? == "image/png"
+}

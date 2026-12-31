@@ -59,7 +59,7 @@ test "what is rewritten keeps its place" {
     assert [b.id.clone() for b in l.more] == ["b1", "b2", "b3"]
     assert l.rest.len() == 3
     let q = page("See @fig-x.\n\n```r\n#| label: fig-x\n#| fig-cap: X\nplot(1)\n```", (2, 0), (2, 37))
-    assert blocks.wrong_with(q, "```r\nplot(2)\n```", false, []) == ["The rest of the page refers to @fig-x, so keep that label."]
+    assert blocks.wrong_with(q, "```r\nplot(2)\n```", false, []) == ["The rest of the page refers to @fig-x, so keep that label, or change what refers to it."]
 }
 
 test "code that is selected stays code" {

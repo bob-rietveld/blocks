@@ -135,14 +135,7 @@ test "the request to Claude is JSON, with the talk in it" {
     let c = std.json.Cursor.new(body)
     assert c.field("messages")?.index(1)?.str_or("role", "")? == "assistant"
     assert c.field("system")?.index(0)?.str_or("text", "")? == "be \"kind\""
-    assert c.field("tools")?.index(5)?.str_or("name", "")? == "show"
-}
-
-test "a page from an answer has one title" {
-    let p = blocks.page_of_md("# Report\n\nText")
-    assert p[0].kind is .Title && p[0].text == "Report" && p.len() == 2
-    let q = blocks.page_of_md("Text")
-    assert q[0].kind is .Title && q[0].text.is_empty() && q[1].text == "Text"
+    assert c.field("tools")?.index(17)?.str_or("name", "")? == "show"
 }
 
 test "an answer stays inside its panel" {

@@ -85,31 +85,34 @@ pub fn land(page: Snap, answer: str, below: bool) -> Landing {
             if new.len() == 1 && new[0].kind is .Text && was.kind is .R && !answer.contains("```") && (answer.contains("<-") || answer.contains("(")) { new = [Block { kind: .R, text: unfenced(answer), id: was.id.clone(), attrs: was.attrs.clone(), depth: was.depth, col: was.col.clone() }] }
         }
     }
-    let list: Option<u64> = .None
     let listed = false
-    for i in 0..page.blocks.len() {
-        if !(page.blocks[i].kind is .Refs) { continue }
-        if swaps && i >= from.block && i <= to.block { listed = true } else if list is .None { list = .Some(i) }
-    }
+    for i in 0..page.blocks.len() { if page.blocks[i].kind is .Refs && swaps && i >= from.block && i <= to.block { listed = true } }
     if listed { out.more = move new; return out }
+    out.more = join_works(mut out.base.blocks, new)
+    out
+}
+
+/// Moves works among new blocks to the list of the page, or to a new one at its end. Answers the other blocks.
+pub fn join_works(mut page: Vec<Block>, new: Vec<Block>) -> Vec<Block> {
     let works = ""
     let more: Vec<Block> = []
     for b in new { if b.kind is .Refs && b.depth == 0 && b.col is .None { works.push(b.text); works.push("\n\n") } else { more.push(b.clone()) } }
-    if works.trim().is_empty() || (more.is_empty() && list is .None) { out.more = move new; return out }
+    let list: Option<u64> = .None
+    for i in 0..page.len() { if page[i].kind is .Refs && list is .None { list = .Some(i) } }
+    if works.trim().is_empty() || (more.is_empty() && list is .None) { return new.clone() }
     if list is .Some(i) {
         let have: Set<str> = Set.new()
-        for (key, _) in split_works(page.blocks[i].text) { let _ = have.insert(key.clone()) }
-        let text = page.blocks[i].text.trim().clone()
+        for (key, _) in split_works(page[i].text) { let _ = have.insert(key.clone()) }
+        let text = page[i].text.trim().clone()
         for (key, raw) in split_works(works) { if have.insert(key.clone()) { text.push(if text.is_empty() { "" } else { "\n\n" }); text.push(raw) } }
         let b = Block.new(.Refs, text)
-        b.id = page.blocks[i].id.clone()
-        b.attrs = page.blocks[i].attrs.clone()
-        b.depth = page.blocks[i].depth
-        b.col = page.blocks[i].col.clone()
-        out.base.blocks[i] = move b
-    } else { out.base.blocks.push(Block.new(.Refs, works.trim())) }
-    out.more = move more
-    out
+        b.id = page[i].id.clone()
+        b.attrs = page[i].attrs.clone()
+        b.depth = page[i].depth
+        b.col = page[i].col.clone()
+        page[i] = move b
+    } else { page.push(Block.new(.Refs, works.trim())) }
+    more
 }
 
 /// What is wrong with an answer, in words for Claude.
@@ -139,13 +142,18 @@ priv fn still_named(page: Snap, new: [Block], rest: [Block], mut out: Vec<str>) 
     let (from, to) = page.range()
     if from == to { return }
     let old: Vec<Block> = [page.blocks[i].clone() for i in from.block..=to.block]
+    named_still(old, new, rest, mut out)
+}
+
+/// Says which labels of `old` are gone while the rest of the page refers to them.
+pub fn named_still(old: [Block], new: [Block], rest: [Block], mut out: Vec<str>) {
     let now = labels_of(new)
     for n in labels_of(rest) { now.push(n.clone()) }
     for name in labels_of(old) {
         if now.contains(name) { continue }
         for b in rest { for x in b.extras {
             let t = thing_of(x)
-            let say = "The rest of the page refers to @$name, so keep that label."
+            let say = "The rest of the page refers to @$name, so keep that label, or change what refers to it."
             if t.kind == "crossref" && t.text == name && !out.contains(say) { out.push(move say) }
         } }
     }
