@@ -1,4 +1,5 @@
-/// The page that the hidden web view shows: it starts webR and runs blocks one after another. What
+/// The page that the hidden web view shows: it starts webR and runs blocks one after another. It also
+/// saves sessions with packages loaded, and starts from the saved one; see `rfast.blood`. What
 /// it reads from a block's code is what Substance reads (`src/lib/rCodeText.ts`).
 namespace blocks
 
@@ -44,7 +45,24 @@ function packagesOf(code) {
   const space = /(?<![\w.:$@])([A-Za-z][A-Za-z0-9.]*):::?(?=[\w.`])/g;
   for (let m = space.exec(bare); m; m = space.exec(bare)) names.add(m[1]);
   if (/\b(?:kable|kbl)\s*\(/.test(bare)) names.add('xml2');
+  // Data files are read with it.
+  if (/\bdataset\s*\(/.test(bare)) names.add('duckplyr');
   return [...names];
+}
+
+/** The paths at which code looks for the file: in one string, or in several as for here("data", "x.csv"). */
+function pathsTo(code, file) {
+  const paths = new Set();
+  let run = [], end = -1;
+  for (const m of code.matchAll(/#[^\n]*|"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'/g)) {
+    const value = m[1] ?? m[2];
+    if (value === undefined) continue;
+    const plain = value.replace(/\\(.)/g, '$1');
+    run = end >= 0 && /^\s*,\s*$/.test(code.slice(end, m.index)) ? [...run, plain] : [plain];
+    end = m.index + m[0].length;
+    for (let i = 0; i < run.length; i++) paths.add(run.slice(i).join('/'));
+  }
+  return [...paths].filter((p) => p.length < 500 && !/[\n\0]|^[a-z][a-z0-9+.-]*:\/\//i.test(p) && p.split(/[\\/]/).pop() === file);
 }
 
 /** Leaves out what the code's options ask to hide. Errors always stay. */
@@ -65,12 +83,38 @@ function shown(o, text) {
 let webR = null, ready = null;
 const folder = 'repo/bin/emscripten/contrib/4.6/';
 const repos = [base + 'repo'];
+/** What the helper wants: `pack` names the packages to save a session with, `key` says which saved sessions fit. */
+const { key: program, pack, failed } = await (await fetch('begin')).json();
+// R reads these when it starts.
+const key = [program, Intl.DateTimeFormat().resolvedOptions().timeZone, navigator.language].join(' ');
+/** The saved session that this R came from, and the packages it has. */
+let saved = null, former = [], stale = false;
 
-async function start() {
-  const { WebR } = await import('./webr/webr.mjs');
-  webR = new WebR({ baseUrl: base + 'webr/', interactive: false, channelType: 1 });
-  await webR.init();
-  await webR.evalRVoid(`options(webr_pkg_repos = ${quoted(repos[0])})`);
+// webR makes its worker itself. These hand it things before it starts, and take what it hands over.
+const handed = {};
+let give = null;
+globalThis.Worker = class extends Worker {
+  constructor(...a) {
+    super(...a);
+    if (give) this.postMessage({ blocks: true, home: base, ...give });
+    this.addEventListener('message', (e) => {
+      if (!e.data?.blocks) return;
+      handed[e.data.blocks] = e.data;
+      e.stopImmediatePropagation();
+    });
+  }
+};
+const { WebR } = await import('./webr/webr.mjs');
+const hook = async (r, name, value = null) => JSON.parse(new TextDecoder().decode(await r.FS.readFile(`/@${name}?${JSON.stringify(value)}`)));
+
+async function open() {
+  const r = new WebR({ baseUrl: base + 'webr/', interactive: false, channelType: 1 });
+  await r.init();
+  return r;
+}
+
+/** Makes a fresh R ready for blocks. */
+async function dress(webR) {
   // library() and install.packages() now fetch a missing package.
   await webR.evalRVoid('webr::shim_install()');
   // webR's own library() says nothing when a package doesn't exist, and doesn't know character.only.
@@ -95,6 +139,44 @@ async function start() {
   })`);
   await webR.evalRVoid(await (await fetch('setup.R')).text());
 }
+const point = (webR) => webR.evalRVoid(`options(webr_pkg_repos = ${quoted(repos[0])})`);
+
+/** Starts R from a saved session, or fails. */
+async function revive(s) {
+  give = { at: s.at, snap: s.snap, size: s.library };
+  const r = await open();
+  give = null;
+  try {
+    const b = await hook(r, 'base');
+    if (!['sum', 'size', 'stack', 'table', 'streams'].every((k) => b[k] === s.base[k]) ) throw new Error('This R started differently.');
+    await hook(r, 'mount');
+    await hook(r, 'back');
+    await point(r);
+    return r;
+  } catch (e) { r.close(); throw e; }
+}
+
+/** Starts R once, and again for the next asker when that failed. */
+const begin = () => (ready ??= start().catch((e) => { ready = null; webR = null; throw e; }));
+
+async function start() {
+  let s = null;
+  try {
+    const answer = await fetch('saved/head');
+    if (answer.status === 200) s = await answer.json();
+  } catch { s = null; }
+  former = s?.names ?? [];
+  if (s && s.key === key) {
+    webR = await revive(s).catch(() => null);
+    if (webR) { saved = s; stale = Date.now() - s.made > 14 * 86_400_000; return; }
+  }
+  stale = true;
+  webR = await open();
+  // Lets go of the clock, which stands still until now.
+  await hook(webR, 'base');
+  await dress(webR);
+  await point(webR);
+}
 
 async function picture(bitmap) {
   const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
@@ -110,13 +192,20 @@ async function picture(bitmap) {
   return address.slice(address.indexOf(',') + 1);
 }
 
-const lacking = (names) => webR.evalRRaw(`local({
+const lacking = (webR, names) => webR.evalRRaw(`local({
   x <- c(${names.map(quoted).join(', ')})
   x[!vapply(x, function(n) nzchar(system.file(package = n)), NA)]
 })`, 'string[]');
 
+/** Tells the window how far the packages are, for the block that waits. */
+let front = 0, doing = null;
+function progress(state, text) {
+  doing = { state, text };
+  return front ? say({ id: front, ...doing }) : undefined;
+}
+
 /** Has the packages and all they need downloaded side by side. webR would ask for one after another. */
-async function gather(id, names) {
+async function gather(webR, names) {
   let files = [];
   try {
     files = await webR.evalRRaw(`local({
@@ -128,46 +217,183 @@ async function gather(id, names) {
       sprintf("%s_%s.tgz", want, info[want, "Version"])
     })`, 'string[]');
   } catch { return; }
-  let done = 0, told = performance.now();
+  let done = 0, told = performance.now(), web = false;
   const queue = files.slice();
   // Four at a time: the web view has six lines, and news and work need one each.
   await Promise.all([1, 2, 3, 4].map(async () => {
     while (queue.length) {
-      await fetch(folder + queue.shift(), { method: 'HEAD' }).catch(() => {});
+      const answer = await fetch(folder + queue.shift(), { method: 'HEAD' }).catch(() => null);
       done++;
-      if (performance.now() - told < 300) continue;
+      web ||= answer?.headers.get('X-From') === 'web';
+      if (!web || performance.now() - told < 300) continue;
       told = performance.now();
-      say({ id, state: 'packages', text: `${names.join(', ')} (${done} of ${files.length})` });
+      progress('packages', `${names.join(', ')} (${done} of ${files.length})`);
     }
+  }));
+  progress('loading', names.join(', '));
+}
+
+/** The data files R has, and what it was last told about them. */
+const placed = new Set();
+let told = '';
+
+/** Gives R the data files of the page: for `dataset()`, and at the paths that its code uses. */
+async function lay(data, codes) {
+  if (codes.some((c) => /\bdataset\s*\(/.test(c)) && data.length) await install('library(duckplyr)');
+  for (const d of data) {
+    if (!d.kept || placed.has(d.kept)) continue;
+    await hook(webR, 'data', { path: `/data/${d.kept}`, url: `${base}data/${d.kept}`, size: d.size });
+    placed.add(d.kept);
+  }
+  const text = (s) => (s ? quoted(s) : 'NULL');
+  const sets = data.map((d) => `${quoted(d.name)} = list(path = ${text(d.kept && `/data/${d.kept}`)}, format = ${quoted(d.format)}, file = ${quoted(d.file)})`);
+  const links = data.flatMap((d) => (d.kept ? [...new Set(codes.flatMap((c) => pathsTo(c, d.file)))].map((p) => `link(${quoted(p)}, ${quoted(`/data/${d.kept}`)})`) : []));
+  const code = `get(".blocks_data", envir = as.environment("substance"))(list(${sets.join(', ')}), function(link) { ${links.join('; ')} })`;
+  if (code === told) return;
+  await webR.evalRVoid(code);
+  told = code;
+}
+
+/** Packages that were asked for, and those that turned out not to exist. */
+const used = new Set(), absent = new Set();
+
+/** Installs what the code needs. Answers a sentence when the packages can't be reached. */
+async function install(code) {
+  const names = packagesOf(code).filter((n) => !absent.has(n));
+  if (!names.length) return '';
+  const missing = await lacking(webR, names);
+  if (missing.length) {
+    await progress('loading', missing.join(', '));
+    await gather(webR, missing);
+    await webR.installPackages(missing, { repos, quiet: true }).catch(() => {});
+  }
+  const left = missing.length ? await lacking(webR, missing) : [];
+  for (const n of names) if (!left.includes(n)) used.add(n);
+  if (!left.length) return '';
+  const index = await fetch(folder + 'PACKAGES.rds', { method: 'HEAD' });
+  if (index.status === 502) return "! Couldn't download packages. Check the internet connection.\n";
+  for (const n of left) absent.add(n);
+  return '';
+}
+
+/** DuckDB doesn't survive being saved: brought back, it calls the wrong functions. It is loaded anew each time. */
+const unsaved = new Set(['duckdb', 'duckplyr']);
+
+/** Has the helper save a session for next time, when the saved one lacks packages that are in use. */
+let asked = '';
+async function keep() {
+  const had = saved?.names ?? [];
+  if (!stale && [...used].every((n) => had.includes(n) || unsaved.has(n))) return;
+  const names = [...new Set([...used, ...former])].filter((n) => !unsaved.has(n)).slice(0, 30);
+  const what = `${key} ${names.join(' ')}`;
+  if (!names.length || what === asked || what === failed) return;
+  asked = what;
+  await fetch('pack', { method: 'POST', body: names.join(' ') });
+}
+
+/** Gets R ready for code that is likely to run soon: starts it and loads the packages the code names. */
+async function warm(code) {
+  try {
+    await begin();
+    await install(code);
+    const names = packagesOf(code).filter((n) => used.has(n));
+    if (names.length) await webR.evalRVoid(`for (n in c(${names.map(quoted).join(', ')})) try(suppressWarnings(suppressMessages(loadNamespace(n))), silent = TRUE)`);
+    await keep();
+  } catch {}
+  doing = null;
+}
+
+/** Downloads the parts of R that it would only ask for when they are needed, such as fonts and time zones,
+    so that they are there without internet too. Leaves out help pages. */
+async function parts() {
+  const code = await (await fetch('webr/R.js')).text();
+  const names = new Set();
+  for (const [, n] of code.matchAll(/'(vfs\/[^']+)'/g)) {
+    if (/\/(?:help|doc|proj|gdal|translations)\.data|\/doc\//.test(n)) continue;
+    names.add(n);
+    if (n.endsWith('.data.gz')) names.add(n.replace('.data.gz', '.js.metadata'));
+  }
+  const queue = [...names];
+  await Promise.all([1, 2, 3, 4].map(async () => {
+    while (queue.length) await fetch('webr/' + queue.shift(), { method: 'HEAD' }).catch(() => {});
   }));
 }
 
-/** Installs what the code needs. Answers a sentence when the packages can't be reached. */
-async function install(id, code) {
-  const names = packagesOf(code);
-  if (!names.length) return '';
-  const missing = await lacking(names);
-  if (!missing.length) return '';
-  await say({ id, state: 'packages', text: missing.join(', ') });
-  await gather(id, missing);
-  await webR.installPackages(missing, { repos, quiet: true }).catch(() => {});
-  if (!(await lacking(missing)).length) return '';
-  const index = await fetch(folder + 'PACKAGES.rds', { method: 'HEAD' });
-  return index.status === 502 ? "! Couldn't download packages. Check the internet connection.\n" : '';
+/** Saves a session in which the packages are loaded, in a helper of its own. */
+async function save(names) {
+  const rest = parts();
+  let r = await open();
+  await hook(r, 'base');
+  await gather(r, names);
+  await r.installPackages(names, { repos, quiet: true }).catch(() => {});
+  const left = await lacking(r, names);
+  names = names.filter((n) => !left.includes(n));
+  if (!names.length) throw new Error('There are no packages.');
+  const size = await hook(r, 'library');
+  r.close();
+  const { at, data: library } = handed.library;
+
+  const shared = new SharedArrayBuffer(size);
+  new Uint8Array(shared).set(new Uint8Array(library));
+  give = { at, library: shared };
+  r = await open();
+  const first = await hook(r, 'base', true);
+  await hook(r, 'mount');
+  await dress(r);
+  const list = `c(${names.map(quoted).join(', ')})`;
+  await r.evalRVoid(`for (n in ${list}) try(suppressWarnings(suppressMessages(loadNamespace(n))), silent = TRUE)`);
+  // Does some usual work, so that R has read and compiled what that needs.
+  const shelter = await new r.Shelter();
+  await shelter.captureR(`local({
+    there <- function(n) n %in% ${list} || "tidyverse" %in% ${list}
+    try({
+      before <- search()
+      for (n in ${list}) suppressWarnings(suppressMessages(base::library(n, character.only = TRUE)))
+      for (n in setdiff(search(), before)) detach(n, character.only = TRUE)
+    }, silent = TRUE)
+    if (there("dplyr")) try(print(dplyr::summarise(dplyr::group_by(dplyr::filter(dplyr::mutate(tibble::as_tibble(datasets::mtcars), k = mpg * 2), k > 1), cyl), m = mean(k))), silent = TRUE)
+    if (there("ggplot2")) try({
+      print(ggplot2::ggplot(datasets::mtcars, ggplot2::aes(wt, mpg, colour = factor(cyl))) + ggplot2::geom_point() + ggplot2::labs(title = "T"))
+      ggplot2::set_last_plot(NULL)
+    }, silent = TRUE)
+  })`, { captureStreams: true, captureConditions: false, captureGraphics: { width: 720, height: 480 } })
+    .then((got) => got.images.forEach((i) => i.close()));
+  await shelter.purge();
+  // Without this, every session would draw the same random numbers.
+  await r.evalRVoid('graphics.off(); unlink("Rplots.pdf"); suppressWarnings(rm(list = ls(globalenv(), all.names = TRUE), envir = globalenv())); invisible(gc())');
+  const snap = await hook(r, 'snap');
+  r.close();
+  const memory = handed.memory.data;
+
+  await rest.catch(() => {});
+  const head = { key, names, made: Date.now(), at, library: size, base: first, snap };
+  await fetch('pack/new', { method: 'POST', body: JSON.stringify(head) });
+  for (const data of [library, memory]) {
+    for (let o = 0; o < data.byteLength; o += 16_000_000) {
+      const answer = await fetch('pack/add', { method: 'POST', body: data.slice(o, o + 16_000_000) });
+      if (answer.status !== 204) throw new Error('The session could not be written.');
+    }
+  }
+  // Only a session that comes back to life is kept.
+  r = await revive(head);
+  const works = await r.evalRBoolean(`all(vapply(${list}, function(n) nzchar(system.file(package = n)), NA)) && identical(sum(sort(c(3, 1, 2))), 6)`);
+  r.close();
+  if (!works) throw new Error('The session does not work.');
 }
 
 async function run(job) {
-  const { id, code, page } = job;
+  const { id, code, page, data = [], codes = [] } = job;
   const o = optionsOf(code);
   const out = { id, state: 'done', text: '', failed: false, plots: [], error: '' };
   let shelter = null, begun = isOff(o.eval);
   try {
     if (!isOff(o.eval)) {
       if (!webR || !ready) await say({ id, state: 'starting', text: '' });
-      ready ??= start();
-      await ready.catch((e) => { ready = null; throw e; });
+      front = id;
+      await begin();
       begun = true;
-      const note = await install(id, code);
+      const note = await install(code);
+      if (data.length || told) await lay(data, codes);
       await say({ id, state: 'running', text: '' });
       shelter = await new webR.Shelter();
       const env = await shelter.evalR(`get(".blocks_page", envir = as.environment("substance"))(${quoted(page)})`);
@@ -191,7 +417,15 @@ async function run(job) {
     }
   }
   await shelter?.purge().catch(() => {});
+  front = 0;
+  doing = null;
   await say(out);
+  if (webR && ready) await keep().catch(() => {});
+}
+
+if (pack) {
+  try { await save(pack); await fetch('pack/done', { method: 'POST' }); }
+  catch (e) { await fetch('pack/fail', { method: 'POST', body: `${key} ${pack.join(' ')}\n${words(e)}` }); }
 }
 
 let chain = Promise.resolve();
@@ -200,7 +434,9 @@ for (;;) {
     const answer = await fetch('next');
     if (answer.status !== 200) continue;
     const job = await answer.json();
-    chain = chain.then(() => run(job));
+    // A block that is run while R gets ready shows how far that is.
+    if (!job.warm && !front) { front = job.id; if (doing) say({ id: front, ...doing }); }
+    chain = chain.then(() => (job.warm ? warm(job.code) : run(job)));
   } catch { await rest(300); }
 }
 </script>

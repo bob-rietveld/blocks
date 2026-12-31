@@ -5,12 +5,30 @@ namespace blocks
 const PLOT_DAYS: i64 = 30
 
 /// Code that waits for R or runs.
-pub struct Pending { pub id: u64, pub file: str, pub code: str }
+pub struct Pending { pub id: u64, pub file: str, pub code: str
+    /// For values in the text: what they ask, instead of a block's code.
+    pub asks: Vec<str> = []
+    /// The data files of the page as they were when this was asked, and the page's R code, which says where it looks for them.
+    pub data: Vec<RFile> = []
+    pub codes: Vec<str> = []
+    /// For reading a data file to describe it: the SHA-256 of the file.
+    pub about: str = ""
+}
+
+/// Code of the open page that is to run, with a number of its own.
+pub fn State.pending(mut s: State, code: str) -> Pending {
+    let id = s.r_next
+    s.r_next += 1
+    let codes: Vec<str> = [b.text.clone() for b in s.ed.blocks if b.kind is .R]
+    codes.push(code.clone())
+    Pending { id, file: s.pages[s.open].file.clone(), code: code.clone(), data: s.data.list.for_r(), codes: move codes }
+}
 
 /// The R block whose button is at a point of the page.
 pub fn State.run_at(s: State, x: f32, y: f32) -> Option<u64> {
     for i in 0..std.num.min(s.lay.spots.len(), s.ed.blocks.len()) {
         if !(s.ed.blocks[i].kind is .R) { continue }
+        if s.ed.blocks[i].shut { continue }
         let r = s.lay.run_box(i)
         if x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h { return .Some(i) }
     }
@@ -26,24 +44,78 @@ pub fn State.r_status(s: State, b: Block) -> str {
     if b.gave is .Some(g) && g.code != b.text { "Changed since it last ran" } else { "" }
 }
 
+/// Gets R ready before anybody asks for it, once the open page has an R block, and again when its code names
+/// other packages. By the time a block is run, R is there with those packages loaded. While somebody types,
+/// `still` is false, and names that may be half typed are left alone.
+pub fn State.warm_r(mut s: State, still: bool) {
+    if s.open >= s.pages.len() { return }
+    let file = s.pages[s.open].file.clone()
+    if !still && s.r_warm is .Some(w) && w.0 == file { return }
+    let (any, code) = (false, "")
+    for b in s.ed.blocks { if b.kind is .R { any = true; code.push(package_lines(b.text)) } }
+    if !any || s.r_warm is .Some(w) && w.1 == code { return }
+    s.asks.push(.Warm { code: code.clone() })
+    s.r_warm = .Some((move file, move code))
+}
+
 /// Runs the code of a block.
 pub fn State.run_block(mut s: State, block: u64, mut cmds: ui.Cmds<Msg>) {
     let b = s.ed.blocks[block]
     if !(b.kind is .R) || b.job != 0 || b.text.trim().is_empty() || !(s.ai.phase is .Off) { return }
-    s.runs.push(Pending { id: s.r_next, file: s.pages[s.open].file.clone(), code: b.text.clone() })
-    s.ed.blocks[block].job = s.r_next
-    s.r_next += 1
+    let code = b.text.clone()
+    let run = s.pending(code)
+    s.ed.blocks[block].job = run.id
+    s.runs.push(move run)
     s.hand_over()
     cmds.send(.Listen)
 }
 
+/// Asks R for values that stand in the text.
+pub fn State.ask_values(mut s: State, move asks: Vec<str>) {
+    if asks.is_empty() { return }
+    for r in s.runs { if !r.asks.is_empty() && r.id != s.r_sent { return } }
+    let run = s.pending(values_code(asks))
+    run.asks = move asks
+    s.runs.push(move run)
+}
+
+/// Asks for values that nobody asked for yet, once typing pauses.
+pub fn State.ask_new_values(mut s: State) {
+    let new: Vec<str> = []
+    for a in asked_values(s.ed.blocks) { if s.tried.insert(a.clone()) { new.push(a.clone()) } }
+    if new.is_empty() { return }
+    s.ask_values(move new)
+    s.hand_over()
+}
+
+/// A variable changed: what the text asks about it is asked again.
+pub fn State.ask_again(mut s: State, name: str) {
+    if !depending(s.ed.blocks, name).is_empty() { return }
+    let hit: Vec<str> = [a.clone() for a in asked_values(s.ed.blocks) if uses(a, name)]
+    s.ask_values(move hit)
+    s.hand_over()
+}
+
+priv fn State.take_values(mut s: State, run: Pending, text: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock } {
+    let got = values_in(text, run.asks.len())
+    if got.is_empty() || !s.is_open(run.file) { return }
+    if put_values(mut s.ed.blocks, run.asks, got, utc_now()) {
+        s.ed.rev += 1
+        s.laid = 0
+        s.save_soon(mut cmds)
+    }
+}
+
+/// Now, as Substance writes it down.
+priv fn utc_now() -> str needs { std.sys.Clock } { std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() / 1_000_000 * 1_000_000 }) }
+
 /// Gives R the first run that waits, once it is done with the one before.
-priv fn State.hand_over(mut s: State) {
+pub fn State.hand_over(mut s: State) {
     if s.runs.is_empty() || s.runs[0].id == s.r_sent { return }
     let p = s.runs[0]
     s.r_sent = p.id
     s.r_doing = ""
-    s.asks.push(.Run { call: RCall { id: p.id, page: p.file.clone(), code: p.code.clone() } })
+    s.asks.push(.Run { call: RCall { id: p.id, page: p.file.clone(), code: if s.open < s.pages.len() && s.pages[s.open].file == p.file { with_controls(s.ed.blocks, p.code) } else { p.code.clone() }, data: p.data.clone(), codes: p.codes.clone() } })
 }
 
 /// Runs all R of the page, from the top down.
@@ -59,6 +131,8 @@ pub fn State.stop_block(mut s: State, block: u64) {
 /// Ends R with everything it was asked to do.
 pub fn State.restart_r(mut s: State, note: str) {
     s.asks.push(.Restart)
+    // A fresh one gets ready at once.
+    s.r_warm = .None
     s.runs.clear()
     s.r_doing = ""
     for b in mut s.ed.blocks { b.job = 0 }
@@ -74,7 +148,7 @@ pub fn State.find_runs(mut s: State, file: str) {
 }
 
 /// Takes in one piece of news from R.
-pub fn State.take_r(mut s: State, move n: RNews, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+pub fn State.take_r(mut s: State, move n: RNews, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
     match move n {
         .Doing { id, what } => { if !s.runs.is_empty() && s.runs[0].id == id { s.r_doing = move what } }
         .Ended { last, why } => {
@@ -82,6 +156,7 @@ pub fn State.take_r(mut s: State, move n: RNews, mut cmds: ui.Cmds<Msg>) needs {
             if gone.is_empty() { return }
             s.runs = [p.clone() for p in s.runs if p.id > last]
             s.r_doing = ""
+            s.r_warm = .None
             for b in mut s.ed.blocks { if gone.contains(b.job) { b.job = 0 } }
             if !why.is_empty() { s.note = move why }
             s.hand_over()
@@ -92,8 +167,14 @@ pub fn State.take_r(mut s: State, move n: RNews, mut cmds: ui.Cmds<Msg>) needs {
             // Not there any more when R was stopped just then.
             let .Some(i) = at else { return }
             let run = s.runs.remove(i) catch { _ => return }
+            if !run.about.is_empty() { if !failed { s.take_about(run.file, run.about, text) }; s.hand_over(); return }
+            if !run.asks.is_empty() { s.take_values(run, text, mut cmds); s.hand_over(); return }
+            // What the text asks may have another answer now.
+            let left = false
+            for r in s.runs { if r.file == run.file { left = true } }
+            if !left && s.is_open(run.file) { s.ask_values(asked_values(s.ed.blocks)) }
             s.hand_over()
-            let g = Outcome { code: run.code.clone(), text: move text, failed }
+            let g = Outcome { code: run.code.clone(), text: move text, failed, ours: true, at: utc_now() }
             for p in plots {
                 if keep_file(s.dir, p, "plot-") is .Some(file) {
                     // The same plot may have been missing before.

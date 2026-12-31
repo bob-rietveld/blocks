@@ -1,0 +1,133 @@
+/// What the menu at the bottom left sets, and which Substance the app talks to.
+namespace blocks
+
+/// The servers of Substance: the one people use, and the one where new things are tried first.
+pub const SUBSTANCE: str = "https://api.substance.page"
+pub const SUB_DEV: str = "https://academic-civet-538.convex.site"
+
+pub const VERSION: str = "0.8.0"
+
+@derive(std.Json)
+pub struct Prefs { pub dev: bool = false }
+
+/// Whether this is a stand-in on this Mac, for a test. Its sign-in stays out of the keychain.
+pub fn is_trial(server: str) -> bool { server != SUBSTANCE && server != SUB_DEV }
+
+/// Where people open Substance in their browser.
+pub fn app_of(server: str) -> str { if server == SUB_DEV { "https://substance-dev.onrender.com" } else { "https://app.substance.page" } }
+
+/// The name of the sign-in in the keychain. Each server has its own.
+pub fn account_of(server: str) -> str { if server == SUB_DEV { "substance-dev" } else { "substance" } }
+
+pub fn read_prefs(main: str) -> Prefs needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$main/settings/prefs.json") catch { _ => return Prefs {} }
+    std.json.decode<Prefs>(text) catch { _ => Prefs {} }
+}
+
+pub fn write_prefs(main: str, p: Prefs) -> bool needs { std.sys.Fs } {
+    let ok = true
+    std.sys.Fs.make_dir_all("$main/settings") catch { _ => { ok = false } }
+    std.sys.Fs.write_atomic("$main/settings/prefs.json", std.json.encode(p)) catch { _ => { ok = false } }
+    ok
+}
+
+/// The address of the service. A test gives its own in `BLOCKS_SUBSTANCE_URL`.
+pub fn server_of(dev: bool) -> str needs { std.sys.Env } {
+    let other = std.os.env("BLOCKS_SUBSTANCE_URL") catch { _ => "" }
+    if other.starts_with("http://127.0.0.1:") { other } else if dev { SUB_DEV.clone() } else { SUBSTANCE.clone() }
+}
+
+/// Version 0.7.0 kept the pages of the dev server in `dev`, out of sight while the other server was
+/// in use. This copies them to the others, once. What is in `dev` stays as it was.
+pub fn join_dev(main: str) needs { std.sys.Fs } {
+    let from = "$main/dev"
+    let mark = "$from/joined"
+    if !(std.sys.Fs.exists(from) catch { _ => false }) || (std.sys.Fs.exists(mark) catch { _ => true }) { return }
+    let ok = true
+    for sub in ["images", "substance", ""] {
+        let (a, b) = if sub.is_empty() { (from.clone(), main.clone()) } else { ("$from/$sub", "$main/$sub") }
+        std.sys.Fs.make_dir_all(b) catch { _ => { ok = false } }
+        for f in std.sys.Fs.list(a) catch { _ => [] } {
+            if f.name.starts_with(".") || (sub.is_empty() && !f.name.ends_with(".json")) { continue }
+            if sub.is_empty() { if read_page(from, f.name) is .Some(p) { if p.1.doc.is_empty() && is_welcome(p.0) { continue } } else { continue } }
+            if std.sys.Fs.exists("$b/${f.name}") catch { _ => true } { continue }
+            let data = std.sys.Fs.read("$a/${f.name}") catch { _ => { ok = false; continue } }
+            std.sys.Fs.write_atomic("$b/${f.name}", data) catch { _ => { ok = false; continue } }
+        }
+    }
+    let theirs = read_tree(from)
+    let all = read_tree(main)
+    for f in theirs.folders { if all.find(f.id).is_none() { let one = f.clone(); one.home = SUB_DEV.clone(); all.folders.push(move one) } }
+    for l in theirs.leaves { if all.leaf(l.file).is_none() { all.leaves.push(l.clone()) } }
+    if ok && write_tree(main, all) { std.sys.Fs.write_atomic(mark, "") catch { _ => {} } }
+}
+
+/// Whether this is the page a new user finds, as it was.
+priv fn is_welcome(blocks: [Block]) -> bool {
+    let first = welcome()
+    if first.len() != blocks.len { return false }
+    for i in 0..blocks.len { if blocks[i].text != first[i].text || blocks[i].done { return false } }
+    true
+}
+
+pub struct Settings {
+    pub open: bool = false
+    pub dev: bool = false
+    /// The server that was chosen, while what is on its way to the other one still has to arrive.
+    pub turn_to: Option<bool> = .None
+    pub say: str = ""
+}
+
+pub fn settings_id() -> ui.Id { ui.key("root").child("settings").child("panel") }
+
+pub fn State.server(s: State) -> str needs { std.sys.Env } { server_of(s.set.dev) }
+
+pub fn State.open_settings(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if !(s.ai.phase is .Off) || s.key_open || s.desk.open || s.data.open || s.sync.picking || s.shelf.asking.is_some() { return }
+    s.menu = .None
+    s.link_open = false
+    s.shelf.menu = .None
+    s.set.open = true
+    s.set.say = ""
+    s.jobs.push(.Desk { want: .Look })
+    cmds.focus(settings_id())
+}
+
+/// Chooses the other server. Other pages keep up with it, so first everything here has to be saved and sent.
+pub fn State.choose_server(mut s: State, dev: bool) {
+    if dev == s.set.dev || s.set.turn_to.is_some() { return }
+    if !s.runs.is_empty() || !s.asks.is_empty() { s.set.say = "R is still running. Wait for it, or stop it first."; return }
+    s.set.say = "Switching…"
+    s.set.turn_to = .Some(dev)
+}
+
+/// Goes over to the chosen server once nothing is on its way any more. Answers whether it waits.
+pub fn State.turn_over(mut s: State) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let .Some(dev) = s.set.turn_to else { return false }
+    if s.sync.busy || s.sync.next.is_some() || s.desk.busy() || !s.jobs.is_empty() || !s.data.jobs.is_empty() || s.data.doing.len() > 0 { return true }
+    if !s.can_leave() { s.set.turn_to = .None; s.set.say = "This page couldn't be saved, so nothing was changed."; return false }
+    if s.sync.next.is_some() { return true }
+    let main = folder()
+    if !write_prefs(main, Prefs { dev }) { s.set.turn_to = .None; s.set.say = "The choice couldn't be saved, so nothing was changed."; return false }
+    let next = State.start(main, server_of(dev), s.window)
+    // The page that was open stays open.
+    let file = s.pages[s.open].file.clone()
+    for i in 0..next.pages.len() { if next.pages[i].file == file && i != next.open { let _ = next.show(i); break } }
+    next.set = Settings { open: true, dev }
+    next.ascents = s.ascents.clone()
+    next.page_w = s.page_w
+    next.page_h = s.page_h
+    next.focused = s.focused
+    next.logo = s.logo
+    next.shown = std.mem.replace(mut s.shown, Map.new())
+    next.r_next = s.r_next
+    next.r_sent = s.r_sent
+    next.blink = s.blink
+    next.sync.beat = s.sync.beat
+    next.ai.run = s.ai.run
+    next.draw.next = s.draw.next
+    next.jobs.push(.Desk { want: .Look })
+    next.load_drawn()
+    s = move next
+    false
+}

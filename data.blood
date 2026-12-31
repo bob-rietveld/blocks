@@ -1,0 +1,490 @@
+/// The data files of a page: the list that R code reads by name, and how it keeps up with the list
+/// of its document in Substance.
+///
+/// The list is a file of its own beside the page. The files themselves are copies in the folder
+/// `data`, named after what is in them, so two pages that read the same file share one copy.
+/// Substance only has the list. As with folders, each entry keeps the name Substance last had, and
+/// what differs still has to be sent.
+namespace blocks
+
+/// The most that Substance takes, in a document and in one file.
+pub const MOST_DATA: u64 = 30
+pub const BIGGEST: u64 = 2_147_483_648
+
+@derive(Eq, Show, std.Json)
+pub struct Column { pub name: str, pub kind: str }
+
+@derive(Eq, Show, std.Json)
+pub struct DataFile {
+    /// Its number in this list. It stays the same when the name or the file changes.
+    pub key: u64 = 0
+    /// Its id in Substance; empty while it isn't there.
+    pub id: str = ""
+    pub name: str
+    pub file: str
+    /// "csv" or "parquet".
+    pub format: str
+    pub size: u64
+    /// The SHA-256 of the file that everybody means.
+    pub sha: str
+    /// The web address it came from.
+    pub url: str = ""
+    /// The SHA-256 of the copy on this Mac, empty without one, and how large that copy is.
+    pub have: str = ""
+    pub weight: u64 = 0
+    /// What R found in it. `counted` is false until R has read it.
+    pub counted: bool = false
+    pub rows: u64 = 0
+    pub columns: Vec<Column> = []
+    /// Whether Substance knows what R found.
+    pub told: bool = false
+    /// The name it last had in Substance.
+    pub was: str = ""
+    /// The id of the one in Substance whose place it takes.
+    pub heir: str = ""
+    /// Taken away here, which Substance doesn't know yet.
+    pub gone: bool = false
+    /// Whether this person added it, and whether Substance has the file itself.
+    pub mine: bool = true
+    pub stored: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DataList {
+    /// The document that the ids are from.
+    pub doc: str = ""
+    pub files: Vec<DataFile> = []
+}
+
+/// A data file as Substance lists it.
+@derive(Eq, Show)
+pub struct FarData { pub id: str, pub name: str, pub file: str, pub format: str, pub size: u64, pub sha: str, pub url: str, pub counted: bool, pub rows: u64, pub columns: Vec<Column>, pub mine: bool, pub stored: bool }
+
+/// One change of the list that Substance has to hear about.
+@derive(Eq, Show)
+pub enum DataDeed {
+    Add { key: u64, name: str, file: str, size: u64, sha: str, url: str, heir: str }
+    Rename { id: str, name: str }
+    Tell { id: str, rows: u64, columns: Vec<Column> }
+    Remove { id: str }
+}
+
+/// What is sent for it. It also tells one change from another.
+pub fn DataDeed.body(d: DataDeed, doc: str) -> str {
+    let head = "{\"documentId\":${std.json.encode(doc)},\"do\":"
+    match d {
+        .Add { name, file, size, sha, url, heir, .. } => "$head\"add\",\"name\":${std.json.encode(name)},\"fileName\":${std.json.encode(file)},\"size\":$size,\"sha256\":\"$sha\",\"url\":${or_null(url)},\"replaces\":${or_null(heir)}}"
+        .Rename { id, name } => "$head\"rename\",\"id\":${std.json.encode(id)},\"name\":${std.json.encode(name)}}"
+        .Tell { id, rows, columns } => {
+            let list = ""
+            for c in columns { if !list.is_empty() { list.push(",") }; list.push("{\"name\":${std.json.encode(c.name)},\"type\":${std.json.encode(c.kind)}}") }
+            "$head\"describe\",\"id\":${std.json.encode(id)},\"rows\":$rows,\"columns\":[$list]}"
+        }
+        .Remove { id } => "$head\"remove\",\"id\":${std.json.encode(id)}}"
+    }
+}
+
+/// The data files in an answer. None when this Substance doesn't tell them.
+pub fn read_far_data(json: str) -> Option<Vec<FarData>> {
+    let out: Vec<FarData> = []
+    try {
+        let list = std.json.Cursor.new(json).field("data")?
+        while list.next_elem()? is .Some(d) {
+            let columns: Vec<Column> = []
+            let all = d.field("columns")?
+            while all.next_elem()? is .Some(c) { columns.push(Column { name: c.str_or("name", "")?, kind: c.str_or("type", "")? }) }
+            let rows = d.opt_i64("rows")?
+            let one = FarData { id: d.str_or("id", "")?, name: d.str_or("name", "")?, file: d.str_or("fileName", "")?, format: d.str_or("format", "")?, size: d.u64_or("size", 0)?, sha: d.str_or("sha256", "")?, url: d.opt_str("url")? ?? "", counted: rows.is_some(), rows: std.num.max(rows ?? 0, 0).to_u64(), columns: move columns, mine: d.bool_or("mine", false)?, stored: d.bool_or("stored", false)? }
+            // These become names of files here.
+            if is_print(one.sha) && (one.format == "csv" || one.format == "parquet") { out.push(move one) }
+        }
+    } catch { std.json.Bad => return .None }
+    .Some(move out)
+}
+
+/// Whether this is a SHA-256 as it is written down.
+pub fn is_print(sha: str) -> bool {
+    if sha.len() != 64 { return false }
+    for i in 0..64 { let c = sha.byte(i); if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false } }
+    true
+}
+
+/// The kind of a data file, by its name. None for one that can't be one.
+pub fn data_format(file: str) -> Option<str> {
+    let name = lower(file)
+    for end in [".csv", ".tsv", ".txt"] { if name.ends_with(end) { return .Some("csv") } }
+    for end in [".parquet", ".pq"] { if name.ends_with(end) { return .Some("parquet") } }
+    .None
+}
+
+/// Whether R code may call a data file this. The same rule as in Substance.
+pub fn is_data_word(name: str) -> bool {
+    if name.is_empty() || name.len() > 40 || !(name.byte(0) >= 'a' && name.byte(0) <= 'z') { return false }
+    for i in 0..name.len() { let c = name.byte(i); if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_') { return false } }
+    true
+}
+
+/// A name for a file that isn't taken yet: "Sales 2026.csv" becomes "sales_2026". As Substance does it.
+pub fn data_name(file: str, taken: [str]) -> str {
+    let stem = lower(file)
+    let dot = stem.len()
+    for i in 0..stem.len() { if stem.byte(i) == '.' { dot = i } }
+    let base = ""
+    for i in 0..dot {
+        let c = stem.byte(i)
+        if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' { base.push(stem[i..(i + 1)]) }
+        else if !base.is_empty() && !base.ends_with("_") { base.push("_") }
+    }
+    if base.ends_with("_") { base = base[0..(base.len() - 1)].clone() }
+    if base.is_empty() { base = "data" } else if !(base.byte(0) >= 'a' && base.byte(0) <= 'z') { base = "data_$base" }
+    if base.len() > 36 { base = base[0..36].clone() }
+    if base.ends_with("_") { base = base[0..(base.len() - 1)].clone() }
+    let name = base.clone()
+    let n: u64 = 2
+    while has_word(taken, name) { name = "${base}_$n"; n += 1 }
+    name
+}
+
+priv fn has_word(all: [str], one: str) -> bool { for a in all { if a == one { return true } }; false }
+
+pub fn DataList.shown(l: DataList) -> Vec<DataFile> { [f.clone() for f in l.files if !f.gone] }
+
+pub fn DataList.find(l: DataList, key: u64) -> Option<u64> {
+    for i in 0..l.files.len() { if l.files[i].key == key && !l.files[i].gone { return .Some(i) } }
+    .None
+}
+
+pub fn DataList.names(l: DataList, but: u64) -> Vec<str> { [f.name.clone() for f in l.files if !f.gone && f.key != but] }
+
+pub fn DataList.next_key(l: DataList) -> u64 {
+    let most: u64 = 0
+    for f in l.files { most = std.num.max(most, f.key) }
+    most + 1
+}
+
+/// A file that came to this Mac.
+@derive(Eq, Show)
+pub struct Copy { pub file: str, pub format: str, pub size: u64, pub sha: str, pub url: str }
+
+/// Adds a file, and answers its number. One that is there already isn't added twice.
+pub fn DataList.add(mut l: DataList, c: Copy) -> u64 {
+    for f in mut l.files { if !f.gone && f.sha == c.sha { f.have = c.sha.clone(); f.weight = c.size; return f.key } }
+    let key = l.next_key()
+    l.files.push(DataFile { key, name: data_name(c.file, l.names(0)), file: c.file.clone(), format: c.format.clone(), size: c.size, sha: c.sha.clone(), url: c.url.clone(), have: c.sha.clone(), weight: c.size })
+    key
+}
+
+/// Puts a newer file in the place of one. The name stays.
+pub fn DataList.replace(mut l: DataList, key: u64, c: Copy) {
+    let .Some(i) = l.find(key) else { return }
+    let old = l.files[i].clone()
+    if old.sha == c.sha { l.files[i].have = c.sha.clone(); l.files[i].weight = c.size; return }
+    l.files[i] = DataFile { key, name: old.name.clone(), file: c.file.clone(), format: c.format.clone(), size: c.size, sha: c.sha.clone(), url: c.url.clone(), have: c.sha.clone(), weight: c.size, heir: if old.id.is_empty() { old.heir.clone() } else { old.id.clone() } }
+}
+
+/// Takes one away. Substance has to hear of one that it has.
+pub fn DataList.take_out(mut l: DataList, key: u64) {
+    let .Some(i) = l.find(key) else { return }
+    if l.files[i].id.is_empty() {
+        // The file it was to replace goes as well.
+        if l.files[i].heir.is_empty() { let _ = l.files.remove(i) catch { _ => return }; return }
+        l.files[i].id = l.files[i].heir.clone()
+        l.files[i].heir = ""
+    }
+    l.files[i].gone = true
+}
+
+/// Makes the list fit the list in Substance: what changed there is taken over, and what changed here stays to be sent.
+pub fn DataList.meet(mut l: DataList, doc: str, far: [FarData]) {
+    if l.doc != doc { l.belong(doc) }
+    let out: Vec<DataFile> = []
+    let next = l.next_key()
+    for t in far {
+        let hit: Option<u64> = .None
+        for i in 0..l.files.len() { if l.files[i].id == t.id { hit = .Some(i) } }
+        // One that was sent, while the answer never came.
+        if hit.is_none() { for i in 0..l.files.len() { if l.files[i].id.is_empty() && !l.files[i].gone && l.files[i].name == t.name && l.files[i].sha == t.sha { hit = .Some(i) } } }
+        if hit is .Some(i) {
+            let f = l.files[i].clone()
+            f.id = t.id.clone()
+            f.heir = ""
+            if f.was.is_empty() || f.name == f.was || t.name != f.was { f.name = t.name.clone() }
+            f.was = t.name.clone()
+            f.file = t.file.clone()
+            f.url = t.url.clone()
+            f.mine = t.mine
+            f.stored = t.stored
+            if t.counted { f.counted = true; f.rows = t.rows; f.columns = t.columns.clone(); f.told = true }
+            out.push(move f)
+            continue
+        }
+        // It is there until its successor arrives.
+        let waits = false
+        for f in l.files { if f.heir == t.id { waits = true } }
+        if waits { continue }
+        out.push(DataFile { key: next, id: t.id.clone(), name: t.name.clone(), file: t.file.clone(), format: t.format.clone(), size: t.size, sha: t.sha.clone(), url: t.url.clone(), counted: t.counted, rows: t.rows, columns: t.columns.clone(), told: t.counted, was: t.name.clone(), mine: t.mine, stored: t.stored })
+        next += 1
+    }
+    for f in l.files {
+        if !f.id.is_empty() || f.gone { continue }
+        let sent = false
+        for o in out { if o.key == f.key { sent = true } }
+        if sent { continue }
+        let one = f.clone()
+        let there = false
+        for t in far { if t.id == one.heir { there = true } }
+        // Somebody else replaced or removed it meanwhile, so this one is added beside it.
+        if !there { one.heir = "" }
+        out.push(move one)
+    }
+    // Two people can choose the same name. The one that isn't in Substance yet, or was renamed here, gives way.
+    for i in 0..out.len() {
+        if out[i].gone { continue }
+        let taken: Vec<str> = []
+        for j in 0..out.len() { if j != i && !out[j].gone && (out[j].name == out[j].was || j < i) { taken.push(out[j].name.clone()) } }
+        if out[i].name != out[i].was && has_word(taken, out[i].name) { out[i].name = if out[i].was.is_empty() { data_name("${out[i].name}.x", taken) } else { out[i].was.clone() } }
+    }
+    l.files = move out
+}
+
+/// Ties the list to a document. All of it is to be sent when that is another one.
+pub fn DataList.belong(mut l: DataList, doc: str) {
+    if l.doc == doc { return }
+    if !l.doc.is_empty() {
+        l.files = l.shown()
+        for f in mut l.files { f.id = ""; f.was = ""; f.heir = ""; f.told = false; f.mine = true; f.stored = false }
+    }
+    l.doc = doc.clone()
+}
+
+/// The next change for Substance that wasn't refused.
+pub fn DataList.next_deed(l: DataList, refused: Set<str>) -> Option<DataDeed> {
+    for f in l.files {
+        let d: Option<DataDeed> = if f.gone { if f.id.is_empty() { .None } else { .Some(.Remove { id: f.id.clone() }) } }
+            else if f.id.is_empty() { .Some(.Add { key: f.key, name: f.name.clone(), file: f.file.clone(), size: f.size, sha: f.sha.clone(), url: f.url.clone(), heir: f.heir.clone() }) }
+            else if f.name != f.was { .Some(.Rename { id: f.id.clone(), name: f.name.clone() }) }
+            else if f.counted && !f.told { .Some(.Tell { id: f.id.clone(), rows: f.rows, columns: f.columns.clone() }) }
+            else { .None }
+        if move d is .Some(one) { if !refused.contains(one.body(l.doc)) { return .Some(move one) } }
+    }
+    .None
+}
+
+/// Substance did this.
+pub fn DataList.did(mut l: DataList, d: DataDeed, id: str) {
+    match d {
+        .Add { key, name, sha, .. } => {
+            for i in 0..l.files.len() {
+                if l.files[i].key != key { continue }
+                // Changed again in the meantime: then the next change is about the one that arrived.
+                if l.files[i].sha == sha { l.files[i].id = id.clone(); l.files[i].was = name.clone(); l.files[i].heir = "" } else { l.files[i].heir = id.clone() }
+                return
+            }
+            // Taken away before the answer came.
+            l.files.push(DataFile { key, id: id.clone(), name: name.clone(), file: "", format: "csv", size: 0, sha: sha.clone(), was: name.clone(), gone: true })
+        }
+        .Rename { id: which, name } => { for f in mut l.files { if f.id == which { f.was = name.clone() } } }
+        .Tell { id: which, .. } => { for f in mut l.files { if f.id == which { f.told = true } } }
+        .Remove { id: which } => { l.files = [f.clone() for f in l.files if f.id != which] }
+    }
+}
+
+/// Substance won't do this. The list goes back to how it is there, except for a file that couldn't be added.
+pub fn DataList.undo(mut l: DataList, d: DataDeed) {
+    match d {
+        .Add { .. } => {}
+        .Rename { id, .. } => { for f in mut l.files { if f.id == id { f.name = f.was.clone() } } }
+        .Tell { id, .. } => { for f in mut l.files { if f.id == id { f.told = true } } }
+        .Remove { id } => { for f in mut l.files { if f.id == id { f.gone = false } } }
+    }
+}
+
+// --- On this Mac ------------------------------------------------------------------
+
+priv fn list_path(dir: str, page: str) -> str { "$dir/data/lists/$page" }
+
+/// The name of a copy in the folder `data`.
+pub fn copy_name(sha: str, format: str) -> str { "$sha.${if format == "parquet" { "parquet" } else { "csv" }}" }
+
+/// The list of a page. None when it is there but can't be read, so that it isn't written over.
+pub fn read_data(dir: str, page: str) -> Option<DataList> needs { std.sys.Fs } {
+    let path = list_path(dir, page)
+    if !(std.sys.Fs.exists(path) catch { _ => return .None }) { return .Some(DataList {}) }
+    let text = std.sys.Fs.read_text(path) catch { _ => return .None }
+    .Some(std.json.decode<DataList>(text) catch { _ => return .None })
+}
+
+pub fn write_data(dir: str, page: str, l: DataList) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("$dir/data/lists") catch { _ => return false }
+    std.sys.Fs.write_atomic(list_path(dir, page), std.json.encode(l)) catch { _ => return false }
+    true
+}
+
+/// Notes which files are on this Mac: a page can use the copy that another one has.
+pub fn DataList.look(mut l: DataList, dir: str) needs { std.sys.Fs } {
+    for f in mut l.files {
+        let whole = std.sys.Fs.exists("$dir/data/${copy_name(f.sha, f.format)}") catch { _ => false }
+        if whole { f.have = f.sha.clone(); f.weight = f.size; continue }
+        if !f.have.is_empty() && !(std.sys.Fs.exists("$dir/data/${copy_name(f.have, f.format)}") catch { _ => false }) { f.have = "" }
+    }
+}
+
+/// The list as R gets it. R is told of a file that isn't here too, so that it can say so.
+pub fn DataList.for_r(l: DataList) -> Vec<RFile> {
+    let out: Vec<RFile> = []
+    for f in l.shown() {
+        let kept = if f.have.is_empty() { "" } else { copy_name(f.have, f.format) }
+        out.push(RFile { name: f.name.clone(), file: f.file.clone(), format: f.format.clone(), kept: move kept, size: f.weight })
+    }
+    out
+}
+
+/// Copies that no page uses any more are deleted after this many days.
+const DATA_DAYS: i64 = 30
+
+/// Deletes those. Does nothing when a list can't be read, since that one may use them.
+pub fn drop_old_data(dir: str) needs { std.sys.Fs, std.sys.Clock } {
+    let used: Set<str> = Set.new()
+    for f in std.sys.Fs.list("$dir/data/lists") catch { _ => return } {
+        if !f.name.ends_with(".json") || !(std.sys.Fs.exists("$dir/${f.name}") catch { _ => return }) { continue }
+        let .Some(l) = read_data(dir, f.name) else { return }
+        for d in l.files { let _ = used.insert(copy_name(d.sha, d.format)); let _ = used.insert(copy_name(d.have, d.format)) }
+    }
+    let now = std.time.wall_ns() / 1_000_000_000
+    for f in std.sys.Fs.list("$dir/data") catch { _ => return } {
+        let ours = f.name.len() > 64 && is_print(f.name[0..std.num.min(f.name.len(), f.name.floor_char_boundary(64))].clone()) || f.name.starts_with(".coming-")
+        if !ours || used.contains(f.name) { continue }
+        let path = "$dir/data/${f.name}"
+        let st = std.sys.Fs.stat(path) catch { _ => continue }
+        if now - std.num.max(st.modified.ns, st.changed.ns) / 1_000_000_000 > DATA_DAYS * 86_400 { std.sys.Fs.remove(path) catch { _ => {} } }
+    }
+}
+
+// --- What R finds in a file ---------------------------------------------------------
+
+/// Whether R reads a file of this size just to describe it.
+pub fn worth_reading(f: DataFile) -> bool { f.format == "parquet" || f.size <= 60_000_000 }
+
+/// R code that prints the number of rows and the columns of a copy.
+pub fn about_code(kept: str, format: str) -> str {
+    let read = if format == "parquet" { "read_parquet('/data/$kept')" } else { "read_csv('/data/$kept')" }
+    "local({\n  if (!requireNamespace(\"DBI\", quietly = TRUE) || !requireNamespace(\"duckdb\", quietly = TRUE)) stop(\"no duckdb\")\n  con <- suppressMessages(DBI::dbConnect(duckdb::duckdb()))\n  on.exit(DBI::dbDisconnect(con, shutdown = TRUE))\n  d <- DBI::dbGetQuery(con, \"DESCRIBE SELECT * FROM $read\")\n  n <- DBI::dbGetQuery(con, \"SELECT count(*) AS n FROM $read\")[[1]]\n  one <- function(x) gsub(\"[\\001-\\037]\", \" \", x)\n  cat(paste0(\"\\002\", format(n, scientific = FALSE), \"\\002\", paste(one(d[[1]]), one(d[[2]]), sep = \"\\003\", collapse = \"\\002\"), \"\\002\\n\"))\n})"
+}
+
+/// The answer to `about_code`.
+pub fn about_in(text: str) -> Option<(u64, Vec<Column>)> {
+    let at = text.find("\x02") catch { _ => return .None }
+    let rest = text[(at + 1)..text.len()].clone()
+    let parts = rest.split("\x02")
+    if parts.len() < 3 { return .None }
+    let rows = std.num.parse_u64(parts[0].trim()) catch { _ => return .None }
+    let columns: Vec<Column> = []
+    for i in 1..(parts.len() - 1) {
+        let two = parts[i].split("\x03")
+        if two.len() == 2 { columns.push(Column { name: two[0].clone(), kind: two[1].clone() }) }
+    }
+    .Some((rows, move columns))
+}
+
+// --- Addresses ----------------------------------------------------------------------
+
+/// The address of the file that is meant by what somebody typed. A file's page on GitHub becomes the
+/// file. The second text says what is wrong, when something is.
+pub fn data_address(typed: str) -> (str, str) {
+    let t = typed.trim().clone()
+    if t.is_empty() { return ("", "Paste the web address of a file.") }
+    if t.len() > 2000 { return ("", "That address is too long.") }
+    if !t.contains("://") { t = "https://$t" }
+    let hash = t.find("#") catch { _ => t.len() }
+    t = t[0..hash].clone()
+    if t.contains(" ") || t.contains("\n") || t.contains("\"") { return ("", "That isn't a web address.") }
+    if !t.starts_with("https://") && !t.starts_with("http://127.0.0.1:") { return ("", "Only addresses that start with https:// can be fetched. Download the file and add it instead.") }
+    let host = host_of(t)
+    if host.contains("@") { return ("", "An address with a name and password in it can't be used.") }
+    if t.starts_with("https://") && !is_public(host) { return ("", "That isn't an address on the web.") }
+    let git = "https://github.com/"
+    if t.starts_with(git) {
+        let rest = t[git.len()..t.len()].clone()
+        for word in ["/blob/", "/raw/"] {
+            let at = rest.find(word) catch { _ => continue }
+            let owner = rest[0..at].clone()
+            if owner.split("/").len() == 2 { return ("https://raw.githubusercontent.com/${rest[0..at]}/${rest[(at + word.len())..rest.len()]}", "") }
+        }
+    }
+    (move t, "")
+}
+
+/// The part of an address between `//` and the path.
+pub fn host_of(url: str) -> str {
+    let from = (url.find("://") catch { _ => return "" }) + 3
+    let end = url.len()
+    for i in from..url.len() { let c = url.byte(i); if c == '/' || c == '?' || c == '#' { end = i; break } }
+    url[from..end].clone()
+}
+
+/// Whether a name is one on the web, not this Mac or something in the same house.
+priv fn is_public(host: str) -> bool {
+    let name = lower(host.split(":")[0])
+    if !name.contains(".") || name.starts_with("[") || name.ends_with(".") || name.ends_with(".local") || name.ends_with(".localhost") || name.ends_with(".internal") { return false }
+    // The last part of a name has a letter; that of a number, such as 192.168.1.1, has none.
+    let last = name.split(".")
+    let c = last[last.len() - 1]
+    c.len() >= 2 && c.byte(0) >= 'a' && c.byte(0) <= 'z'
+}
+
+/// What to call the file an address gave, by what the server says and by the address. None when it isn't data.
+pub fn name_from_web(url: str, kind: str, given: str) -> Option<str> {
+    let said = tidy_name(name_in_header(given))
+    if data_format(said).is_some() { return .Some(move said) }
+    let k = lower(kind.split(";")[0].trim())
+    if k == "text/html" || k == "application/xhtml+xml" { return .None }
+    let path = url.split("?")[0].clone()
+    let parts = path.split("/")
+    let last = ""
+    if parts.len() > 3 { std.enc.push_percent_decode_form(mut last, parts[parts.len() - 1].replace("+", "%2B")) catch { _ => { last = parts[parts.len() - 1].clone() } } }
+    last = tidy_name(last)
+    if data_format(last).is_some() { return .Some(move last) }
+    let end = match k {
+        "text/csv" => "csv"
+        "application/csv" => "csv"
+        "text/tab-separated-values" => "tsv"
+        "application/vnd.apache.parquet" => "parquet"
+        "application/parquet" => "parquet"
+        "application/x-parquet" => "parquet"
+        _ => return .None
+    }
+    let stem = if said.is_empty() { move last } else { move said }
+    let dot = stem.find(".") catch { _ => stem.len() }
+    stem = stem[0..dot].clone()
+    .Some("${if stem.is_empty() { host_of(url) } else { stem }}.$end")
+}
+
+priv fn name_in_header(h: str) -> str {
+    let low = lower(h)
+    let at = low.find("filename=") catch { _ => return "" }
+    let rest = h[(at + 9)..h.len()].clone()
+    if rest.starts_with("\"") { let end = rest.find_from("\"", 1) catch { _ => return "" }; return rest[1..end].clone() }
+    rest.split(";")[0].trim().clone()
+}
+
+/// A name without what a file name can't have.
+priv fn tidy_name(name: str) -> str {
+    let out = clean(name).replace("/", " ").replace("\\", " ").replace("\n", " ").trim().clone()
+    if out.len() > 200 { out = out[(out.len() - 200)..out.len()].clone() }
+    out
+}
+
+/// "1.4 MB"
+pub fn size_text(n: u64) -> str {
+    if n < 1000 { return "$n bytes" }
+    let (whole, unit) = if n < 1_000_000 { (n / 100, "KB") } else if n < 1_000_000_000 { (n / 100_000, "MB") } else { (n / 100_000_000, "GB") }
+    if whole >= 100 || whole % 10 == 0 { "${whole / 10} $unit" } else { "${whole / 10}.${whole % 10} $unit" }
+}
+
+/// "1,500,000"
+pub fn count_text(n: u64) -> str {
+    let t = "$n"
+    let out = ""
+    for i in 0..t.len() { if i > 0 && (t.len() - i) % 3 == 0 { out.push(",") }; out.push(t[i..(i + 1)]) }
+    out
+}

@@ -1,0 +1,438 @@
+/// The panel for the data files of the open page, the worker that copies and fetches them, and what
+/// goes to Substance about them.
+namespace blocks
+
+/// What a file that comes to this Mac is for.
+@derive(Copy, Eq, Show)
+pub enum Aim { Add, Choose, Replace }
+
+/// Work for the thread that handles files.
+pub enum FileJob {
+    Keep { dir: str, page: str, key: u64, aim: Aim, path: str }
+    /// `trial` lets a test fetch from this Mac.
+    Bring { dir: str, page: str, key: u64, aim: Aim, url: str, name: str, trial: bool }
+}
+
+pub enum FileNews {
+    Came { page: str, key: u64, aim: Aim, copy: Copy }
+    Missed { page: str, key: u64, why: str }
+}
+
+@derive(Copy, Eq)
+pub enum DataPress { Open, Close, Pick { key: u64 }, Insert, Rename, Replace, Choose, Download, Share, Remove, Add, Web, Go, Back }
+
+@derive(Copy, Eq)
+pub enum DataAsk { None, Name, Web }
+
+pub struct DataDesk {
+    pub open: bool = false
+    pub list: DataList = DataList {}
+    /// Whether the list could be read. If not, it is left alone.
+    pub ok: bool = true
+    /// The file that is opened in the panel; 0 for none.
+    pub at: u64 = 0
+    pub ask: DataAsk = .None
+    pub text: str = ""
+    pub say: str = ""
+    /// The file for which Remove was pressed once.
+    pub sure: u64 = 0
+    pub jobs: Vec<FileJob> = []
+    /// What the worker has, by page and number.
+    pub doing: Set<str> = Set.new()
+    /// The file that Substance has, whose address is to be asked for.
+    pub wanted: u64 = 0
+    pub refused: Set<str> = Set.new()
+    /// This Substance doesn't tell the list of data files.
+    pub old: bool = false
+    /// What was fetched or read by itself, so that it is tried once.
+    pub tried: Set<str> = Set.new()
+}
+
+pub fn data_id() -> ui.Id { ui.key("root").child("data").child("panel").child("top") }
+pub fn data_text_id() -> ui.Id { ui.key("root").child("data").child("panel").child("text") }
+
+priv fn doing_name(page: str, key: u64) -> str { "$page $key" }
+
+pub fn State.is_fetching(s: State, key: u64) -> bool { s.open < s.pages.len() && s.data.doing.contains(doing_name(s.pages[s.open].file, key)) || s.data.wanted == key && key != 0 }
+
+// --- The list -----------------------------------------------------------------------
+
+/// Takes the list of the page that was just opened.
+pub fn State.open_data(mut s: State) needs { std.sys.Fs } {
+    let was = std.mem.replace(mut s.data, DataDesk {})
+    s.data.jobs = std.mem.replace(mut was.jobs, [])
+    s.data.doing = std.mem.replace(mut was.doing, Set.new())
+    s.data.tried = std.mem.replace(mut was.tried, Set.new())
+    s.data.old = was.old
+    let got = read_data(s.dir, s.pages[s.open].file)
+    s.data.ok = got.is_some()
+    if move got is .Some(l) { s.data.list = move l; s.data.list.look(s.dir) }
+}
+
+pub fn State.save_data(mut s: State) needs { std.sys.Fs } {
+    if !s.data.ok || !write_data(s.dir, s.pages[s.open].file, s.data.list) { s.data.say = "The list of data files couldn't be saved on this Mac." }
+}
+
+/// Substance told its list.
+pub fn State.take_list(mut s: State, far: Option<Vec<FarData>>, doc: str) needs { std.sys.Fs } {
+    s.data.old = far.is_none()
+    if !s.data.ok { return }
+    if far is .Some(all) {
+        let was = std.json.encode(s.data.list)
+        s.data.list.meet(doc, all)
+        s.data.list.look(s.dir)
+        if std.json.encode(s.data.list) != was { s.save_data() }
+        s.fetch_own()
+    }
+}
+
+/// Fetches what this person once added from the web. The address of somebody else's file is only
+/// asked when they press the button, since whoever runs that address sees who asks.
+priv fn State.fetch_own(mut s: State) {
+    for f in s.data.list.shown() {
+        if !f.have.is_empty() || !f.mine || !(f.stored || f.url.starts_with("https://") || is_trial(s.desk.server) && !f.url.is_empty()) || s.data.wanted != 0 { continue }
+        if s.data.tried.insert("${f.id} ${f.sha}") { s.fetch_file(f.key) }
+    }
+}
+
+priv fn State.fetch_file(mut s: State, key: u64) {
+    let .Some(i) = s.data.list.find(key) else { return }
+    let f = s.data.list.files[i].clone()
+    if f.stored { s.data.wanted = key; return }
+    let (url, why) = data_address(f.url)
+    if url.is_empty() { s.data.say = move why; return }
+    s.bring(key, .Choose, url, f.file)
+}
+
+priv fn State.bring(mut s: State, key: u64, aim: Aim, url: str, name: str) {
+    let trial = !s.desk.server.is_empty() && is_trial(s.desk.server)
+    if url.starts_with("http://") && !trial { s.data.say = "Only addresses that start with https:// can be fetched."; return }
+    let page = s.pages[s.open].file.clone()
+    let _ = s.data.doing.insert(doing_name(page, key))
+    s.data.jobs.push(.Bring { dir: s.dir.clone(), page: move page, key, aim, url: url.clone(), name: name.clone(), trial })
+}
+
+/// Does what has to be done for the data files of the open page. Runs about once a second.
+pub fn State.beat_data(mut s: State) {
+    if !s.data.ok || !s.runs.is_empty() || !(s.ai.phase is .Off) { return }
+    let any = false
+    for b in s.ed.blocks { if b.kind is .R { any = true; break } }
+    // Without R code on the page there may be no R yet, and then it isn't fetched just for this.
+    if !any { return }
+    for f in s.data.list.shown() {
+        if f.counted || f.have != f.sha || !worth_reading(f) || !s.data.tried.insert("read ${f.sha}") { continue }
+        let run = s.pending(about_code(copy_name(f.sha, f.format), f.format))
+        run.about = f.sha.clone()
+        s.runs.push(move run)
+        s.hand_over()
+        return
+    }
+}
+
+/// R read a file to describe it.
+pub fn State.take_about(mut s: State, page: str, sha: str, text: str) needs { std.sys.Fs } {
+    let .Some((rows, columns)) = about_in(text) else { return }
+    if s.is_open(page) { if put_about(mut s.data.list, sha, rows, columns) { s.save_data() }; return }
+    let .Some(l) = read_data(s.dir, page) else { return }
+    if put_about(mut l, sha, rows, columns) { let _ = write_data(s.dir, page, l) }
+}
+
+priv fn put_about(mut l: DataList, sha: str, rows: u64, columns: Vec<Column>) -> bool {
+    let any = false
+    for f in mut l.files { if f.sha == sha && !f.counted { f.counted = true; f.rows = rows; f.columns = columns.clone(); f.told = false; any = true } }
+    any
+}
+
+/// The next thing to ask or tell Substance about the data files.
+pub fn State.data_chore(mut s: State, file: str, doc: str) -> Option<Chore> {
+    if s.data.old || !s.data.ok || doc.is_empty() { return .None }
+    if s.data.wanted != 0 {
+        let key = s.data.wanted
+        s.data.wanted = 0
+        if s.data.list.find(key) is .Some(i) { let _ = s.data.doing.insert(doing_name(file, key)); return .Some(.DataFile { file: file.clone(), doc: doc.clone(), id: s.data.list.files[i].id.clone(), key }) }
+    }
+    if s.data.list.doc != doc { s.data.list.belong(doc) }
+    if s.data.list.next_deed(s.data.refused) is .Some(d) { return .Some(.Data { file: file.clone(), doc: doc.clone(), deed: d.clone() }) }
+    .None
+}
+
+/// Substance changed its list, or won't.
+pub fn State.take_deed(mut s: State, file: str, doc: str, deed: DataDeed, id: Option<str>, why: str) needs { std.sys.Fs } {
+    if s.is_open(file) {
+        if id is .Some(i) { s.data.list.did(deed, i) } else { let _ = s.data.refused.insert(deed.body(doc)); s.data.list.undo(deed); s.data.say = why.clone() }
+        s.save_data()
+        return
+    }
+    let .Some(l) = read_data(s.dir, file) else { return }
+    if id is .Some(i) { l.did(deed, i) } else { l.undo(deed) }
+    let _ = write_data(s.dir, file, l)
+}
+
+/// Substance said where the file is.
+pub fn State.take_address(mut s: State, file: str, key: u64, url: str) {
+    let _ = s.data.doing.remove(doing_name(file, key))
+    if !s.is_open(file) { return }
+    let .Some(i) = s.data.list.find(key) else { return }
+    if url.is_empty() { s.data.say = "Substance doesn't have this file any more. Choose your own copy."; return }
+    let name = s.data.list.files[i].file.clone()
+    s.bring(key, .Choose, url, name)
+}
+
+/// The worker is done with a file.
+pub fn State.take_file(mut s: State, move n: FileNews) needs { std.sys.Fs } {
+    match move n {
+        .Missed { page, key, why } => { let _ = s.data.doing.remove(doing_name(page, key)); if s.is_open(page) { s.data.say = move why } }
+        .Came { page, key, aim, copy } => {
+            let _ = s.data.doing.remove(doing_name(page, key))
+            if s.is_open(page) {
+                if !s.data.ok { return }
+                let (at, say) = place_copy(mut s.data.list, key, aim, copy)
+                if at != 0 { s.data.at = at }
+                s.data.say = move say
+                s.save_data()
+                return
+            }
+            let .Some(l) = read_data(s.dir, page) else { return }
+            let _ = place_copy(mut l, key, aim, copy)
+            let _ = write_data(s.dir, page, l)
+        }
+    }
+}
+
+/// Puts a file that came into the list. Answers its number, and what there is to say.
+pub fn place_copy(mut l: DataList, key: u64, aim: Aim, c: Copy) -> (u64, str) {
+    if aim is .Add {
+        for f in l.shown() { if f.sha == c.sha { let _ = l.add(c); return (f.key, if f.have.is_empty() { "" } else { "This page has that file already, as ${f.name}." }) } }
+        if l.shown().len() >= MOST_DATA { return (0, "A page can have $MOST_DATA data files at most.") }
+        return (l.add(c), "")
+    }
+    let .Some(i) = l.find(key) else { return (0, "") }
+    if aim is .Replace { l.replace(key, c); return (key, "") }
+    if l.files[i].format != c.format { return (key, "${l.files[i].file} is a ${if l.files[i].format == "csv" { "CSV" } else { "Parquet" }} file, and the one that came isn't.") }
+    l.files[i].have = c.sha.clone()
+    l.files[i].weight = c.size
+    (key, "")
+}
+
+// --- The panel ----------------------------------------------------------------------
+
+pub fn State.on_data(mut s: State, press: DataPress, mut cmds: ui.Cmds<Msg>) needs { Ruler, ui.desktop.Host, std.sys.Env, std.sys.Fs } {
+    if !(press is .Remove) { s.data.sure = 0 }
+    if !(press is .Open) && !s.data.open { return }
+    s.data.say = ""
+    let at = s.data.list.find(s.data.at)
+    let key = s.data.at
+    match press {
+        .Open => {
+            if !(s.ai.phase is .Off) || s.key_open || s.desk.open || s.set.open || s.sync.picking || s.shelf.asking.is_some() || s.form.is_some() { return }
+            s.menu = .None
+            s.link_open = false
+            s.data.open = true
+            s.data.ask = .None
+            s.data.at = 0
+            s.data.list.look(s.dir)
+            if !s.data.ok { s.data.say = "The list of data files of this page can't be read, so it can't be changed." }
+        }
+        .Close => { s.data.open = false; s.data.ask = .None; cmds.focus(page_id()); return }
+        .Back => { if s.data.ask is .None { s.data.open = false; cmds.focus(page_id()); return }; s.data.ask = .None }
+        .Pick { key: one } => { s.data.at = if s.data.at == one { 0 } else { one }; s.data.ask = .None }
+        .Insert => {
+            let .Some(i) = at else { return }
+            s.insert_data(s.data.list.files[i].name)
+            s.data.open = false
+            s.edited(mut cmds)
+            cmds.focus(page_id())
+            return
+        }
+        .Rename => { if at is .Some(i) { s.data.ask = .Name; s.data.text = s.data.list.files[i].name.clone() } }
+        .Web => { s.data.ask = .Web; s.data.text = "" }
+        .Go => s.data_go()
+        .Add => {
+            if !s.data.ok { return }
+            let n = s.data.list.next_key()
+            for p in ask_files("Add data files", ["csv", "tsv", "txt", "parquet", "pq"], true) { s.keep(n, .Add, p); n += 1 }
+        }
+        .Choose => { if at is .Some(i) { for p in ask_files("Choose your copy of ${s.data.list.files[i].file}", if s.data.list.files[i].format == "csv" { ["csv", "tsv", "txt"] } else { ["parquet", "pq", "parq"] }, false) { s.keep(key, .Choose, p) } } }
+        .Replace => { for p in ask_files("Choose the newer file", ["csv", "tsv", "txt", "parquet", "pq"], false) { s.keep(key, .Replace, p) } }
+        .Download => s.fetch_file(key)
+        .Share => {
+            let .Some(i) = at else { return }
+            let f = s.data.list.files[i].clone()
+            s.data.list.replace(key, Copy { file: f.file.clone(), format: f.format.clone(), size: f.weight, sha: f.have.clone(), url: f.url.clone() })
+            s.data_changed()
+        }
+        .Remove => {
+            // The first press only asks.
+            if s.data.sure != key { s.data.sure = key } else { s.data.sure = 0; s.data.list.take_out(key); s.data.at = 0; s.data_changed() }
+        }
+    }
+    cmds.send(.Listen)
+    if s.data.ask is .None { cmds.focus(data_id()) } else { cmds.focus(data_text_id()) }
+}
+
+/// A person changed the list: what was refused before may go now.
+priv fn State.data_changed(mut s: State) needs { std.sys.Fs } { s.data.refused = Set.new(); s.save_data() }
+
+priv fn State.keep(mut s: State, key: u64, aim: Aim, path: str) {
+    let page = s.pages[s.open].file.clone()
+    let _ = s.data.doing.insert(doing_name(page, key))
+    s.data.jobs.push(.Keep { dir: s.dir.clone(), page: move page, key, aim, path: path.clone() })
+}
+
+/// Return in the field, or the button beside it.
+priv fn State.data_go(mut s: State) needs { std.sys.Fs } {
+    let text = s.data.text.trim().clone()
+    match s.data.ask {
+        .None => {}
+        .Name => {
+            let .Some(i) = s.data.list.find(s.data.at) else { s.data.ask = .None; return }
+            if !is_data_word(text) { s.data.say = "Use lowercase letters, numbers and underscores, starting with a letter, up to 40 of them."; return }
+            if has_word(s.data.list.names(s.data.at), text) { s.data.say = "Another data file of this page has that name."; return }
+            s.data.list.files[i].name = move text
+            s.data.ask = .None
+            s.data_changed()
+        }
+        .Web => {
+            let (url, why) = data_address(text)
+            if url.is_empty() { s.data.say = move why; return }
+            s.data.ask = .None
+            s.bring(s.data.list.next_key(), .Add, url, "")
+        }
+    }
+}
+
+/// Puts an R block that reads the file below the caret, or on the empty line it is on.
+priv fn State.insert_data(mut s: State, name: str) {
+    let at = s.ed.caret.block
+    let b = s.ed.blocks[at]
+    if at == 0 || !(b.kind is .Text) || !b.text.is_empty() { let _ = s.ed.new_below(); let here = s.ed.caret.block; if !(s.ed.blocks[here].kind is .Text) { s.ed.set_kind(.Text) } }
+    s.ed.set_kind(.R)
+    s.ed.type_text("dataset(\"$name\")")
+}
+
+// --- The worker ---------------------------------------------------------------------
+
+/// Runs a program and answers what it printed; none when it failed.
+priv fn said_by(path: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(path)
+    cmd.args = args.clone()
+    let out = std.sys.Process.run(cmd) catch { _ => return .None }
+    .Some(out.stdout.clone())
+}
+
+/// Moves a file that arrived to its place among the copies.
+priv fn settle_copy(dir: str, part: str, file: str, url: str) -> Result<Copy, str> needs { std.sys.Process, std.sys.Fs } {
+    let .Some(format) = data_format(file) else { return .Err("Only CSV, TSV and Parquet files can be added.") }
+    let st = std.sys.Fs.stat(part) catch { _ => return .Err("$file couldn't be read.") }
+    if st.len == 0 { return .Err("$file is empty.") }
+    if st.len > BIGGEST { return .Err("$file is larger than 2 GB, the most a page can take.") }
+    // The two are easily told apart, and a wrong name would only give a strange error in R.
+    let head = first_bytes(part)
+    if (head == "PAR1") != (format == "parquet") { return .Err(if format == "parquet" { "$file isn't a Parquet file." } else { "$file is a Parquet file, but its name says it isn't." }) }
+    let printed = said_by("/usr/bin/shasum", ["-a", "256", part.clone()]) ?? ""
+    let sha = if printed.len() >= 64 && printed.is_char_boundary(64) { printed[0..64].clone() } else { "" }
+    if !is_print(sha) { return .Err("$file couldn't be read.") }
+    std.sys.Fs.rename(part, "$dir/data/${copy_name(sha, format)}") catch { _ => return .Err("$file couldn't be kept on this Mac.") }
+    .Ok(Copy { file: file.clone(), format: move format, size: st.len, sha: move sha, url: url.clone() })
+}
+
+priv fn first_bytes(path: str) -> str needs { std.sys.Process } { said_by("/usr/bin/head", ["-c", "4", path.clone()]) ?? "" }
+
+priv fn part_name(dir: str, key: u64) -> str needs { std.sys.Clock } { "$dir/data/.coming-${std.time.wall_ns()}-$key" }
+
+priv fn keep_copy(dir: str, key: u64, path: str) -> Result<Copy, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let parts = path.split("/")
+    let file = tidy_name(parts[parts.len() - 1])
+    if data_format(file).is_none() { return .Err("Only CSV, TSV and Parquet files can be added. Save a sheet of Excel as CSV first.") }
+    let st = std.sys.Fs.stat(path) catch { _ => return .Err("$file couldn't be read.") }
+    if st.len > BIGGEST { return .Err("$file is larger than 2 GB, the most a page can take.") }
+    let part = part_name(dir, key)
+    // On the disk of a Mac this takes no time and no room, however large the file is.
+    let done = said_by("/bin/cp", ["-c", path.clone(), part.clone()])
+    let got = if done.is_none() { Result.Err("$file couldn't be copied. The disk may be full.") } else { settle_copy(dir, part, file, "") }
+    std.sys.Fs.remove(part) catch { _ => {} }
+    got
+}
+
+/// Settings for curl to fetch a data file. Nothing about the person or their sign-in goes along.
+pub fn bring_config(url: str, part: str, trial: bool) -> str {
+    let proto = if trial { "=http,https" } else { "=https" }
+    "url = ${curl_quote(url)}\noutput = ${curl_quote(part)}\nlocation\nmax-redirs = 5\nproto = \"$proto\"\nproto-redir = \"$proto\"\nmax-filesize = $BIGGEST\nuser-agent = \"Blocks (Mac app)\"\nwrite-out = \"%{http_code}\\n%{url_effective}\\n%{content_type}\\n%header{content-disposition}\"\nsilent\nconnect-timeout = 20\nspeed-limit = 100\nspeed-time = 60\nmax-time = 3600\n"
+}
+
+priv fn bring_copy(dir: str, key: u64, url: str, name: str, trial: bool) -> Result<Copy, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let part = part_name(dir, key)
+    let got = bring_part(dir, part, url, name, trial)
+    std.sys.Fs.remove(part) catch { _ => {} }
+    got
+}
+
+priv fn bring_part(dir: str, part: str, url: str, name: str, trial: bool) -> Result<Copy, str> needs { std.sys.Process, std.sys.Fs } {
+    let lost = "${host_of(url)} couldn't be reached. Try again, or download the file and choose your copy."
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.args = ["-q", "-K", "-"]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { _ => return .Err(lost) }
+    let sent = true
+    child.write_all(bring_config(url, part, trial)) catch { _ => { sent = false } }
+    child.close_stdin()
+    let all = std.bytes.Bytes.new()
+    while sent {
+        let ended = false
+        let n = child.read_stdout_within(mut all, 200_000_000) catch { e => { ended = !(e.kind is .TimedOut); 1 } }
+        if n == 0 || ended { break }
+    }
+    child.abort()
+    let lines = (all.to_str() catch { _ => "" }).split("\n")
+    if lines.len() < 4 { return .Err(lost) }
+    let status = std.num.parse_u64(lines[0]) catch { _ => 0 }
+    if status == 401 || status == 403 { return .Err("That address asks you to sign in, so it can't be fetched. Download the file and add it.") }
+    if status == 404 || status == 410 { return .Err("There is no file at that address any more.") }
+    if status == 0 { return .Err(lost) }
+    if status < 200 || status >= 300 { return .Err("That address answered with an error ($status).") }
+    let file = name.clone()
+    if file.is_empty() {
+        let .Some(found) = name_from_web(lines[1], lines[2], lines[3]) else { return .Err("That address doesn't give a CSV, TSV or Parquet file. Use the address of the file itself, not of the page about it.") }
+        file = found.clone()
+    } else if lower(lines[2]).starts_with("text/html") { return .Err("That address gives a web page now, not the file. Choose your own copy.") }
+    settle_copy(dir, part, file, url)
+}
+
+priv fn do_file(job: FileJob) -> FileNews needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    match job {
+        .Keep { dir, page, key, aim, path } => {
+            std.sys.Fs.make_dir_all("$dir/data") catch { _ => {} }
+            told(page, key, aim, keep_copy(dir, key, path))
+        }
+        .Bring { dir, page, key, aim, url, name, trial } => {
+            std.sys.Fs.make_dir_all("$dir/data") catch { _ => {} }
+            told(page, key, aim, bring_copy(dir, key, url, name, trial))
+        }
+    }
+}
+
+priv fn told(page: str, key: u64, aim: Aim, move got: Result<Copy, str>) -> FileNews {
+    match move got { .Ok(copy) => .Came { page: page.clone(), key, aim, copy: move copy }, .Err(why) => .Missed { page: page.clone(), key, why: move why } }
+}
+
+priv fn file_worker(jobs: std.sync.Channel<FileJob>, news: std.sync.Channel<FileNews>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    while true {
+        let j = jobs.recv() catch { _ => return }
+        let _ = news.send(do_file(j))
+    }
+}
+
+/// Runs `body` with a worker that copies and fetches data files.
+@inline
+pub fn with_files(body: |std.sync.Channel<FileJob>, std.sync.Channel<FileNews>| -> ()) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let jobs = std.sync.Channel.unbounded<FileJob>()
+    let news = std.sync.Channel.unbounded<FileNews>()
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        tasks.push_linear(fork { file_worker(jobs, news) })
+        body(jobs, news)
+        std.sync.Channel.close(jobs)
+        tasks.drain_with { move task => task.join_ok() }
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move news)
+}

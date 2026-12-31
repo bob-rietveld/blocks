@@ -1,0 +1,199 @@
+/// Folders, and how they keep up with Substance.
+namespace blocks.shelf_tests
+
+priv fn far(id: str, name: str, up: str) -> blocks.FarFolder { blocks.FarFolder { id: id.clone(), name: name.clone(), up: up.clone(), book: id == "book" } }
+priv fn doc(id: str, place: str) -> blocks.Doc { blocks.Doc { id: id.clone(), title: id.clone(), folder: "", url: "", may_edit: true, changed: 0, place: place.clone(), mine: true } }
+priv fn page(file: str, id: str) -> blocks.Page { blocks.Page { file: file.clone(), title: file.clone(), doc: id.clone() } }
+
+priv fn sketch(t: blocks.Tree, pages: [blocks.Page]) -> str {
+    let out = ""
+    for r in t.rows(pages) {
+        for _ in 0..r.depth { out.push("-") }
+        out.push(if r.page { pages[r.at].file.clone() } else { t.folders[r.at].name.clone() })
+        out.push(" ")
+    }
+    out.trim().clone()
+}
+
+priv fn open_all(mut t: blocks.Tree) { for f in mut t.folders { f.folded = false } }
+
+/// Plays Substance: sends everything that waits and answers how much that was.
+priv fn send_all(mut t: blocks.Tree, docs: [blocks.Doc], pages: [blocks.Page]) -> Vec<str> {
+    let said: Vec<str> = []
+    for n in 0..20 {
+        let .Some(d) = t.next_deed(docs, pages, Set.new()) else { break }
+        said.push(d.body())
+        t.did(d, "new$n")
+    }
+    said
+}
+
+test "folders of Substance come in as a tree, whatever their order" {
+    let t = blocks.Tree {}
+    let pages: Vec<blocks.Page> = [page("a", "d1"), page("b", ""), page("c", "d2")]
+    let list: Vec<blocks.FarFolder> = [far("f2", "Inner", "f1"), far("f1", "Outer", ""), far("book", "Book", "")]
+    let docs: Vec<blocks.Doc> = [doc("d1", "f2"), doc("d2", "")]
+    t.meet(list, docs, pages)
+    open_all(mut t)
+    assert sketch(t, pages) == "Book Outer -Inner --a b c"
+    assert t.next_deed(docs, pages, Set.new()) is .None
+    // The same list again changes nothing.
+    let before = std.json.encode(t)
+    t.meet(list, docs, pages)
+    assert std.json.encode(t) == before
+}
+
+test "what is changed on both sides comes together" {
+    let t = blocks.Tree {}
+    let pages: Vec<blocks.Page> = [page("a", "d1"), page("b", "d2")]
+    t.meet([far("f1", "One", ""), far("f2", "Two", "")], [doc("d1", "f1"), doc("d2", "")], pages)
+    t.rename("s-f1", "  First   one ")
+    t.add("mine", "Mine", "s-f1")
+    t.move_page("b", "mine")
+    // Meanwhile somebody moved Two into One and the first document into Two.
+    let docs: Vec<blocks.Doc> = [doc("d1", "f2"), doc("d2", "")]
+    t.meet([far("f1", "One", ""), far("f2", "Two", "f1")], docs, pages)
+    open_all(mut t)
+    assert sketch(t, pages) == "First one -Mine --b -Two --a".replace("First one", t.folders[0].name)
+    assert t.folders[0].name == "First one"
+    let said = send_all(mut t, docs, pages)
+    assert said == ["{\"do\":\"rename\",\"folderId\":\"f1\",\"name\":\"First one\"}", "{\"do\":\"make\",\"name\":\"Mine\",\"parentId\":\"f1\"}", "{\"do\":\"place\",\"documentId\":\"d2\",\"folderId\":\"new1\"}"]
+    t.meet([far("f1", "First one", ""), far("f2", "Two", "f1"), far("new1", "Mine", "f1")], [doc("d1", "f2"), doc("d2", "new1")], pages)
+    assert t.next_deed(docs, pages, Set.new()) is .None
+    assert t.folders.len() == 3
+}
+
+test "deleting a folder keeps what is in it" {
+    let pages: Vec<blocks.Page> = [page("a", "d1"), page("b", "")]
+    let list: Vec<blocks.FarFolder> = [far("f1", "One", ""), far("f2", "Two", "f1"), far("book", "Book", "")]
+    let docs: Vec<blocks.Doc> = [doc("d1", "f2")]
+    let t = blocks.Tree {}
+    t.meet(list, docs, pages)
+    t.move_page("b", "s-f2")
+    let there = t.clone()
+    // Here.
+    t.drop("s-f2")
+    open_all(mut t)
+    assert sketch(t, pages) == "Book One -a -b"
+    let refused = t.clone()
+    assert send_all(mut t, docs, pages) == ["{\"do\":\"remove\",\"folderId\":\"f2\"}"]
+    assert t.folders.len() == 2
+    // Substance says no: all is as it was.
+    if refused.next_deed(docs, pages, Set.new()) is .Some(d) { refused.undo(d) }
+    assert sketch(refused, pages) == "Book One -Two --a --b"
+    assert refused.next_deed(docs, pages, Set.new()) is .None
+    // There.
+    there.meet([far("f1", "One", ""), far("book", "Book", "")], [doc("d1", "f1")], pages)
+    open_all(mut there)
+    assert sketch(there, pages) == "Book One -a -b"
+    assert there.next_deed([doc("d1", "f1")], pages, Set.new()) is .None
+    // A book isn't deleted from here.
+    there.drop("s-book")
+    assert there.folders.len() == 2 && there.next_deed(docs, pages, Set.new()) is .None
+}
+
+test "a folder never ends up in itself, and an answer that got lost makes no second one" {
+    let none: Vec<blocks.Page> = []
+    let t = blocks.Tree {}
+    t.meet([far("f1", "One", ""), far("f2", "Two", "")], [], none)
+    t.move_folder("s-f1", "s-f1")
+    t.move_folder("s-f1", "s-f2")
+    assert !t.can_go("s-f2", "s-f1")
+    // At the same moment Two went into One over there.
+    t.meet([far("f1", "One", ""), far("f2", "Two", "f1")], [], none)
+    open_all(mut t)
+    assert sketch(t, none) == "One -Two"
+    t.add("x", "Three", "s-f1")
+    t.meet([far("f1", "One", ""), far("f2", "Two", "f1"), far("f3", "Three", "f1")], [], none)
+    assert t.folders.len() == 3
+    assert t.next_deed([], none, Set.new()) is .None
+}
+
+test "a list without folders is told apart from an empty one" {
+    assert blocks.read_folders("{\"documents\":[]}") is .None
+    assert blocks.read_folders("{\"documents\":[],\"folders\":[]}") is .Some(l) && l.is_empty()
+    assert blocks.read_folders("{\"folders\":[{\"id\":\"a\",\"name\":\"A\",\"parentId\":null,\"isBook\":true}]}") is .Some(l) && l == [blocks.FarFolder { id: "a", name: "A", up: "", book: true }]
+}
+
+test "each server has its own sign-in and address" {
+    assert blocks.account_of(blocks.SUBSTANCE) != blocks.account_of(blocks.SUB_DEV)
+    assert blocks.app_of(blocks.SUBSTANCE) != blocks.app_of(blocks.SUB_DEV)
+    assert !blocks.is_trial(blocks.SUBSTANCE) && !blocks.is_trial(blocks.SUB_DEV) && blocks.is_trial("http://127.0.0.1:1")
+}
+
+test "folders of two servers show together, and each only hears about its own" {
+    let t = blocks.Tree { home: "real" }
+    t.add("a", "Folder A", "")
+    t.meet([far("f1", "One", "")], [], [])
+    t.home = "dev"
+    // The pages with a document on the other server come without it.
+    let pages: Vec<blocks.Page> = [page("here", "d1"), page("there", "")]
+    t.move_page("there", "a")
+    let docs: Vec<blocks.Doc> = [doc("d1", "")]
+    t.meet([far("f9", "Trying", "")], docs, pages)
+    open_all(mut t)
+    assert sketch(t, pages) == "Folder A -there One Trying here"
+    assert t.next_deed(docs, pages, Set.new()) is .None
+    // A name, a place and a deletion of the other server's wait for it.
+    t.rename("s-f1", "Uno")
+    t.move_page("here", "a")
+    t.drop("s-f1")
+    assert t.next_deed(docs, pages, Set.new()) is .None
+    t.add("b", "New here", "")
+    assert send_all(mut t, docs, pages) == ["{\"do\":\"make\",\"name\":\"New here\",\"parentId\":null}"]
+    t.home = "real"
+    assert send_all(mut t, [], []) == ["{\"do\":\"remove\",\"folderId\":\"f1\"}", "{\"do\":\"make\",\"name\":\"Folder A\",\"parentId\":null}"]
+}
+
+test "the pages of the dev server join the others once, and stay whole" {
+    let base = blocks.Sent { server: blocks.SUB_DEV, doc: "d1" }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/m/dev/images")?
+        std.sys.Fs.make_dir_all("/m/dev/substance")?
+        assert blocks.write_page("/m", "1.json", [blocks.Block.new(.Title, "Mine")], blocks.Sent {})
+        assert blocks.write_page("/m/dev", "2.json", blocks.welcome(), blocks.Sent {})
+        assert blocks.write_page("/m/dev", "3.json", [blocks.Block.new(.Title, "Paper")], base)
+        std.sys.Fs.write("/m/dev/images/p.png", [1, 2, 255])?
+        std.sys.Fs.write("/m/dev/substance/3.json", [1])?
+        let theirs = blocks.Tree {}
+        theirs.set_quiet("3.json", true)
+        assert blocks.write_tree("/m/dev", theirs)
+        let ours = blocks.Tree {}
+        ours.add("a", "Folder A", "")
+        assert blocks.write_tree("/m", ours)
+        blocks.join_dev("/m")
+        assert std.sys.Fs.read("/m/images/p.png")? == [1, 2, 255]
+        let real = blocks.list_pages("/m", blocks.SUBSTANCE)
+        assert real.len() == 2 && real[0].title == "Paper" && real[0].away && real[0].doc == "" && !real[1].away
+        let dev = blocks.list_pages("/m", blocks.SUB_DEV)
+        assert dev.len() == 2 && dev[0].doc == "d1" && !dev[0].away
+        let all = blocks.read_tree("/m")
+        assert all.folders.len() == 1 && all.folders[0].home == blocks.SUBSTANCE && all.is_quiet("3.json")
+        // Deleted later, it doesn't come back.
+        std.sys.Fs.remove("/m/3.json")?
+        blocks.join_dev("/m")
+        assert blocks.list_pages("/m", blocks.SUB_DEV).len() == 1
+        assert std.sys.Fs.exists("/m/dev/3.json")?
+    }
+}
+
+test "hidden R code shows only what it gave, until the caret is in it" {
+    provide { blocks.FlatRuler } {
+        let code = blocks.Block.new(.R, "1 + 1\n2 + 2\n3 + 3")
+        code.gave = .Some(blocks.Outcome { code: code.text.clone(), text: "[1] 2" })
+        let all: Vec<blocks.Block> = [blocks.Block.new(.Title, "T"), move code, blocks.Block.new(.Text, "x")]
+        let _ = blocks.dress(mut all, 0, Map.new(), true)
+        assert all[1].shut
+        let small = blocks.Layout.of(all, 700.0)
+        assert small.under.len() == 1 && small.spots[1].lines == 1
+        let _ = blocks.dress(mut all, 1, Map.new(), true)
+        assert !all[1].shut
+        assert blocks.Layout.of(all, 700.0).h > small.h
+        let _ = blocks.dress(mut all, 0, Map.new(), false)
+        assert !all[1].shut
+        // The author can fold one block's code in the document.
+        all[1].put_attr("folded", "true")
+        let _ = blocks.dress(mut all, 0, Map.new(), false)
+        assert all[1].shut
+    }
+}

@@ -9,12 +9,35 @@ A small Mac app for writing in blocks, with Claude built in. It is the companion
 ## What it does
 
 - **Blocks:** headings, lists, to-dos, quotes, code, tables and pictures. Type `/` to choose one, or use Markdown.
-- **R:** type `/r` or ```` ```{r} ```` for a block of R code, and press Cmd+Enter to run it. Tables, plots and text show under the code. `library(tidyverse)` and other packages load by themselves.
+- **R:** type `/r` or ```` ```{r} ```` for a block of R code, and press Cmd+Enter to run it. Tables, plots and text show under the code. "Hide R code" at the top leaves only the results on that page; click a result to see its code. `library(tidyverse)` and other packages load by themselves.
+- **Data files:** "Data" at the top right has the CSV, TSV and Parquet files that the R code on the page reads. They work without internet.
 - **Claude:** press Cmd+J to ask for text or changes. You need your own Claude API key, which is kept in the Mac's keychain.
 - **Import:** Word, Excel, PowerPoint, OpenDocument, RTF, EPUB, PDF, web pages, CSV and Markdown.
-- **Substance:** save a page as a private document, or publish it as an article. Publishing always asks first.
+- **Folders:** put pages in folders, and folders in folders. They stay the same as the folders in Substance.
+- **More blocks:** equations, diagrams, notes, tabs, columns, sliders and other controls, references, footnotes and dashboards, the way Substance has them.
+- **Substance:** open your documents, change them on your Mac, and publish them as articles. Publishing always asks first.
+
+Settings, at the bottom left, has the Claude key, the connection with Substance and which server that is. The buttons at the top right are about the page that is open.
 
 Pages are saved on your Mac, in `~/Library/Application Support/Blocks`.
+
+## Substance
+
+![A document from Substance open in Blocks](docs/document.png)
+
+Choose "Open from Substance" in the sidebar for a list of your documents. A page of your own becomes a private document when you send it from the Substance panel. From then on the page and the document stay the same:
+
+- Blocks saves to Substance by itself, about three seconds after you stop typing. It sends only the blocks you changed.
+- Every 30 seconds it asks whether the open document changed in Substance, and brings the changes in. You don't see each other type.
+- Without internet you can keep writing. The changes go when there is a connection again and the page is open.
+- When the same block changed in both places, you see both and choose: keep yours, use the other one, or keep both. Nothing is overwritten in silence.
+- Shiny apps show as a card that opens them in Substance. They stay as they are when you save.
+
+**Folders** go both ways too. Blocks looks for changes when it starts and every two minutes after that, and sends yours at once. Deleting a folder keeps what is in it, and needs "delete" to be allowed for agents in Substance's settings. A book shows as a folder, and can only be deleted in Substance. With a Substance that can't tell its folders yet, they stay on this Mac.
+
+**The dev server.** Under Settings you can choose Substance's dev server, where new things are tried first. It has its own sign-in and documents, and "Dev server" shows beside the name of the app while you use it. All your pages and folders stay in the sidebar whichever server you use. A page is only sent to the server its document is on; with the other one in use it has a cloud with a line through it, and what you write waits on this Mac.
+
+This needs a Substance that has the addresses for it ([bob-rietveld/substance#252](https://github.com/bob-rietveld/substance/pull/252)). With an older one, Blocks still sends pages and publishes them, but can't open documents.
 
 ## R
 
@@ -22,11 +45,26 @@ Pages are saved on your Mac, in `~/Library/Application Support/Blocks`.
 
 R doesn't have to be installed. Blocks runs [webR](https://docs.r-wasm.org/webr/latest/), which is R made for web pages, in a hidden web view. Substance does the same.
 
-- The first run downloads R, and `library()` downloads the packages it needs. For the tidyverse that is about 100 MB in all. They are kept in `~/Library/Caches/local.blood.blocks`, so later runs work without internet.
+- The first run downloads R, and `library()` downloads the packages it needs. For the tidyverse that is about 100 MB in all. They are kept with the pages, in `~/Library/Application Support/Blocks/R`, where a clean-up of the Mac leaves them alone, so later runs work without internet. Once R has run, it starts with Blocks, so the first block doesn't wait for it.
+- After that, tidyverse is there at once. Blocks saves R with your packages already loaded, about 240 MB, and starts from that. It gets R ready as soon as you open a page with an R block.
 - Cmd+Enter runs the block you are in, and Cmd+Shift+Enter runs them all from the top. Blocks on a page share their variables.
 - Stop ends R, so its variables are gone and the page has to run again from the top.
-- R can't go on the web or read files on your Mac, and interactive charts and maps don't show.
+- R can't go on the web, and of the files on your Mac it can only read the data files you gave the page. Interactive charts and maps don't show.
 - A page goes to Substance with its R code and the results. Results of code that you changed since are left out.
+
+### Data files
+
+![The data files of a page](docs/data.png)
+
+Press "Data" at the top right to add files, or to fetch one from a web address. R reads them with `dataset("sales")`, the way Substance does, or by the name of the file, as in `read_csv("sales.csv")` or `read_csv(here("data", "sales.csv"))`.
+
+- Blocks keeps its own copy of each file, in `data` beside the pages. Your file stays where it is, and changing it changes nothing until you press "Replace…".
+- A page that is also in Substance has the same list there. Adding, renaming, replacing or removing a file in one shows in the other.
+- The files themselves aren't uploaded. A file that was added in Substance shows as "Not on this Mac" until you choose your copy once. Blocks checks that it is the same file, and says so when it isn't.
+- A file you added from a web address comes by itself. For somebody else's, press "Fetch it" first, since the website sees who asks.
+- A file can be 2 GB, and a page can have 30. Large CSV files take a while: 40 MB is about ten seconds each time R reads all of it.
+
+This needs a Substance that has the addresses for it ([bob-rietveld/substance#254](https://github.com/bob-rietveld/substance/pull/254)). With an older one the list stays on this Mac.
 
 ## Build it
 
@@ -41,7 +79,8 @@ The build is signed for local use only.
 
 ## Not there yet
 
-- Files with data for R, and interactive charts.
-- Bringing documents from Substance back into Blocks.
+- Interactive charts.
+- Uploading data files to Substance, and data files that are only on a document's cloud computer.
+- Running Shiny apps.
 
 [AGENTS.md](AGENTS.md) explains how the code is laid out and tested. The logo is drawn in `docs/logo.svg`, and `icon.icns` is made from it.

@@ -97,6 +97,8 @@ pub fn Block.flatten(mut b: Block) {
     b.text = out.text.clone()
     b.marks = out.marks.clone()
     b.urls = out.urls.clone()
+    b.extras = out.extras.clone()
+    b.arts = out.arts.clone()
 }
 
 /// The text without what parts cells.
@@ -130,7 +132,14 @@ pub fn Block.table_part(b: Block, from: u64, to: u64) -> Block {
 pub enum Grow { RowBelow, ColumnRight, DropRow, DropColumn }
 
 priv fn Editor.set_table(mut e: Editor, block: u64, rows: [Vec<Block>], row: u64, col: u64) {
-    e.blocks[block] = table_of(rows)
+    let new = table_of(rows)
+    let old = e.blocks[block]
+    new.id = old.id.clone()
+    new.attrs = old.attrs.clone()
+    new.depth = old.depth
+    new.col = old.col.clone()
+    new.clash = old.clash
+    e.blocks[block] = move new
     for c in e.blocks[block].cells() { if c.row == row && c.col == col { e.go(Pos { block, at: c.to }, false); return } }
     e.go(Pos { block, at: 0 }, false)
 }
@@ -177,6 +186,8 @@ pub fn Editor.add_solid(mut e: Editor, move b: Block) {
     e.run = .None
     e.keep(.None)
     let at = e.caret.block
+    b.depth = e.blocks[at].depth
+    b.col = e.blocks[at].col.clone()
     if at > 0 && e.blocks[at].kind is .Text && e.blocks[at].text.is_empty() { e.blocks[at] = move b }
     else { at += 1; e.add(at, move b) }
     if at + 1 >= e.blocks.len() { e.add(at + 1, Block {}) }
@@ -232,11 +243,11 @@ pub fn web_address(text: str) -> str {
 pub fn Editor.link_at(e: Editor, p: Pos) -> Option<(u64, u64, str)> {
     let b = e.blocks[p.block]
     let n = b.marks.len()
-    let at = if p.at < n && b.marks[p.at] >= LINK { p.at } else if p.at > 0 && b.marks[p.at - 1] >= LINK { p.at - 1 } else { return .None }
-    let link = b.marks[at] / LINK
+    let at = if p.at < n && link_of(b.marks[p.at]) > 0 { p.at } else if p.at > 0 && link_of(b.marks[p.at - 1]) > 0 { p.at - 1 } else { return .None }
+    let link = link_of(b.marks[at])
     let (from, to) = (at, at)
-    while from > 0 && b.marks[from - 1] / LINK == link { from -= 1 }
-    while to < n && b.marks[to] / LINK == link { to += 1 }
+    while from > 0 && link_of(b.marks[from - 1]) == link { from -= 1 }
+    while to < n && link_of(b.marks[to]) == link { to += 1 }
     .Some((from, to, b.url_of(b.marks[at])))
 }
 
@@ -258,7 +269,7 @@ pub fn Editor.set_link(mut e: Editor, url: str) {
         let a = if i == from.block { from.at } else { 0 }
         let z = if i == to.block { to.at } else { e.blocks[i].text.len() }
         let link = e.blocks[i].link_to(url)
-        for j in a..z { if e.blocks[i].text.byte(j) >= 32 { e.blocks[i].marks[j] = (e.blocks[i].marks[j] & STYLE) | link } }
+        for j in a..z { if e.blocks[i].text.byte(j) >= 32 && !e.blocks[i].is_object(e.blocks[i].text.floor_char_boundary(j)) { e.blocks[i].marks[j] = (e.blocks[i].marks[j] & ~LINKS) | link } }
     }
 }
 
@@ -271,11 +282,11 @@ pub fn Editor.autolink(mut e: Editor) {
     while from > 0 && b.text.byte(from - 1) > 32 { from -= 1 }
     let to = from + bare_address(b.text[from..p.at])
     if to == from { return }
-    for i in from..to { if b.marks[i] >= LINK || (b.marks[i] & CODE) != 0 { return } }
+    for i in from..to { if link_of(b.marks[i]) > 0 || (b.marks[i] & CODE) != 0 { return } }
     let link = e.blocks[p.block].link_to(web_address(b.text[from..to]))
     e.run = .None
     e.keep(.None)
-    for i in from..to { e.blocks[p.block].marks[i] = (e.blocks[p.block].marks[i] & STYLE) | link }
+    for i in from..to { e.blocks[p.block].marks[i] = (e.blocks[p.block].marks[i] & ~LINKS) | link }
 }
 
 /// How much of the start of `s` is a written-out web address; 0 when it doesn't start with one.
@@ -313,7 +324,7 @@ pub fn Editor.link_shortcut(mut e: Editor, first: u64) -> bool {
     e.blocks[p.block].cut(to, p.at)
     e.blocks[p.block].cut(from, from + 1)
     let link = e.blocks[p.block].link_to(url)
-    for i in from..(to - 1) { e.blocks[p.block].marks[i] = (e.blocks[p.block].marks[i] & STYLE) | link }
+    for i in from..(to - 1) { e.blocks[p.block].marks[i] = (e.blocks[p.block].marks[i] & ~LINKS) | link }
     e.go(Pos { block: p.block, at: to - 1 }, false)
     true
 }

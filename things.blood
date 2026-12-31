@@ -1,0 +1,569 @@
+/// What stands in text besides words, and what goes for a whole page: equations, values from R,
+/// footnotes, citations and numbered figures, the controls, and what is folded away.
+namespace blocks
+
+/// A picture of an equation or a diagram, made by the helper in `drawer.blood`. Without a file it
+/// couldn't be made, and `why` says so.
+@derive(Eq, Show)
+pub struct Drawn { pub src: str = "", pub w: f32 = 0.0, pub h: f32 = 0.0, pub deep: f32 = 0.0, pub why: str = "" }
+
+/// Something to draw: `kind` is inline, math or mermaid.
+@derive(Eq, Show)
+pub struct Wish { pub kind: str, pub text: str }
+
+pub fn Wish.key(w: Wish) -> str { std.enc.hex_str(std.crypto.sha256("${w.kind}:${w.text}"))[0..32].clone() }
+
+// --- Typing them ------------------------------------------------------------------
+
+/// Makes `$x$` an equation and `` `r x` `` a value from R, once the last sign is typed.
+pub fn Editor.object_shortcut(mut e: Editor, first: u64) -> bool {
+    let p = e.caret
+    let b = e.blocks[p.block]
+    if p.at < first + 3 { return false }
+    let text = b.text[first..p.at]
+    let sign = text.byte(text.len() - 1)
+    let open = text.len() - 1
+    while open > 0 { open -= 1; if text.byte(open) == sign { break } }
+    if text.byte(open) != sign { return false }
+    let inside = text[(open + 1)..(text.len() - 1)].clone()
+    if inside.is_empty() || inside.contains("\n") || inside.contains(OBJECT) { return false }
+    let kind = "math"
+    if sign == '`' {
+        if !inside.starts_with("r ") || inside.trim().len() < 3 { return false }
+        kind = "rvalue"
+        inside = inside[2..inside.len()].trim().clone()
+    } else {
+        let last = inside.byte(inside.len() - 1)
+        if inside.byte(0) == ' ' || inside.byte(0) == '$' || last == ' ' || last == '$' || last == '\\' { return false }
+        if open > 0 && (text.byte(open - 1) == '$' || text.byte(open - 1) == '\\' || is_alnum(text.byte(open - 1))) { return false }
+        // Two prices in one sentence aren't an equation.
+        if inside.byte(0) >= '0' && inside.byte(0) <= '9' && inside.contains(" ") && !inside.contains("=") && !inside.contains("\\") { return false }
+    }
+    e.run = .None
+    e.keep(.None)
+    e.blocks[p.block].cut(first + open, p.at)
+    e.put_thing(Pos { block: p.block, at: first + open }, new_thing(kind, inside))
+    true
+}
+
+/// Puts a thing in the text, with the caret after it.
+priv fn Editor.put_thing(mut e: Editor, p: Pos, json: str) {
+    let json = json.clone()
+    let t = thing_of(json)
+    if t.kind == "rvalue" && attr_in(t.attrs, "id").is_empty() { json = with_attr(json, "attrs", with_attr(t.attrs, "id", std.json.encode(code_print("${e.seed} ${e.rev} ${p.at} ${t.text}")[0..12]))) }
+    let mark = e.blocks[p.block].extra_to(json)
+    if mark == 0 { return }
+    e.blocks[p.block].splice(p.at, OBJECT, mark)
+    e.go(Pos { block: p.block, at: p.at + 3 }, false)
+}
+
+/// Adds a thing at the caret.
+pub fn Editor.add_thing(mut e: Editor, kind: str, text: str) {
+    if !e.blocks[e.caret.block].kind.is_rich() { return }
+    e.run = .None
+    e.keep(.None)
+    let p = e.caret
+    e.put_thing(p, new_thing(kind, text))
+}
+
+/// The thing that is selected, or that the caret is right after.
+pub fn Editor.thing_at(e: Editor) -> Option<(Pos, Thing)> {
+    let (from, to) = e.range()
+    if from.block != to.block { return .None }
+    let b = e.blocks[from.block]
+    let at = if from == to { if from.at < 3 { return .None }; from.at - 3 } else { if to.at != from.at + 3 { return .None }; from.at }
+    if !b.text.is_char_boundary(at) || !b.is_object(at) { return .None }
+    .Some((Pos { block: from.block, at }, thing_of(b.extra(b.marks[at]))))
+}
+
+/// Puts another thing in the place of the one at `p`; an empty one takes it away.
+pub fn Editor.put_change(mut e: Editor, p: Pos, json: str) {
+    if p.block >= e.blocks.len() || !e.blocks[p.block].is_object(p.at) { return }
+    if e.blocks[p.block].extra(e.blocks[p.block].marks[p.at]) == json { return }
+    e.run = .None
+    e.keep(.None)
+    e.blocks[p.block].cut(p.at, p.at + 3)
+    if json.is_empty() { e.go(p, false) } else { e.put_thing(p, json) }
+}
+
+// --- Controls -----------------------------------------------------------------------
+
+pub fn Block.num(b: Block, name: str, other: f64) -> f64 { std.num.parse_f64(b.attr(name)) catch { _ => other } }
+
+/// A number without zeros at its end.
+pub fn short_number(x: f64) -> str {
+    let whole = x.round()
+    if (x - whole).abs() < 1e-9 && whole.abs() < 1e15 { return "${whole.to_i64()}" }
+    let sign = if x < 0.0 { "-" } else { "" }
+    let big = (x.abs() * 1_000_000.0).round().to_u64()
+    let tail = "${big % 1_000_000}"
+    while tail.len() < 6 { tail = "0$tail" }
+    while tail.ends_with("0") { tail = tail[0..(tail.len() - 1)].clone() }
+    if tail.is_empty() { "$sign${big / 1_000_000}" } else { "$sign${big / 1_000_000}.$tail" }
+}
+
+pub fn Block.options(b: Block) -> Vec<str> {
+    let out: Vec<str> = []
+    for o in b.attr("options").split(",") { let t = o.trim(); if !t.is_empty() { out.push(t.clone()) } }
+    out
+}
+
+/// The value of a control as it shows: the nearest one it can have.
+pub fn Block.control_value(b: Block) -> str {
+    let v = b.attr("value")
+    match b.attr("kind") {
+        "switch" => if v == "true" || v == "TRUE" { "true" } else { "false" }
+        "choice" => {
+            let all = b.options()
+            if all.contains(v) || all.is_empty() { v } else { all[0].clone() }
+        }
+        _ => {
+            let (low, high, step) = (b.num("min", 10.0), b.num("max", 100.0), b.num("step", 10.0))
+            let x = std.num.parse_f64(v) catch { _ => low }
+            if !(step > 0.0) || !(high > low) { return short_number(low) }
+            let n = std.num.clamp(((x - low) / step).round(), 0.0, ((high - low) / step + 1e-9).floor())
+            short_number(low + n * step)
+        }
+    }
+}
+
+/// The R that a control stands for.
+pub fn Block.control_code(b: Block) -> str {
+    let v = b.control_value()
+    let value = match b.attr("kind") {
+        "switch" => if v == "true" { "TRUE" } else { "FALSE" }
+        "choice" => {
+            let numbers = true
+            for o in b.options() { if !is_number(o) { numbers = false } }
+            if numbers && !v.is_empty() { v } else { std.json.encode(v) }
+        }
+        _ => v
+    }
+    "${b.control_name()} <- $value"
+}
+
+pub fn Block.control_name(b: Block) -> str { let n = b.attr("name"); if is_variable(n) { n } else { "n" } }
+
+priv fn is_number(t: str) -> bool {
+    if t.is_empty() { return false }
+    for i in 0..t.len() { let c = t.byte(i); if !((c >= '0' && c <= '9') || c == '.' || (c == '-' && i == 0)) { return false } }
+    let ok = true
+    let _ = std.num.parse_f64(t) catch { _ => { ok = false; 0.0f64 } }
+    ok
+}
+
+pub fn is_variable(t: str) -> bool {
+    if t.is_empty() || t.starts_with("_") || (t.byte(0) >= '0' && t.byte(0) <= '9') { return false }
+    for i in 0..t.len() { let c = t.byte(i); if !(is_alnum(c) || c == '.' || c == '_') || c >= 128 { return false } }
+    let words: Vec<str> = ["if", "else", "for", "while", "repeat", "function", "break", "next", "TRUE", "FALSE", "NULL", "NA", "Inf", "NaN", "in"]
+    !words.contains(t)
+}
+
+priv fn in_word(c: u8) -> bool { is_alnum(c) || c == '.' || c == '_' }
+
+/// Whether `code` uses the variable `name`.
+pub fn uses(code: str, name: str) -> bool {
+    let at: u64 = 0
+    while true {
+        let i = code.find_from(name, at) catch { _ => return false }
+        let end = i + name.len()
+        if !(i > 0 && in_word(code.byte(i - 1))) && !(end < code.len() && in_word(code.byte(end))) { return true }
+        at = end
+    }
+    false
+}
+
+/// The variables that code makes on lines of its own.
+priv fn made_by(code: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in code.lines() {
+        let end: u64 = 0
+        while end < l.len() && (is_alnum(l.byte(end)) || l.byte(end) == '.' || l.byte(end) == '_') { end += 1 }
+        let rest = l[end..l.len()].trim()
+        if is_variable(l[0..end]) && (rest.starts_with("<-") || (rest.starts_with("=") && !rest.starts_with("=="))) { out.push(l[0..end].clone()) }
+    }
+    out
+}
+
+/// The R blocks that depend on a variable, also through other blocks, in the order of the page.
+pub fn depending(blocks: [Block], name: str) -> Vec<u64> {
+    let names: Vec<str> = [name.clone()]
+    let out: Vec<u64> = []
+    for i in 0..blocks.len {
+        if !(blocks[i].kind is .R) { continue }
+        let hit = false
+        for n in names { if uses(blocks[i].text, n) { hit = true; break } }
+        if !hit { continue }
+        out.push(i)
+        for n in made_by(blocks[i].text) { if !names.contains(n) { names.push(n.clone()) } }
+    }
+    out
+}
+
+/// Code with the values of the page's controls set first. Lines that start with `#|` stay on top.
+pub fn with_controls(blocks: [Block], code: str) -> str {
+    let set = ""
+    for b in blocks { if b.kind is .Control { set.push("${b.control_code()}\n") } }
+    if set.is_empty() { return code.clone() }
+    let at: u64 = 0
+    while code[at..code.len()].starts_with("#|") { at = (code.find_from("\n", at) catch { _ => return code.clone() }) + 1 }
+    "${code[0..at]}$set${code[at..code.len()]}"
+}
+
+/// R that answers the values of all `asked` at once, each after a \x02.
+pub fn values_code(asked: [str]) -> str {
+    let out = ".blocks_value <- function(code) {\n  number <- function(v) {\n    digits <- getOption(\"digits\")\n    exact <- grepl(\"\\\\b(round|signif)\\\\s*\\\\(\", code) || is.integer(v) || !is.finite(v) || abs(v - round(v, 4)) <= 1e-9 * abs(v)\n    format(v, digits = if (exact || digits != 7) digits else 3)\n  }\n  show <- function(x) {\n    if (is.null(x)) return(\"\")\n    if (is.factor(x)) x <- as.character(x)\n    if (!is.atomic(x)) return(paste0(\"<\", paste(class(x), collapse = \"/\"), \">\"))\n    x <- if (is.numeric(x) && !is.object(x)) vapply(x, number, \"\") else trimws(format(x))\n    paste(x, collapse = \", \")\n  }\n  tryCatch(show(eval(parse(text = code), envir = globalenv())), error = function(e) paste0(\"\\001\", conditionMessage(e)))\n}\n"
+    out.push("cat(paste0(\"\\002\", c(")
+    for i in 0..asked.len { if i > 0 { out.push(", ") }; out.push(".blocks_value(${std.json.encode(asked[i])})") }
+    out.push("), collapse = \"\"), \"\\n\")\nrm(.blocks_value)")
+    out
+}
+
+/// The values in what `values_code` printed; none when it doesn't fit.
+pub fn values_in(text: str, n: u64) -> Vec<str> {
+    let at = text.find("\x02") catch { _ => return [] }
+    let rest = text[(at + 1)..text.len()].clone()
+    let parts = rest.split("\x02")
+    if parts.len() != n { return [] }
+    [p.trim().clone() for p in parts]
+}
+
+/// What the values in the text ask of R, each once.
+pub fn asked_values(blocks: [Block]) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in blocks { for x in b.extras { if x.contains("\"rvalue\"") { let t = thing_of(x); if t.kind == "rvalue" && !t.text.trim().is_empty() && !out.contains(t.text) { out.push(t.text.clone()) } } } }
+    out
+}
+
+/// Writes down what R answered. Answers whether anything is new.
+pub fn put_values(mut blocks: Vec<Block>, asked: [str], got: [str], at: str) -> bool {
+    let new = false
+    for b in mut blocks {
+        for i in 0..b.extras.len() {
+            if !b.extras[i].contains("\"rvalue\"") { continue }
+            let t = thing_of(b.extras[i])
+            if t.kind != "rvalue" { continue }
+            for k in 0..std.num.min(asked.len, got.len) {
+                if asked[k] != t.text { continue }
+                let bad = got[k].starts_with("\x01")
+                let (value, status, error) = if bad { (attr_in(t.attrs, "value"), "error", got[k][1..got[k].len()].clone()) } else { (got[k].clone(), "done", "") }
+                // The same answer as before isn't a change to the document.
+                if value == attr_in(t.attrs, "value") && status == attr_in(t.attrs, "status") && attr_in(t.attrs, "evaluated") == t.text { break }
+                let attrs = t.attrs.clone()
+                let all: [(str, str); 6] = [("value", value), ("status", status), ("error", error), ("evaluated", t.text.clone()), ("sentFor", code_print(t.text)), ("ranAt", at.clone())]
+                for (name, v) in all { attrs = with_attr(attrs, name, std.json.encode(v)) }
+                b.extras[i] = with_attr(b.extras[i], "attrs", attrs)
+                new = true
+                break
+            }
+        }
+    }
+    new
+}
+
+// --- Works that are cited ---------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct Work { pub key: str, pub names: Vec<str> = [], pub year: str = "", pub title: str = "", pub place: str = "", pub url: str = "" }
+
+/// Reads the works in BibTeX. What it can't read it leaves out.
+pub fn read_works(text: str) -> Vec<Work> {
+    let out: Vec<Work> = []
+    let i: u64 = 0
+    while i < text.len() {
+        i = text.find_from("@", i) catch { _ => break }
+        let open = text.find_from("{", i) catch { _ => break }
+        let kind = lower(text[(i + 1)..open].trim())
+        let end = close_of(text, open)
+        i = std.num.max(end, i + 1)
+        if kind == "comment" || kind == "string" || kind == "preamble" || end == 0 { continue }
+        let body = text[(open + 1)..(end - 1)]
+        let at = body.find(",") catch { _ => continue }
+        let w = Work { key: body[0..at].trim().clone() }
+        let k = at + 1
+        while k < body.len() {
+            let eq = body.find_from("=", k) catch { _ => break }
+            let field = body[k..eq].clone()
+            let spaced = field.replace(",", " ")
+            let name = lower(spaced.trim())
+            k = eq + 1
+            while k < body.len() && is_space(body.byte(k)) { k += 1 }
+            if k >= body.len() { break }
+            let from = k
+            if body.byte(k) == '{' { k = close_of(body, k); if k == 0 { break } }
+            else if body.byte(k) == '"' { k += 1; while k < body.len() && body.byte(k) != '"' { k += 1 }; k = std.num.min(k + 1, body.len()) }
+            else { while k < body.len() && body.byte(k) != ',' { k += 1 } }
+            let value = untex(body[from..k])
+            match name {
+                "author" => { w.names = [last_name(n) for n in value.split(" and ")] }
+                "editor" => { if w.names.is_empty() { w.names = [last_name(n) for n in value.split(" and ")] } }
+                "year" => { w.year = move value }
+                "date" => { if w.year.is_empty() && value.len() >= 4 && value.is_char_boundary(4) { w.year = value[0..4].clone() } }
+                "title" => { w.title = move value }
+                "journal" => { w.place = move value }
+                "journaltitle" => { w.place = move value }
+                "booktitle" => { if w.place.is_empty() { w.place = move value } }
+                "publisher" => { if w.place.is_empty() { w.place = move value } }
+                "doi" => { w.url = if value.starts_with("http") { move value } else { "https://doi.org/$value" } }
+                "url" => { if w.url.is_empty() { w.url = move value } }
+                _ => {}
+            }
+        }
+        if !w.key.is_empty() { out.push(move w) }
+    }
+    out
+}
+
+/// Where the brace that opens at `at` closes, one further; 0 when it doesn't.
+priv fn close_of(text: str, at: u64) -> u64 {
+    let deep: u64 = 0
+    for i in at..text.len() {
+        if text.byte(i) == '{' { deep += 1 }
+        if text.byte(i) == '}' { deep -= 1; if deep == 0 { return i + 1 } }
+    }
+    0
+}
+
+priv fn untex(raw: str) -> str {
+    let t = raw.replace("{", "").replace("}", "").replace("\"", "").replace("\\&", "&").replace("--", "–").replace("\n", " ").replace("~", " ")
+    while t.contains("  ") { t = t.replace("  ", " ") }
+    t.trim().clone()
+}
+
+priv fn last_name(name: str) -> str {
+    let t = name.trim()
+    let at = t.find(",") catch { _ => 0 }
+    if at > 0 { return t[0..at].trim().clone() }
+    let parts = t.split(" ")
+    parts[parts.len() - 1].clone()
+}
+
+pub fn Work.short(w: Work) -> str {
+    match w.names.len() {
+        0 => if w.title.is_empty() { w.key.clone() } else { w.title.clone() }
+        1 => w.names[0].clone()
+        2 => "${w.names[0]} and ${w.names[1]}"
+        _ => "${w.names[0]} et al."
+    }
+}
+
+pub fn Work.line(w: Work) -> str {
+    let who = if w.names.is_empty() { w.key.clone() } else { std.text.join(w.names, ", ") }
+    let out = "$who${if w.year.is_empty() { "" } else { " (${w.year})" }}. ${w.title}"
+    if !out.ends_with(".") { out.push(".") }
+    if !w.place.is_empty() { out.push(" ${w.place}.") }
+    out
+}
+
+/// The works that a citation names, each with what comes after it and whether only the year is wanted.
+pub fn cited(source: str) -> Vec<(str, str, bool)> {
+    let out: Vec<(str, str, bool)> = []
+    let t = source.trim()
+    let inner = if t.starts_with("[") && t.ends_with("]") { t[1..(t.len() - 1)].clone() } else { t.clone() }
+    for part in inner.split(";") {
+        let at = part.find("@") catch { _ => continue }
+        let end = at + 1
+        while end < part.len() && (is_alnum(part.byte(end)) || part[end..(end + 1)] == ":" || part.byte(end) == '_' || part.byte(end) == '-' || part.byte(end) == '.' || part.byte(end) == '/') { end += 1 }
+        while end > at + 1 && (part.byte(end - 1) == '.' || part.byte(end - 1) == ':') { end -= 1 }
+        if end == at + 1 { continue }
+        out.push((part[(at + 1)..end].clone(), part[end..part.len()].trim().clone(), at > 0 && part.byte(at - 1) == '-'))
+    }
+    out
+}
+
+/// How a citation reads.
+pub fn cite_text(source: str, works: [Work]) -> str {
+    let list = cited(source)
+    if list.is_empty() { return source.clone() }
+    let bracket = source.trim().starts_with("[")
+    let out = ""
+    for (key, more, year_only) in list {
+        let found: Option<Work> = .None
+        for w in works { if w.key == key { found = .Some(w.clone()); break } }
+        if !out.is_empty() { out.push("; ") }
+        if found is .Some(w) {
+            let year = if w.year.is_empty() { "n.d." } else { w.year.clone() }
+            let tail = more.trim().replace("[", "").replace("]", "")
+            while tail.starts_with(",") { tail = tail[1..tail.len()].trim().clone() }
+            let end = if tail.is_empty() { "" } else { ", $tail" }
+            out.push(if year_only { "$year$end" } else if bracket { "${w.short()} $year$end" } else { "${w.short()} ($year$end)" })
+        } else { out.push("$key?") }
+    }
+    if bracket { "($out)" } else { out }
+}
+
+// --- Numbers ------------------------------------------------------------------------------
+
+/// The caption that R code asks for in its `#|` lines: its label and its words.
+pub fn code_caption(code: str) -> Option<(str, str)> {
+    let (label, words) = ("", "")
+    for l in code.lines() {
+        if l.trim().is_empty() { continue }
+        if !l.starts_with("#|") { break }
+        let at = l.find(":") catch { _ => continue }
+        let name = l[2..at].trim()
+        let value = l[(at + 1)..l.len()].trim().clone()
+        if value.len() >= 2 && ((value.starts_with("\"") && value.ends_with("\"")) || (value.starts_with("'") && value.ends_with("'"))) { value = value[1..(value.len() - 1)].clone() }
+        match name { "label" => { label = move value }, "fig-cap" => { words = move value }, "tbl-cap" => { words = move value }, _ => {} }
+    }
+    if label.starts_with("fig-") || label.starts_with("tbl-") { .Some((label, words)) } else { .None }
+}
+
+pub fn equation_label(tex: str) -> str {
+    let at = tex.find("\\label{") catch { _ => return "" }
+    let end = tex.find_from("}", at) catch { _ => return "" }
+    tex[(at + 7)..end].trim().replace(":", "-")
+}
+
+/// An equation without its label.
+pub fn drawn_equation(tex: str) -> str {
+    let at = tex.find("\\label{") catch { _ => return tex.trim().clone() }
+    let end = tex.find_from("}", at) catch { _ => return tex.trim().clone() }
+    "${tex[0..at].trim()} ${tex[(end + 1)..tex.len()].trim()}".trim().clone()
+}
+
+/// What a label stands for, such as Figure 2.
+@derive(Eq, Show)
+pub struct Named { pub label: str, pub word: str, pub number: u64 }
+
+/// How a reference to a figure, table or equation reads.
+pub fn cross_text(label: str, names: [Named], number_only: bool) -> str {
+    for n in names { if n.label == label { return if number_only { "${n.number}" } else { "${n.word} ${n.number}" } } }
+    // The second panel of a figure: @fig-cars-2.
+    let at = label.len()
+    while at > 0 && label.byte(at - 1) != '-' { at -= 1 }
+    if at > 1 {
+        let part = std.num.parse_u64(label[at..label.len()]) catch { _ => 0 }
+        for n in names { if n.label == label[0..(at - 1)] && part >= 1 && part <= 26 { return "${if number_only { "" } else { "${n.word} " }}${n.number} (${"abcdefghijklmnopqrstuvwxyz"[(part - 1)..part]})" } }
+    }
+    "@$label"
+}
+
+/// Whether what is nested under the block can be hidden.
+pub fn Block.folds(b: Block) -> bool {
+    if b.kind is .Toggle { return true }
+    if b.kind is .Part { return b.attr("kind") == "note" && !b.attr("fold").is_empty() }
+    b.kind.is_heading() && b.attr("isToggleable") == "true"
+}
+
+/// The end of what is nested under block `i`, one further.
+pub fn nest_end(blocks: [Block], i: u64) -> u64 {
+    let end = i + 1
+    while end < blocks.len && blocks[end].depth > blocks[i].depth && blocks[end].col == blocks[i].col { end += 1 }
+    end
+}
+
+pub fn Block.is_tab(b: Block) -> bool { b.kind is .Part && b.attr("kind") == "tab" }
+
+/// The tabs that block `i` is one of, itself included.
+pub fn tab_set(blocks: [Block], i: u64) -> Vec<u64> {
+    let first = i
+    while blocks[first].attr("look") != "new" {
+        // The block beside it that comes before.
+        let k = first
+        while k > 1 && blocks[k - 1].depth > blocks[i].depth && blocks[k - 1].col == blocks[i].col { k -= 1 }
+        if k <= 1 || !blocks[k - 1].is_tab() || blocks[k - 1].depth != blocks[i].depth || blocks[k - 1].col != blocks[i].col { break }
+        first = k - 1
+    }
+    let out: Vec<u64> = [first]
+    let next = nest_end(blocks, first)
+    while next < blocks.len && blocks[next].is_tab() && blocks[next].depth == blocks[i].depth && blocks[next].col == blocks[i].col && blocks[next].attr("look") != "new" {
+        out.push(next)
+        next = nest_end(blocks, next)
+    }
+    out
+}
+
+/// Works out how the blocks look now. `at` is the block with the caret, whose source shows. Answers
+/// what still has to be drawn.
+pub fn dress(mut blocks: Vec<Block>, at: u64, made: Map<str, Drawn>, quiet: bool = false) -> Vec<Wish> {
+    let wishes: Vec<Wish> = []
+    let names: Vec<Named> = []
+    let works: Vec<Work> = []
+    let (figures, tables, equations): (u64, u64, u64) = (0, 0, 0)
+    let equation: Vec<u64> = Vec.filled(blocks.len(), 0)
+    for i in 0..blocks.len() {
+        blocks[i].hid = false
+        blocks[i].shut = false
+        blocks[i].lead = ""
+        blocks[i].arts = []
+        let label = ""
+        let words = ""
+        if blocks[i].kind is .Caption { label = blocks[i].attr("label") }
+        else if blocks[i].kind is .R { let .Some(c) = code_caption(blocks[i].text) else { continue }; label = c.0.clone(); words = c.1.clone() }
+        else if blocks[i].kind is .Math { label = equation_label(blocks[i].text); if label.is_empty() { continue }; equations += 1; equation[i] = equations; names.push(Named { label, word: "Equation", number: equations }); continue }
+        else { if blocks[i].kind is .Refs { for w in read_works(blocks[i].text) { works.push(w.clone()) } }; continue }
+        let table = label.starts_with("tbl-")
+        if table { tables += 1 } else { figures += 1 }
+        let (word, number) = if table { ("Table", tables) } else { ("Figure", figures) }
+        blocks[i].lead = "$word $number: $words"
+        names.push(Named { label, word, number })
+    }
+    // What is folded, and the tabs that don't show.
+    for i in 1..blocks.len() {
+        if blocks[i].hid { continue }
+        let hide: Vec<(u64, u64)> = []
+        if blocks[i].is_tab() {
+            let set = tab_set(blocks, i)
+            if set[0] == i {
+                let active = set[0]
+                for t in set { if !blocks[t].folded { active = t; break } }
+                for t in set { if t != active { hide.push((t, nest_end(blocks, t))) } }
+            }
+        } else if blocks[i].folds() && blocks[i].folded { hide.push((i + 1, nest_end(blocks, i))) }
+        for (from, to) in hide { for k in from..to { blocks[k].hid = true } }
+    }
+    let notes: u64 = 0
+    let used: Vec<str> = []
+    for i in 0..blocks.len() {
+        for x in blocks[i].extras.clone() {
+            let art = Art {}
+            if !x.starts_with("[") {
+                let t = thing_of(x)
+                match t.kind {
+                    "footnote" => { notes += 1; art.text = "$notes"; art.small = true }
+                    "citation" => { art.text = cite_text(t.text, works); for c in cited(t.text) { if !used.contains(c.0) { used.push(c.0.clone()) } } }
+                    "crossref" => { art.text = cross_text(t.text, names, attr_in(t.attrs, "numberOnly") == "true") }
+                    "rvalue" => {
+                        let value = attr_in(t.attrs, "value")
+                        art.text = if attr_in(t.attrs, "status") == "error" { "R error" } else if value.is_empty() { "r ${t.text}" } else { move value }
+                    }
+                    "math" => {
+                        art.text = "$$${t.text}$"
+                        let w = Wish { kind: "inline", text: t.text.clone() }
+                        if made.lookup(w.key()) is .Some(d) { if !d.src.is_empty() { art = Art { src: d.src.clone(), w: d.w, h: d.h, deep: d.deep } } }
+                        else if !t.text.is_empty() { wishes.push(move w) }
+                    }
+                    _ => { art.text = if t.text.is_empty() { t.kind.clone() } else { t.text.clone() } }
+                }
+            }
+            blocks[i].arts.push(move art)
+        }
+        let own = i == at
+        if blocks[i].is_tab() { blocks[i].shut = !own && !blocks[i].text.is_empty() }
+        // The author can fold one block's code away in the document, and a reader all of it on this Mac.
+        if blocks[i].kind is .R { blocks[i].shut = !own && !blocks[i].text.trim().is_empty() && (quiet || blocks[i].attr("folded") == "true") }
+        if blocks[i].kind is .Dash { blocks[i].shut = !own }
+        if (blocks[i].kind is .Math || blocks[i].kind is .Diagram) && !blocks[i].text.trim().is_empty() {
+            let w = if blocks[i].kind is .Math { Wish { kind: "math", text: drawn_equation(blocks[i].text) } } else { Wish { kind: "mermaid", text: blocks[i].text.clone() } }
+            if made.lookup(w.key()) is .Some(d) {
+                blocks[i].src = d.src.clone()
+                blocks[i].px_w = std.num.max(d.w, 1.0).to_u64()
+                blocks[i].px_h = std.num.max(d.h, 1.0).to_u64()
+                blocks[i].lead = if !d.why.is_empty() { d.why.clone() } else if equation[i] > 0 { "(${equation[i]})" } else { "" }
+                blocks[i].shut = !own && !d.src.is_empty()
+            } else { blocks[i].src = ""; if !own { wishes.push(move w) } }
+        }
+    }
+    for b in mut blocks {
+        if !(b.kind is .Refs) { continue }
+        let all = b.attr("all") == "true"
+        let lines: Vec<str> = []
+        for w in read_works(b.text) { if all || used.contains(w.key) { lines.push(w.line()) } }
+        lines.sort()
+        b.lead = std.text.join(lines, "\n")
+        b.shut = true
+    }
+    if at < blocks.len() && blocks[at].kind is .Refs { blocks[at].shut = false }
+    wishes
+}

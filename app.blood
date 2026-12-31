@@ -8,7 +8,7 @@ pub const ROW: f32 = 32.0
 
 /// What a menu row does.
 @derive(Copy, Eq)
-pub enum Act { Be { kind: Kind }, Ask, Do { task: Task }, Copy, Remove, Table, Picture, Wide { part: u64 }, Run, RunAll, RestartR, DropOutput }
+pub enum Act { Be { kind: Kind }, Ask, Do { task: Task }, Copy, Remove, Table, Picture, Wide { part: u64 }, Make { what: Make }, Settings, Run, RunAll, RestartR, DropOutput, FoldCode }
 
 pub struct Item { pub label: str, pub symbol: str, pub hint: str, pub act: Act }
 
@@ -51,13 +51,46 @@ pub enum Msg {
     /// Asks for documents and makes pages of them.
     Import
     Refocus
+    /// The panel for settings.
+    FormText { at: u64, text: str }
+    FormPick { at: u64, text: str }
+    FormSave
+    FormClose
+    /// About once a second: whether something has to go to Substance or come from it.
+    Beat { turn: u64 }
+    DocsOpen
+    DocsText { text: str }
+    DocsPick { id: str }
+    DocsClose
+    /// The menu at the bottom left.
+    SettingsOpen
+    SettingsClose
+    Server { dev: bool }
+    /// Shows or hides the R code of this page.
+    Code { show: bool }
+    /// Folders in the side bar.
+    FoldFolder { id: str }
+    SideMenu { thing: Held, y: f32 }
+    SideClose
+    Side { act: SideAct }
+    AskFolder
+    AskText { text: str }
+    AskSave
+    AskMove { to: str }
+    AskNew
+    AskClose
     /// A button of the panel for Substance.
     Desk { press: Press }
+    /// The panel for data files.
+    Data { press: DataPress }
+    DataText { text: str }
 }
 
 pub enum Drag {
     None
     Text
+    /// A slider in the page.
+    Slide { knob: Knob }
     /// Blocks `first..=last` are being moved to before `dest`.
     Move { first: u64, last: u64, dest: u64, moved: bool }
 }
@@ -124,6 +157,8 @@ pub struct State {
     /// Code that waits for R or runs, what R is busy with, and the number of the next run.
     pub runs: Vec<Pending> = []
     pub r_doing: str = ""
+    /// The page and the code that R was last told to get ready for.
+    pub r_warm: Option<(str, str)> = .None
     pub r_next: u64 = 1
     /// The number of the run that R has.
     pub r_sent: u64 = 0
@@ -141,6 +176,19 @@ pub struct State {
     pub jobs: Vec<Job> = []
     pub stops: Vec<u64> = []
     pub desk: Desk = Desk {}
+    pub sync: Sync = Sync {}
+    pub data: DataDesk = DataDesk {}
+    pub draw: Drawing = Drawing {}
+    pub set: Settings = Settings {}
+    pub shelf: Shelf = Shelf {}
+    /// The logo on the graphics card; 0 when it isn't there.
+    pub logo: u32 = 0
+    /// Pictures of equations and diagrams that have to be made.
+    pub wishes: Vec<Wish> = []
+    /// The panel for the settings of a block, when it is open.
+    pub form: Option<Form> = .None
+    /// Values that R was asked for on this page.
+    pub tried: Set<str> = Set.new()
     pub desk_stops: Vec<u64> = []
     /// How far the baseline is below the top of a line, per point of size, by face.
     pub ascents: Vec<f32> = []
@@ -166,6 +214,32 @@ pub fn all_items() -> Vec<Item> {
         Item { label: "Table", symbol: "tablecells", hint: "", act: .Table }
         Item { label: "Picture", symbol: "photo", hint: "", act: .Picture }
         Item { label: "Divider", symbol: "minus", hint: "---", act: .Be { kind: .Divider } }
+        Item { label: "Toggle list", symbol: "chevron.right", hint: "", act: .Be { kind: .Toggle } }
+        Item { label: "Equation", symbol: "function", hint: "$$$$", act: .Be { kind: .Math } }
+        Item { label: "Equation in the text", symbol: "x.squareroot", hint: "$$x$$", act: .Make { what: .Equation } }
+        Item { label: "Diagram", symbol: "point.3.connected.trianglepath.dotted", hint: "", act: .Be { kind: .Diagram } }
+        Item { label: "Slider", symbol: "slider.horizontal.3", hint: "", act: .Make { what: .Slider } }
+        Item { label: "Choice", symbol: "list.bullet.circle", hint: "", act: .Make { what: .Choice } }
+        Item { label: "Switch", symbol: "switch.2", hint: "", act: .Make { what: .Switch } }
+        Item { label: "Value from R", symbol: "R", hint: "`r x`", act: .Make { what: .Value } }
+        Item { label: "2 columns", symbol: "rectangle.split.2x1", hint: "", act: .Make { what: .Columns { n: 2 } } }
+        Item { label: "3 columns", symbol: "rectangle.split.3x1", hint: "", act: .Make { what: .Columns { n: 3 } } }
+        Item { label: "Note", symbol: "info.circle", hint: "", act: .Make { what: .Note } }
+        Item { label: "Tabs", symbol: "rectangle.topthird.inset.filled", hint: "", act: .Make { what: .Tabs } }
+        Item { label: "Button", symbol: "button.horizontal", hint: "", act: .Make { what: .Button } }
+        Item { label: "Picture beside text", symbol: "text.below.photo", hint: "", act: .Make { what: .Beside } }
+        Item { label: "Page in a frame", symbol: "macwindow", hint: "", act: .Make { what: .Page } }
+        Item { label: "Caption", symbol: "text.below.photo", hint: "", act: .Make { what: .Caption } }
+        Item { label: "Footnote", symbol: "textformat.superscript", hint: "", act: .Make { what: .Footnote } }
+        Item { label: "Citation", symbol: "quote.opening", hint: "", act: .Make { what: .Citation } }
+        Item { label: "Reference to a figure", symbol: "arrow.turn.up.right", hint: "", act: .Make { what: .Reference } }
+        Item { label: "References", symbol: "books.vertical", hint: "", act: .Be { kind: .Refs } }
+        Item { label: "Dashboard", symbol: "rectangle.3.group", hint: "", act: .Be { kind: .Dash } }
+        Item { label: "File, sound or video", symbol: "paperclip", hint: "", act: .Make { what: .Link } }
+        Item { label: "Opening", symbol: "text.aligncenter", hint: "", act: .Make { what: .Opening } }
+        Item { label: "Speaker notes", symbol: "person.wave.2", hint: "", act: .Make { what: .Speaker } }
+        Item { label: "Slide footer", symbol: "rectangle.bottomthird.inset.filled", hint: "", act: .Make { what: .Footer } }
+        Item { label: "Slide background", symbol: "photo.on.rectangle", hint: "", act: .Make { what: .Background } }
         Item { label: "Summarize this page", symbol: "text.append", hint: "", act: .Do { task: .Sum } }
     ]
 }
@@ -194,6 +268,7 @@ pub fn State.items(s: State) -> Vec<Item> {
                 Item { label: "Delete", symbol: "trash", hint: "", act: .Remove }
             ]
             let here = s.ed.blocks[std.num.min(block, s.ed.blocks.len() - 1)].kind
+            if !settings_of(s.ed.blocks[std.num.min(block, s.ed.blocks.len() - 1)]).1.is_empty() { out.push(Item { label: "Settings…", symbol: "gearshape", hint: "", act: .Settings }) }
             if here is .Image {
                 let sizes: [(str, u64); 3] = [("Full width", 100), ("Medium", 60), ("Small", 30)]
                 for (label, part) in sizes { out.push(Item { label: label.clone(), symbol: "photo", hint: "", act: .Wide { part } }) }
@@ -201,6 +276,7 @@ pub fn State.items(s: State) -> Vec<Item> {
             if here is .R {
                 out.push(Item { label: "Run", symbol: "play", hint: "⌘↩", act: .Run })
                 out.push(Item { label: "Run all R on this page", symbol: "forward", hint: "⇧⌘↩", act: .RunAll })
+                out.push(Item { label: if s.ed.blocks[std.num.min(block, s.ed.blocks.len() - 1)].attr("folded") == "true" { "Always show this code" } else { "Fold this code away" }, symbol: "eye.slash", hint: "", act: .FoldCode })
                 out.push(Item { label: "Remove output", symbol: "eraser", hint: "", act: .DropOutput })
                 out.push(Item { label: "Restart R", symbol: "arrow.counterclockwise", hint: "", act: .RestartR })
             }
@@ -218,11 +294,35 @@ pub fn State.offered(s: State) -> Vec<Offer> {
     [o.clone() for o in offers() if o.on_selection == picked && matches(o.label, s.ai.prompt)]
 }
 
+/// Whether the block shows something else than its text while the caret is elsewhere.
+priv fn Block.can_shut(b: Block) -> bool { b.kind is .Math || b.kind is .Diagram || b.kind is .Refs || b.kind is .Dash || b.kind is .R || b.is_tab() }
+
 pub fn State.layout(mut s: State) needs { Ruler } {
+    let at = s.ed.caret.block
+    if s.draw.at != at {
+        // A block that shows its source while the caret is in it.
+        if s.draw.at < s.ed.blocks.len() && s.ed.blocks[s.draw.at].can_shut() || s.ed.blocks[at].can_shut() || s.ed.blocks[at].hid { s.laid = 0 }
+        s.draw.at = at
+    }
     if s.laid == s.ed.rev + 1 && s.lay.page_w == s.page_w { return }
+    s.show_hidden(at)
+    s.wishes = dress(mut s.ed.blocks, at, s.draw.made, s.quiet())
     let old = std.mem.replace(mut s.lay, Layout {})
     s.lay = Layout.after(s.ed.blocks, s.page_w, old.under)
     s.laid = s.ed.rev + 1
+}
+
+/// Opens what is folded around the caret.
+priv fn State.show_hidden(mut s: State, at: u64) {
+    let depth = s.ed.blocks[at].depth
+    for back in 1..at {
+        let i = at - back
+        if depth == 0 { break }
+        if s.ed.blocks[i].depth >= depth || s.ed.blocks[i].col != s.ed.blocks[at].col { continue }
+        depth = s.ed.blocks[i].depth
+        if s.ed.blocks[i].is_tab() { for t in tab_set(s.ed.blocks, i) { s.ed.blocks[t].folded = t != i } } else { s.ed.blocks[i].folded = false }
+    }
+    if s.ed.blocks[at].is_tab() && s.ed.blocks[at].folded { for t in tab_set(s.ed.blocks, at) { s.ed.blocks[t].folded = t != at } }
 }
 
 priv fn State.scroll_to(mut s: State, y: f32) {
@@ -245,7 +345,7 @@ priv fn State.wake(mut s: State, mut cmds: ui.Cmds<Msg>) {
 }
 
 /// After an edit: closes a menu that no longer fits, saves soon, shows the caret.
-priv fn State.edited(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Ruler } {
+pub fn State.edited(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Ruler } {
     s.goal = .None
     if s.menu is .Slash(from) {
         let c = s.ed.caret
@@ -272,33 +372,47 @@ pub fn State.save(mut s: State) needs { std.sys.Fs } {
 
 /// Opens a page. Answers false, and stays where it was, when the file can't be read: showing an
 /// empty page instead would save over it.
-pub fn State.show(mut s: State, at: u64) -> bool needs { std.sys.Fs } {
+pub fn State.show(mut s: State, at: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
     if at >= s.pages.len() { return false }
     let .Some((blocks, sent)) = read_page(s.dir, s.pages[at].file) else { s.note = "Couldn't open that page"; return false }
     s.ed = Editor.new(move blocks)
     s.find_runs(s.pages[at].file)
     s.sent = move sent
     s.saved = s.ed.rev
+    s.seed()
     s.laid = 0
     s.open = at
     s.scroll = 0.0
     s.menu = .None
     s.link_open = false
+    s.form = .None
     s.note = ""
+    s.follow()
     let first = if s.ed.blocks[0].text.is_empty() { Pos {} } else { s.ed.last() }
     s.ed.go(first, false)
     true
 }
 
 /// Saves before going to another page. Answers false when that failed, so nothing typed is lost.
-pub fn State.can_leave(mut s: State) -> bool needs { std.sys.Fs } { s.save(); s.saved == s.ed.rev }
+pub fn State.can_leave(mut s: State) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if s.ai.phase is .Off { s.ed.tidy() }
+    s.save()
+    if s.saved != s.ed.rev { return false }
+    s.send_rest()
+    true
+}
 
-pub fn State.start(dir: str, window: u64) -> State needs { std.sys.Fs, std.sys.Clock } {
+pub fn State.start(dir: str, home: str, window: u64) -> State needs { std.sys.Fs, std.sys.Clock } {
     let s = State { ed: Editor.empty(), dir: dir.clone(), window }
-    s.pages = list_pages(dir)
+    s.pages = list_pages(dir, home)
+    s.shelf.tree = read_tree(dir)
+    s.shelf.tree.home = home.clone()
+    // Folders keep up with Substance on pages that aren't in it too.
+    for p in s.pages { if !p.doc.is_empty() { s.jobs.push(.Desk { want: .Look }); break } }
     if s.pages.is_empty() {
         s.add_page()
         s.ed = Editor.new(welcome())
+        s.seed()
         s.ed.rev = s.saved + 1
         s.laid = 0
         s.save()
@@ -307,7 +421,7 @@ pub fn State.start(dir: str, window: u64) -> State needs { std.sys.Fs, std.sys.C
     s
 }
 
-priv fn welcome() -> Vec<Block> {
+pub fn welcome() -> Vec<Block> {
     let out: Vec<Block> = [Block.new(.Title, "Welcome to Blocks")]
     for b in from_md("Everything on a page is a block. Type **/** on an empty line to choose one, or use Markdown: `#` and a space makes a heading, `-` a list, `[]` a to-do.\n\n## Try it\n\n- [ ] Tick this box\n- [ ] Select some text and make it **bold**, *italic* or `code`\n- [ ] Drag a block by the handle on its left\n- [ ] Press ⌘J and ask Claude to write something\n\n> Pages save by themselves as you type.\n\n&nbsp;") { out.push(b.clone()) }
     out
@@ -324,7 +438,9 @@ pub fn State.add_page_of(mut s: State, move blocks: Vec<Block>) needs { std.sys.
     s.pages.insert(0, Page { file: "$stamp.json", title: "Untitled" }) catch { _ => return }
     s.open = 0
     s.ed = Editor.new(move blocks)
+    s.seed()
     s.sent = Sent {}
+    s.follow()
     s.link_open = false
     s.ed.rev = 1
     s.saved = 0
@@ -335,11 +451,14 @@ pub fn State.add_page_of(mut s: State, move blocks: Vec<Block>) needs { std.sys.
 }
 
 /// Moves the page to the Trash and opens the one next to it.
-priv fn State.drop_page(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+pub fn State.drop_page(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     s.save()
     let cmd = std.sys.command("/usr/bin/trash")
     cmd.args = ["${s.dir}/${s.pages[s.open].file}"]
     let _done = std.sys.Process.run(cmd) catch { _ => { s.note = "Couldn't delete"; return } }
+    std.sys.Fs.remove("${s.dir}/substance/${s.pages[s.open].file}") catch { _ => {} }
+    s.shelf.tree.forget(s.pages[s.open].file)
+    s.save_tree()
     let _ = try s.pages.remove(s.open)
     let next = std.num.min(s.open, std.num.max(s.pages.len(), 1) - 1)
     if !s.show(next) { s.add_page() }
@@ -361,7 +480,13 @@ priv fn State.act(mut s: State, act: Act, mut cmds: ui.Cmds<Msg>) needs { Ruler 
         .Be(kind) => {
             if kind is .Divider { s.ed.add_divider() }
             else if s.ed.blocks[s.ed.caret.block].kind.is_solid() && !s.ed.selecting() { let _ = s.ed.new_below(); s.ed.set_kind(kind) }
-            else if !(s.ed.blocks[s.ed.caret.block].kind == kind) || s.ed.selecting() { s.ed.set_kind(kind) }
+            else if !(s.ed.blocks[s.ed.caret.block].kind == kind) || s.ed.selecting() {
+                s.ed.set_kind(kind)
+                let b = s.ed.blocks[s.ed.caret.block]
+                if b.text.is_empty() && (kind is .Diagram || kind is .Dash) {
+                    s.ed.type_text(if kind is .Diagram { "flowchart LR\n  A[Start] --> B[End]" } else { "---\ntitle: Dashboard\nformat: dashboard\n---\n\n" })
+                }
+            }
         }
         .Ask => s.open_ai()
         .Do(task) => { s.open_ai(); for o in offers() { if o.task == task { s.ask(o.words, o.below, mut cmds) } } }
@@ -370,9 +495,21 @@ priv fn State.act(mut s: State, act: Act, mut cmds: ui.Cmds<Msg>) needs { Ruler 
         .Table => s.ed.add_table()
         .Picture => s.jobs.push(.PickPicture)
         .Wide(part) => s.ed.set_wide(part)
+        .Make(what) => { s.make(what, mut cmds); if s.form.is_some() { s.edited(mut cmds); return } }
+        .Settings => { let at = s.ed.range().0.block; s.open_form(at, mut cmds); s.edited(mut cmds); return }
         .Run => s.run_block(s.ed.caret.block, mut cmds)
         .RunAll => s.run_all(mut cmds)
         .RestartR => s.restart_r("R was restarted")
+        .FoldCode => {
+            let at = s.ed.caret.block
+            s.ed.run = .None
+            s.ed.keep(.None)
+            s.ed.blocks[at].put_attr("folded", if s.ed.blocks[at].attr("folded") == "true" { "false" } else { "true" })
+            s.ed.rev += 1
+            // The caret leaves the block, or its code would still show.
+            s.ed.go(Pos {}, false)
+            s.laid = 0
+        }
         .DropOutput => { s.ed.drop_output(s.ed.caret.block); s.laid = 0 }
     }
     s.edited(mut cmds)
@@ -542,6 +679,15 @@ priv fn tabbed(text: str) -> Vec<Vec<Block>> {
 pub fn State.add_picture_file(mut s: State, path: str) -> bool needs { std.sys.Fs } {
     let .Some(bytes) = read_file(path) else { return false }
     let .Some(b) = keep_picture(s.dir, bytes, "") else { return false }
+    let at = s.ed.caret.block
+    // A picture beside text that waits for one.
+    if s.ed.blocks[at].kind is .Part && s.ed.blocks[at].attr("kind") == "beside" && s.ed.blocks[at].src.is_empty() && s.ed.blocks[at].attr("url").is_empty() {
+        s.ed.blocks[at].src = b.src.clone()
+        s.ed.blocks[at].px_w = b.px_w
+        s.ed.blocks[at].px_h = b.px_h
+        s.ed.rev += 1
+        return true
+    }
     s.ed.add_solid(b.clone())
     true
 }
@@ -589,10 +735,10 @@ pub fn clip_text(picked: [Block]) -> str {
 
 /// The handle under a point on the page: its block, and whether it is the plus.
 priv fn State.handle_at(s: State, x: f32, y: f32) -> Option<(u64, bool)> {
-    let left = s.lay.x - 50.0
-    if x < left || x >= left + 48.0 { return .None }
-    let block = s.lay.block_at(y)
+    let block = s.lay.block_at(x, y)
     if block == 0 { return .None }
+    let left = s.lay.spots[block].at.edge - 50.0
+    if x < left || x >= left + 48.0 { return .None }
     let (top, tall) = s.lay.grip(block)
     if y < top - 2.0 || y > top + tall + 2.0 { return .None }
     .Some((block, x < left + 24.0))
@@ -609,7 +755,7 @@ pub fn State.grow_at(s: State, x: f32, y: f32) -> Option<(u64, Grow)> {
 }
 
 priv fn State.box_at(s: State, x: f32, y: f32) -> Option<u64> {
-    let block = s.lay.block_at(y)
+    let block = s.lay.block_at(x, y)
     let spot = s.lay.spots[block]
     let line = s.lay.lines[spot.first]
     if s.ed.blocks[block].kind is .Todo && x >= spot.x - 27.0 && x < spot.x - 3.0 && y >= line.y && y <= line.y + line.h { .Some(block) } else { .None }
@@ -620,6 +766,8 @@ priv fn State.on_down(mut s: State, x: f32, y: f32, clicks: u32, mods: ui.Mods, 
     s.link_open = false
     if s.ai.phase is .Asking || s.ai.phase is .Failed { s.close_ai(false, mut cmds) }
     if !(s.ai.phase is .Off) { return }
+    if s.form.is_some() { s.save_form(mut cmds); s.layout() }
+    if s.lay.knob_at(x, y) is .Some(k) { s.press_knob(k, x, mut cmds); return }
     if s.handle_at(x, y) is .Some(found) {
         let (block, plus) = found
         if plus {
@@ -652,7 +800,17 @@ priv fn State.on_down(mut s: State, x: f32, y: f32, clicks: u32, mods: ui.Mods, 
     if mods.cmd && clicks == 1 {
         let b = s.ed.blocks[p.block]
         for at in [p.at, p.at - std.num.min(p.at, 1)] {
-            if at < b.marks.len() && b.marks[at] >= LINK { s.open_address(b.url_of(b.marks[at])); return }
+            if at < b.marks.len() && link_of(b.marks[at]) > 0 { s.open_address(b.url_of(b.marks[at])); return }
+        }
+    }
+    // A click on an equation, a citation and so on opens it.
+    if clicks == 1 && !mods.shift {
+        let b = s.ed.blocks[p.block]
+        for at in [p.at, p.at - std.num.min(p.at, 3)] {
+            if !b.text.is_char_boundary(at) || !b.is_object(at) { continue }
+            let from = s.lay.x_of(s.ed.blocks, Pos { block: p.block, at })
+            let line = s.lay.lines[s.lay.line_of(Pos { block: p.block, at })]
+            if x >= from && x < from + art_width(b, b.marks[at]) && y >= line.y && y < line.y + line.h { s.open_thing(Pos { block: p.block, at }, mut cmds); s.goal = .None; return }
         }
     }
     // A click under the last block starts a new line there.
@@ -669,11 +827,12 @@ priv fn State.on_down(mut s: State, x: f32, y: f32, clicks: u32, mods: ui.Mods, 
 }
 
 priv fn State.on_move(mut s: State, x: f32, y: f32, edge: f32, mut cmds: ui.Cmds<Msg>) needs { Ruler } {
-    let block = s.lay.block_at(y)
+    let block = s.lay.block_at(x, y)
     s.hover = if y >= s.scroll + BAR && x > s.lay.x - 60.0 && y < s.lay.h + 10.0 { .Some(block) } else { .None }
     s.over_run = s.run_at(x, y)
     match s.drag {
         .None => {}
+        .Slide(knob) => s.slide(knob, x)
         .Text => {
             s.ed.go(s.lay.hit(s.ed.blocks, x, y), true)
             if edge < BAR + 10.0 { s.scroll_to(s.scroll - 14.0) } else if edge > s.page_h - 16.0 { s.scroll_to(s.scroll + 14.0) }
@@ -682,7 +841,9 @@ priv fn State.on_move(mut s: State, x: f32, y: f32, edge: f32, mut cmds: ui.Cmds
             let dest = s.ed.blocks.len()
             for back in 1..s.ed.blocks.len() {
                 let i = s.ed.blocks.len() - back
-                if y < s.lay.spots[i].y + s.lay.spots[i].h / 2.0 { dest = i }
+                let p = s.lay.spots[i]
+                if p.h < 0.0 || (p.at.set && (x < p.at.from || x >= p.at.until)) { continue }
+                if y < p.y + p.h / 2.0 { dest = i }
             }
             let _ = old
             let line = s.lay.spots[first]
@@ -694,6 +855,7 @@ priv fn State.on_move(mut s: State, x: f32, y: f32, edge: f32, mut cmds: ui.Cmds
 }
 
 priv fn State.on_up(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Ruler } {
+    if s.drag is .Slide(knob) { s.drag = .None; s.control_changed(knob.block, mut cmds); s.save_soon(mut cmds); return }
     if s.drag is .Move { first, last, dest, moved } {
         if moved { s.ed.move_blocks(first, last, dest); s.edited(mut cmds) }
         else {
@@ -844,7 +1006,12 @@ priv fn State.on_event(mut s: State, ev: ui.InputEvent, mut cmds: ui.Cmds<Msg>) 
         .Up => s.on_up(mut cmds)
         .Cancel => { s.drag = .None }
         .Leave => { s.hover = .None }
-        .Wheel { dy } => { s.scroll_to(s.scroll + dy); s.hover = .None }
+        .Wheel { dy } => {
+            // The wheel goes through a menu that is open, which can be longer than what shows.
+            let n = s.items().len()
+            if !(s.menu is .None) && n > 0 { s.pick = if dy > 0.0 { std.num.min(s.pick + 1, n - 1) } else { s.pick - std.num.min(s.pick, 1) }; return }
+            s.scroll_to(s.scroll + dy); s.hover = .None
+        }
         .Focus => { s.focused = true; s.wake(mut cmds) }
         .Blur => { s.focused = false; s.composing = "" }
         .Key { key } => { if s.ai.phase is .Off { s.wake(mut cmds); s.composing = ""; s.on_key(key, ev.mods, mut cmds) } }
@@ -859,14 +1026,14 @@ priv fn State.on_event(mut s: State, ev: ui.InputEvent, mut cmds: ui.Cmds<Msg>) 
 /// The mouse pointer that fits what is under it.
 priv fn State.pointer(s: State, x: f32, y: f32, away: bool) needs { ui.WindowHost } {
     let shape: ui.PointerCursor = if away || s.drag is .Move { .. } { .Default }
-        else if s.handle_at(x, y) is .Some(_) || s.box_at(x, y) is .Some(_) || s.grow_at(x, y) is .Some(_) || s.run_at(x, y) is .Some(_) { .Pointer }
-        else if x > s.lay.x - 6.0 && x < s.lay.x + s.lay.w { .Text } else { .Default }
+        else if s.lay.knob_at(x, y) is .Some(_) || s.handle_at(x, y) is .Some(_) || s.box_at(x, y) is .Some(_) || s.grow_at(x, y) is .Some(_) || s.run_at(x, y) is .Some(_) { .Pointer }
+        else if x > s.lay.x - 6.0 && x < s.lay.x + s.lay.w && !s.ed.blocks[s.lay.block_at(x, y)].shut { .Text } else { .Default }
     let _ = ui.WindowHost.set_cursor(s.window, shape.raw())
 }
 
 /// Tells macOS where the caret is, so accents and other input methods work.
 priv fn State.place_ime(s: State) needs { Ruler, ui.WindowHost } {
-    if !s.focused || !(s.ai.phase is .Off) || s.key_open || s.desk.open { return }
+    if !s.focused || !(s.ai.phase is .Off) || s.key_open || s.desk.open || s.data.open || s.set.open || s.shelf.asking.is_some() { return }
     let line = s.lay.lines[s.lay.line_of(s.ed.caret)]
     let x = s.lay.x_of(s.ed.blocks, s.ed.caret)
     let one: [ui.ImeCursor; 1] = [ui.ImeCursor.at(ui.Rect { x: SIDE + x, y: line.y - s.scroll, w: 2.0, h: line.h }, 0, 0)]
@@ -888,7 +1055,7 @@ priv fn State.on_secret(mut s: State, ev: ui.InputEvent, mut cmds: ui.Cmds<Msg>)
     }
 }
 
-pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler, ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler, ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
     match move msg {
         .Ev(ev) => s.on_event(ev, mut cmds)
         .Blink(turn) => {
@@ -897,9 +1064,9 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler
             cmds.after(std.time.millis(560), .Blink { turn })
         }
         .Listen => {
-            if s.ai.phase is .Writing || s.key_open || s.desk.busy() || !s.jobs.is_empty() || !s.runs.is_empty() || !s.asks.is_empty() { cmds.after(std.time.millis(40), .Listen) }
+            if s.ai.phase is .Writing || s.key_open || s.desk.busy() || s.sync.busy || s.sync.next.is_some() || !s.jobs.is_empty() || !s.runs.is_empty() || !s.asks.is_empty() || s.set.turn_to.is_some() || !s.data.jobs.is_empty() || s.data.doing.len() > 0 { cmds.after(std.time.millis(40), .Listen) }
         }
-        .Save(rev) => { if rev == s.ed.rev { s.save() } }
+        .Save(rev) => { if rev == s.ed.rev { s.save(); s.warm_r(true) } }
         .Pick(at) => {
             let items = s.items()
             if at < items.len() { s.act(items[at].act, mut cmds) }
@@ -930,7 +1097,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler
             if s.ai.phase is .Off { cmds.focus(page_id()) } else { s.close_ai(false, mut cmds) }
         }
         .KeyEv(ev) => s.on_secret(ev, mut cmds)
-        .KeyOpen => { s.key_open = true; s.key_note = ""; cmds.focus(secret_id()) }
+        .KeyOpen => { s.set.open = false; s.key_open = true; s.key_note = ""; cmds.focus(secret_id()) }
         .KeySave => {
             let key = std.mem.replace(mut s.key_text, "")
             if key.trim().is_empty() { return }
@@ -950,8 +1117,73 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler
             s.note = if ui.engine.host_clipboard_write(s.window, to_md(s.ed.blocks)) { "Copied as Markdown" } else { "Couldn't copy" }
             cmds.focus(page_id())
         }
-        .Refocus => cmds.focus(page_id())
-        .Desk(press) => s.on_press(press, mut cmds)
+        .Refocus => { cmds.focus(page_id()); s.sync.beat += 1; cmds.after(std.time.millis(1000), .Beat { turn: s.sync.beat }) }
+        .Beat(turn) => {
+            if turn != s.sync.beat { return }
+            s.beat()
+            if s.sync.next.is_some() || s.sync.busy || !s.data.jobs.is_empty() || !s.runs.is_empty() { cmds.send(.Listen) }
+            cmds.after(std.time.millis(1000), .Beat { turn })
+        }
+        .FormText { at, text } => { if s.form is .Some(f) { let g = f.clone(); if at < g.rows.len() { g.rows[at].value = move text }; s.form = .Some(move g) } }
+        .FormPick { at, text } => {
+            if s.form is .Some(f) {
+                let g = f.clone()
+                if at < g.rows.len() { g.rows[at].value = move text }
+                // Another kind of control has other settings.
+                if g.at is .None && at < g.rows.len() && g.rows[at].name == "kind" {
+                    let b = s.ed.blocks[g.block].clone()
+                    for r in g.rows { b.put_attr(r.name, r.value.trim()) }
+                    if b.attr("kind") == "choice" && b.options().is_empty() { b.set_attr("options", "one, two") }
+                    g.rows = settings_of(b).1
+                }
+                s.form = .Some(move g)
+            }
+        }
+        .FormSave => s.save_form(mut cmds)
+        .FormClose => {
+            let empty = s.form is .Some(f) && f.at.is_some() && f.rows[0].value.is_empty()
+            if empty { s.save_form(mut cmds) } else { s.form = .None; cmds.focus(page_id()) }
+        }
+        .DocsOpen => { s.open_docs(mut cmds); cmds.send(.Listen) }
+        .DocsText(text) => { s.sync.words = move text }
+        .DocsPick(id) => { s.open_doc(id, mut cmds); cmds.send(.Listen) }
+        .DocsClose => { s.sync.picking = false; cmds.focus(page_id()) }
+        .Desk(press) => {
+            if press is .Join { s.set.open = false }
+            s.on_press(press, mut cmds)
+            if s.set.open { cmds.focus(settings_id()); cmds.send(.Listen) }
+        }
+        .Data(press) => s.on_data(press, mut cmds)
+        .DataText(text) => { s.data.text = move text; s.data.say = "" }
+        .SettingsOpen => { s.open_settings(mut cmds); cmds.send(.Listen) }
+        .SettingsClose => { if s.set.turn_to is .None { s.set.open = false; cmds.focus(page_id()) } }
+        .Server(dev) => { s.choose_server(dev); cmds.send(.Listen); cmds.focus(settings_id()) }
+        .Code(show) => { s.show_code(show); cmds.focus(page_id()) }
+        .FoldFolder(id) => {
+            if s.shelf.tree.find(id) is .Some(i) { s.shelf.tree.folders[i].folded = !s.shelf.tree.folders[i].folded; s.save_tree() }
+            cmds.focus(page_id())
+        }
+        .SideMenu { thing, y } => {
+            if !(s.ai.phase is .Off) { return }
+            s.shelf.menu = .Some((move thing, y))
+            cmds.focus(side_menu_id())
+        }
+        .SideClose => { s.shelf.menu = .None; cmds.focus(page_id()) }
+        .Side(act) => { s.on_side(act, mut cmds); cmds.send(.Listen) }
+        .AskFolder => { if s.ai.phase is .Off { s.ask_shelf(.New { up: "", thing: .None }, "", mut cmds) } }
+        .AskText(text) => { s.shelf.text = move text }
+        .AskSave => s.save_asked(mut cmds)
+        .AskMove(to) => {
+            let what = std.mem.replace(mut s.shelf.asking, .None)
+            if move what is .Some(a) { if a is .Move { thing } { s.move_thing(thing, to) } }
+            cmds.focus(page_id())
+        }
+        // From moving something to making the folder it goes in.
+        .AskNew => {
+            let what = std.mem.replace(mut s.shelf.asking, .None)
+            if move what is .Some(a) { if a is .Move { thing } { let name = s.shelf.text.clone(); s.ask_shelf(.New { up: "", thing: .Some(thing.clone()) }, name, mut cmds) } }
+        }
+        .AskClose => { s.shelf.asking = .None; cmds.focus(page_id()) }
         .Shape(how) => {
             let c = s.ed.caret
             s.ed.reshape(c.block, s.ed.blocks[c.block].cell_at(c.at), how)
@@ -1010,7 +1242,8 @@ pub fn State.load_pictures(mut s: State) needs { ui.WindowHost, std.sys.Fs } {
     let gone: Vec<str> = []
     for name in s.shown.keys_view() {
         let used = false
-        for b in s.ed.blocks { if b.kind is .Image && b.src == name || b.gave is .Some(g) && g.shows(name) { used = true; break } }
+        for b in s.ed.blocks { for a in b.arts { if a.src == name { used = true; break } } }
+        for b in s.ed.blocks { if !b.src.is_empty() && b.src == name || b.gave is .Some(g) && g.shows(name) { used = true; break } }
         if !used { gone.push(name.clone()) }
     }
     for name in gone { if s.shown.remove(name) is .Some(id) { if id != 0 { let _ = ui.WindowHost.release_image(s.window, id.to_u64()) } } }
@@ -1021,6 +1254,10 @@ pub fn State.load_pictures(mut s: State) needs { ui.WindowHost, std.sys.Fs } {
     }
     for u in s.lay.under {
         for p in u.plots { if u.top + p.y <= s.scroll + s.page_h * 2.0 && u.top + p.y + p.h >= s.scroll - s.page_h { wanted.push(p.src.clone()) } }
+    }
+    for line in s.lay.lines {
+        if line.block >= s.ed.blocks.len() || line.y > s.scroll + s.page_h * 2.0 || line.y + line.h < s.scroll - s.page_h || s.ed.blocks[line.block].arts.is_empty() { continue }
+        for a in s.ed.blocks[line.block].arts { if !a.src.is_empty() { wanted.push(a.src.clone()) } }
     }
     for name in wanted {
         if name.is_empty() || s.shown.contains(name) { continue }

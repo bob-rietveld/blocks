@@ -35,21 +35,57 @@ A table is one block: its text has `table.CELL` between cells and `table.ROW_END
 Blocks sends pages to Substance (https://substance.page), whose code is in the GitHub repository bob-rietveld/substance.
 It uses the addresses made for the R package substancer: `/r/target`, `/r/upload` and `/r/documents` on
 https://api.substance.page (`convex/fromR.ts` there), after an OAuth sign-in in the browser with a code that comes back to a
-port on this Mac. Nothing in Substance had to change.
+port on this Mac. This is the old way, for a Substance without the addresses under "Keeping up with documents".
 
 - `qmd.blood` writes a page as Quarto Markdown. Substance looks for `@`, `$`, backticks and braces before it looks at
   escapes, so those are written by number, such as `&#64;`. `blocks --to-quarto PAGE.json` shows what is sent. Check changes
   against `src/lib/quarto/parse.ts` in Substance.
 - `substance.blood` is the worker: sign-in, renewing it, pictures and documents. Everything goes through /usr/bin/curl with
   its settings on standard input, so that no key is on a command line or goes over Blood's own TLS, which nobody audited.
-- `desk.blood` is the panel's side of it, and `draw_desk` in `view.blood` draws it. The sign-in is one keychain item.
+- `desk.blood` is the panel's side of it, and `draw_desk` in `view.blood` draws it. The sign-in is one keychain item for each server.
 - A page's file remembers its document in `sent`, with prints of what the document and the readers have.
 - Publishing always asks first. The panel never publishes on a first press or on a double click.
 
 `BLOCKS_SUBSTANCE_URL=http://127.0.0.1:PORT` replaces Substance with a local stand-in. Then the keychain is left alone and
 curl plays the browser. Never test against a real account without asking its owner.
 
-Not there yet: bringing documents from Substance back into Blocks.
+### Keeping up with documents
+
+Blocks reads and changes the documents of Substance themselves, through `/blocks/documents`, `version`, `read`, `file`,
+`save` and `publish` (`convex/fromBlocks.ts` in Substance). When those answer 404 without an `error`, Substance is too old
+and pages go the old way.
+
+- `node.blood` turns Substance's JSON of a block into `Block`s and back. What Blocks doesn't know is kept word for word
+  (`Kind.Other`), and reading and writing a block gives the same JSON, or it would be sent as a change.
+- `sync.blood` compares and merges, without a window: `changes_of` is what to send, `merged` brings in what came, `adopt`
+  takes over what Substance made of a save. A `Base` is the document as Substance last gave it, kept in `substance/` beside
+  the pages.
+- `syncdesk.blood` decides when: `beat` runs about once a second, `flush` saves, `send_rest` saves before a page closes or
+  the app quits. One chore goes at a time. `clean` is the last edit that is in Substance.
+- A block changed on both sides gets `clash` 1 (ours), and 2 (theirs) right after it; 3 is ours where theirs was deleted.
+  Blocks with a clash are never sent.
+- Every block needs an `id`: `tidy` gives them out. Without one a save would add the block again.
+- Opening a page may never change it. Compare the stand-in's log: no `save` after a `read`.
+
+- `shelf.blood` has the folders. `meet` brings Substance's list and ours together from what both last agreed on (`was_name`,
+  `was_up`, `was`), `next_deed` is the next change to send, `did` and `undo` take in the answer. They are in `folders/` beside
+  the pages, with which pages hide their R code; that choice isn't sent. A list without `folders` is from an older Substance.
+- `settings.blood` has the two servers. Merges to `main` in Substance go to the dev server, and later to the real one. Each
+  has its own keychain item. Pages and folders of both are in one list: `Sent.server` and `Folder.home` say which one they
+  belong to, and nothing goes to another server (`State.away`). `turn_over` switches by starting a new `State`. `join_dev`
+  brings in the pages that 0.7.0 kept apart in `dev/`.
+
+To test, answer the `/blocks` addresses from a small local server and set `BLOCKS_SUBSTANCE_URL`.
+
+## The other blocks
+
+- `things.blood` has what is neither text nor R: equations, diagrams, notes, tabs, columns, controls and references, and
+  how each is numbered and laid out. `forms.blood` is the panel with their settings.
+- `drawer.blood` draws equations and diagrams in a hidden web view, started as `blocks --draw-engine FOLDER`, with MathJax
+  and mermaid. Both are fetched once at a fixed version, and used only when their SHA-256 is the one written there. The
+  pictures are kept, so that a page shows at once the next time.
+- Values of R in the text and of controls run by themselves only after an edit here. Code that came from Substance waits
+  until the person runs it.
 
 ## R
 
@@ -58,6 +94,12 @@ R blocks are run by webR 0.6.1 (R 4.6), the version Substance uses.
 - `engine.blood` is the helper, the same program started as `blocks --r-engine FOLDER`: a hidden WKWebView, and a server on
   this Mac behind a secret path that hands it webR and packages and keeps them in FOLDER. Jobs go in as lines of JSON, news
   comes out the same way. The page may only talk to that server, so R code can't go on the web.
+- R starts in a second with its packages loaded, because it starts from a saved session: `session` in FOLDER holds the
+  installed files of packages and R's memory after they were loaded. `rfast.blood` explains how, and goes in front of webR's
+  worker. When a run or a page uses a package that the session lacks, `blocks --r-pack FOLDER PACKAGE...` saves a new one in
+  the background, tries it, and puts it in place for the next start. A session only fits the same program, time zone and
+  language; otherwise R loads packages the slow way and a new session is saved. `session.failed` says why saving went wrong.
+- `State.warm_r` has R started, and packages loaded, as soon as a page with an R block is open.
 - `rpage.blood` is the page in the web view. It finds the packages that code names, has them and all they need downloaded
   side by side, and runs the code. `rsetup.blood` is the R that makes tables of results, taken from Substance: keep the two alike.
 - `r.blood` is the worker that starts the helper on the first run, and `rdesk.blood` what the buttons do. Stopping ends the
@@ -66,4 +108,23 @@ R blocks are run by webR 0.6.1 (R 4.6), the version Substance uses.
 - A block keeps its last result in `gave`, with the code that gave it. It counts as new only while that code is the same.
 - macOS puts a web view that isn't on screen to sleep after some seconds, unless `inactiveSchedulingPolicy` is none.
 
-`BLOCKS_R_FOLDER` moves the downloaded files, so that tests don't touch `~/Library/Caches/local.blood.blocks`.
+### Data files
+
+- `data.blood` is the list of a page's files without a window, tested in `data_tests.blood`. `meet` brings Substance's list and
+  ours together, `next_deed` is the next change to send, `did` and `undo` take in the answer. A file is its SHA-256 (`sha`),
+  and `have` is the copy that is on this Mac, which can be another one. Numbers from Substance (`id`) belong to one document.
+- Lists are in `data/lists/` beside the pages and copies in `data/`, named after their SHA-256. A list that can't be read is
+  left alone, never written over. `drop_old_data` clears copies that no page has used for 30 days.
+- `datadesk.blood` has the panel's side and the worker, which copies with `cp -c` and fetches with curl. `dataview.blood` draws it.
+- `sync.blood` sends changes to `/blocks/data` in Substance. A version or a document without `data` is from an older one.
+- Uploading isn't there yet, but Blocks can already fetch: a file with `stored` true has a copy at Substance, whose address
+  `/blocks/data` gives with `do: "file"`. What is missing is sending one, and a choice for it on each file.
+- Only addresses the person added themselves are fetched without asking (`mine`). Private addresses never are.
+- R gets the files of the page through the engine's server, read lazily (`rfast.blood`), so that a large file isn't loaded whole.
+- `rsetup.blood` mends duckplyr 1.2.1, whose `switch()` with an empty last answer fails in webR. DuckDB doesn't survive in a
+  saved session, so it is installed anew in each (`unsaved` in `rpage.blood`).
+
+Delete `session` in that folder to measure a first start. When webR gets a new version, check `rfast.blood`: it uses
+functions inside `R.js` (`loadDynamicLibrary`, `getMemory`, `addFunction`) that are nobody's promise.
+
+`BLOCKS_R_FOLDER` moves the downloaded files, so that tests don't touch `~/Library/Application Support/Blocks/R`.

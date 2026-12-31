@@ -1,0 +1,131 @@
+namespace blocks
+
+priv fn sum_of(c: str) -> str { let out = ""; for _ in 0..64 { out.push(c) }; out }
+priv fn came(file: str, c: str) -> Copy { Copy { file: file.clone(), format: data_format(file) ?? "csv", size: 10, sha: sum_of(c), url: "" } }
+priv fn far(id: str, name: str, c: str) -> FarData { FarData { id: id.clone(), name: name.clone(), file: "$name.csv", format: "csv", size: 10, sha: sum_of(c), url: "", counted: false, rows: 0, columns: [], mine: true, stored: false } }
+priv fn seen(l: DataList) -> str { let out: Vec<str> = []; for f in l.shown() { out.push("${f.id}:${f.name}:${f.sha[0..1]}:${if f.have.is_empty() { "-" } else { f.have[0..1].clone() }}") }; std.text.join(out, " ") }
+priv fn deed_of(l: DataList) -> str { if l.next_deed(Set.new()) is .Some(d) { d.body("d") } else { "" } }
+
+test "names for data files are as in Substance" {
+    assert data_name("Sales 2026.csv", []) == "sales_2026"
+    assert data_name("Sales 2026.csv", ["sales_2026", "sales_2026_2"]) == "sales_2026_3"
+    assert data_name("2026.parquet", []) == "data_2026"
+    assert data_name("--.csv", []) == "data"
+    assert is_data_word(data_name("a very long name that goes on and on and on.csv", []))
+    assert !is_data_word("Sales") && !is_data_word("2a") && !is_data_word("") && !is_data_word("a-b")
+    assert data_format("A.TSV") == .Some("csv") && data_format("x.pq") == .Some("parquet") && data_format("x.xlsx") is .None
+}
+
+test "a data file goes to Substance and changes there" {
+    let l = DataList {}
+    let k = l.add(came("Sales.csv", "a"))
+    // The same file isn't there twice.
+    assert l.add(came("Other.csv", "a")) == k && l.shown().len() == 1
+    l.belong("d")
+    assert deed_of(l).contains("\"do\":\"add\",\"name\":\"sales\",\"fileName\":\"Sales.csv\",\"size\":10")
+    let d = l.next_deed(Set.new()) ?? .Remove { id: "" }
+    l.did(d, "x1")
+    assert seen(l) == "x1:sales:a:a" && deed_of(l) == ""
+    l.files[0].name = "money"
+    assert deed_of(l) == "{\"documentId\":\"d\",\"do\":\"rename\",\"id\":\"x1\",\"name\":\"money\"}"
+    // A look that was on its way when the name changed doesn't undo it.
+    l.meet("d", [far("x1", "sales", "a")])
+    assert seen(l) == "x1:money:a:a"
+    // Somebody else's name counts when both changed it.
+    l.meet("d", [far("x1", "theirs", "a")])
+    assert seen(l) == "x1:theirs:a:a" && deed_of(l) == ""
+    l.files[0].counted = true
+    l.files[0].rows = 3
+    l.files[0].columns = [Column { name: "a \"b\"", kind: "BIGINT" }]
+    assert deed_of(l).contains("\"rows\":3,\"columns\":[{\"name\":\"a \\\"b\\\"\",\"type\":\"BIGINT\"}]")
+    l.did(l.next_deed(Set.new()) ?? .Remove { id: "" }, "x1")
+    l.take_out(k)
+    assert seen(l) == "" && deed_of(l).contains("\"do\":\"remove\",\"id\":\"x1\"")
+    // Still in Substance, but not shown here again.
+    l.meet("d", [far("x1", "theirs", "a")])
+    assert seen(l) == ""
+    l.did(.Remove { id: "x1" }, "x1")
+    l.meet("d", [])
+    assert l.files.is_empty()
+}
+
+test "a newer data file takes the place of the old one" {
+    let l = DataList {}
+    l.meet("d", [far("x1", "sales", "a")])
+    assert seen(l) == "x1:sales:a:-"
+    let k = l.files[0].key
+    l.replace(k, came("Sales new.csv", "b"))
+    assert deed_of(l).contains("\"name\":\"sales\",\"fileName\":\"Sales new.csv\"") && deed_of(l).contains("\"replaces\":\"x1\"")
+    // Until that arrived, Substance still lists the old one.
+    l.meet("d", [far("x1", "sales", "a")])
+    assert seen(l) == ":sales:b:b"
+    l.did(l.next_deed(Set.new()) ?? .Remove { id: "" }, "x2")
+    l.meet("d", [far("x2", "sales", "b")])
+    assert seen(l) == "x2:sales:b:b" && l.files[0].key == k
+    // Replaced there: this Mac has no copy of the new one.
+    l.meet("d", [far("x3", "sales", "c")])
+    assert seen(l) == "x3:sales:c:-"
+    // Replaced here, and taken away again before it was sent.
+    let j = l.files[0].key
+    l.replace(j, came("x.csv", "e"))
+    l.take_out(j)
+    assert seen(l) == "" && deed_of(l).contains("\"do\":\"remove\",\"id\":\"x3\"")
+}
+
+test "two lists of data files become one" {
+    let l = DataList {}
+    let _ = l.add(came("sales.csv", "a"))
+    let _ = l.add(came("cars.csv", "b"))
+    // One came before though its answer got lost; another took a name in the meantime.
+    l.meet("d", [far("x1", "sales", "a"), far("x2", "cars", "c")])
+    assert seen(l) == "x1:sales:a:a x2:cars:c:- :cars_2:b:b"
+    // Gone there, and gone here.
+    l.meet("d", [far("x2", "cars", "c")])
+    assert seen(l) == "x2:cars:c:- :cars_2:b:b"
+    // The page became another document: all of it goes along.
+    l.belong("e")
+    assert seen(l) == ":cars:c:- :cars_2:b:b"
+    // Refused by Substance: the name goes back, and it isn't asked again.
+    l.meet("e", [far("y1", "cars", "c"), far("y2", "cars_2", "b")])
+    l.files[0].name = "autos"
+    let d = l.next_deed(Set.new()) ?? .Remove { id: "" }
+    let no: Set<str> = Set.new()
+    let _ = no.insert(d.body("e"))
+    assert l.next_deed(no) is .None
+    l.undo(d)
+    assert seen(l) == "y1:cars:c:- y2:cars_2:b:b"
+}
+
+test "copies that come for the list" {
+    let l = DataList {}
+    l.meet("d", [far("x1", "sales", "a")])
+    let k = l.files[0].key
+    assert place_copy(mut l, k, .Choose, came("x.parquet", "b")).1.contains("CSV")
+    let _ = place_copy(mut l, k, .Choose, came("x.csv", "b"))
+    assert seen(l) == "x1:sales:a:b" && l.for_r()[0].kept == "${sum_of("b")}.csv" && deed_of(l) == ""
+    assert place_copy(mut l, 0, .Add, came("new.csv", "a")).1 == "This page has that file already, as sales."
+    let back = std.json.decode<DataList>(std.json.encode(l))?
+    assert back == l
+}
+
+test "what Substance tells of the data files" {
+    let json = "{\"version\":3,\"data\":[{\"id\":\"x\",\"name\":\"s\",\"fileName\":\"S.csv\",\"format\":\"csv\",\"size\":12,\"sha256\":\"${sum_of("a")}\",\"url\":null,\"rows\":2,\"columns\":[{\"name\":\"a\",\"type\":\"DATE\"}],\"mine\":true,\"stored\":false},{\"id\":\"y\",\"name\":\"t\",\"fileName\":\"T\",\"format\":\"csv\",\"size\":1,\"sha256\":\"../../x\",\"url\":null,\"rows\":null,\"columns\":[],\"mine\":true,\"stored\":false}]}"
+    let got = read_far_data(json) ?? []
+    // What isn't a fingerprint never becomes the name of a file.
+    assert got.len() == 1 && got[0].rows == 2 && got[0].counted && got[0].columns[0].kind == "DATE"
+    assert read_far_data("{\"version\":3}") is .None
+    let (rows, columns) = about_in("noise \x02 500\x02a\x03BIGINT\x02b c\x03VARCHAR\x02\n") ?? { (0, []) }
+    assert rows == 500 && columns.len() == 2 && columns[1].name == "b c"
+}
+
+test "addresses of data files" {
+    assert data_address("example.org/a.csv#x").0 == "https://example.org/a.csv"
+    assert data_address("https://github.com/o/r/blob/main/d/a.csv").0 == "https://raw.githubusercontent.com/o/r/main/d/a.csv"
+    for bad in ["", "http://example.org/a.csv", "https://localhost/a.csv", "https://192.168.1.1/a.csv", "https://u:p@example.org/a.csv", "https://printer.local/a.csv", "ftp://example.org/a.csv", "https://a b.org/x.csv"] { assert data_address(bad).0 == "" && data_address(bad).1 != "" }
+    assert name_from_web("https://x.org/d/a%20b.csv?raw=1", "text/plain", "") == .Some("a b.csv")
+    assert name_from_web("https://x.org/export", "text/csv; charset=utf-8", "attachment; filename=\"Sales.csv\"") == .Some("Sales.csv")
+    assert name_from_web("https://x.org/export", "text/csv", "") == .Some("export.csv")
+    assert name_from_web("https://x.org/a.csv", "text/html", "") is .None
+    assert name_from_web("https://x.org/a", "application/json", "") is .None
+    assert size_text(999) == "999 bytes" && size_text(1_400_000) == "1.4 MB" && size_text(42_792_991) == "42 MB" && count_text(1500000) == "1,500,000" && count_text(12) == "12"
+}

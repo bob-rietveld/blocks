@@ -48,17 +48,17 @@ test "pages are saved, listed and never overwritten when they can't be read" {
         let dir = td.join("pages")?
         std.sys.Fs.make_dir_all(dir)?
         std.sys.write_text("$dir/1.json", "not a page")?
-        assert blocks.list_pages(dir).is_empty()
-        let s = blocks.State.start(dir, 0)
+        assert blocks.list_pages(dir, blocks.SUBSTANCE).is_empty()
+        let s = blocks.State.start(dir, blocks.SUBSTANCE, 0)
         assert s.pages.len() == 1
-        assert blocks.list_pages(dir)[0].title == "Welcome to Blocks"
+        assert blocks.list_pages(dir, blocks.SUBSTANCE)[0].title == "Welcome to Blocks"
         s.pages.push(blocks.Page { file: "1.json", title: "Bad" })
         assert !s.show(1)
         assert s.open == 0
         s.ed.type_text("hello")
         s.save()
         assert std.sys.Fs.read_text("$dir/1.json")? == "not a page"
-        let again = blocks.State.start(dir, 0)
+        let again = blocks.State.start(dir, blocks.SUBSTANCE, 0)
         assert again.ed.blocks[again.ed.blocks.len() - 1].text == "hello"
     }
 }

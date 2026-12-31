@@ -1,8 +1,6 @@
 /// The panel for Substance: what it shows, and what its buttons do.
 namespace blocks
 
-const SUB_APP: str = "https://app.substance.page"
-
 @derive(Copy, Eq)
 pub enum Step {
     /// The buttons for this page, or the one to connect.
@@ -18,11 +16,11 @@ pub enum Step {
 }
 
 @derive(Copy, Eq)
-pub enum Press { Open, Close, Connect, Browse, Save, Publish, Yes, Replace, Fresh, See, Read, Rights, Leave }
+pub enum Press { Theirs, Join, Open, Close, Connect, Browse, Save, Publish, Yes, Replace, Fresh, See, Read, Rights, Leave, Visit }
 
 /// Work that needs the keychain.
 @derive(Copy, Eq)
-pub enum Want { Look, Connect, Send { overwrite: bool, fresh: bool }, Leave }
+pub enum Want { Look, Connect, Send { overwrite: bool, fresh: bool }, Leave, List }
 
 pub struct Desk {
     pub open: bool = false
@@ -41,6 +39,8 @@ pub struct Desk {
     pub print: str = ""
     /// The sign-in in a test, which leaves the keychain alone.
     pub login: Option<Login> = .None
+    /// The address of the service.
+    pub server: str = ""
 }
 
 pub fn Desk.busy(d: Desk) -> bool { d.step is .Connecting || d.step is .Sending }
@@ -49,12 +49,21 @@ pub fn desk_id() -> ui.Id { ui.key("root").child("desk").child("panel").child("t
 /// How the page here compares with the one in Substance.
 pub fn State.standing(s: State) -> str {
     if !s.desk.connected { return "Write here, and publish on Substance. Connecting opens Substance in your browser, where you sign in and press Allow." }
-    if s.sent.doc.is_empty() { return "This page is only on this Mac. Saving it to Substance makes a private document that only you can see." }
+    if s.synced() {
+        let head = if s.sync.clean == s.ed.rev { "Substance has this page as it is now, and changes on either side come over by themselves." } else { "Changes to this page go to Substance by themselves, a few seconds after you stop typing." }
+        if s.sent.article.is_empty() { return "$head It is private: only you can see it." }
+        return if s.sent.article_print == page_print(s.ed.blocks) { "$head Readers see it as it is now." } else { "$head Readers see an older version until you update the article." }
+    }
+    if s.away() { return "This page belongs to ${if s.sent.server == SUB_DEV { "the dev server" } else { "Substance itself, not the dev server" }}. Choose that server in Settings to send or publish it. What you write is saved on this Mac until then." }
+    if s.sent.doc.is_empty() { return "This page is only on this Mac. Saving it to Substance makes a private document that only you can see. From then on the two keep up with each other." }
     let same = s.sent.print == s.desk.print
     if s.sent.article.is_empty() { return if same { "Substance has this page as a private document, with everything that is on it now." } else { "You changed this page after you last sent it to Substance." } }
     if s.sent.article_print == s.desk.print { return "This page is published. Readers see it as it is now." }
     if same { "Your document in Substance is up to date. Readers still see an older version." } else { "You changed this page after you last sent it. Readers see an older version." }
 }
+
+/// Whether the open page has its document on another server than the one in use. It is never sent to this one.
+pub fn State.away(s: State) -> bool { s.sent.is_away(s.shelf.tree.home) }
 
 /// The page without an answer of Claude that still waits for a yes.
 priv fn State.settled(s: State) -> Paper { if s.ai.base is .Some(base) { paper_of(base.blocks) } else { paper_of(s.ed.blocks) } }
@@ -74,19 +83,30 @@ pub fn State.on_press(mut s: State, press: Press, mut cmds: ui.Cmds<Msg>) needs 
         .Close => {
             // A page that is on its way arrives; only waiting for the browser can stop.
             if s.desk.step is .Connecting { s.desk_stops.push(1) }
+            s.sync.then_pick = false
             if s.desk.step is .Ready || s.desk.busy() { s.desk.open = false; cmds.focus(page_id()) } else { s.desk.step = .Ready; s.desk.note = "" }
         }
         .Connect => { if !s.desk.busy() { s.desk.step = .Connecting; s.desk.url = ""; s.desk.note = ""; s.jobs.push(.Desk { want: .Connect }) } }
+        .Join => {
+            s.sync.picking = false
+            s.sync.then_pick = true
+            s.desk.open = true
+            if !s.desk.busy() { s.desk.step = .Connecting; s.desk.url = ""; s.desk.note = ""; s.jobs.push(.Desk { want: .Connect }) }
+        }
         .Browse => s.open_address(s.desk.url.clone())
-        .Save => { s.desk.publish = false; s.send_page(false, false) }
+        .Save => { s.desk.publish = false; if !s.join() { s.send_page(false, false) } }
         .Publish => { if !s.desk.busy() { s.desk.step = .Sure; s.desk.asked = std.time.wall_ns() / 1_000_000; s.desk.note = "" } }
         // The second press of a double click doesn't count as a yes.
-        .Yes => { if std.time.wall_ns() / 1_000_000 < s.desk.asked + 600 { return }; s.desk.publish = true; s.send_page(false, false) }
-        .Replace => s.send_page(true, false)
-        .Fresh => s.send_page(false, true)
+        .Yes => { if std.time.wall_ns() / 1_000_000 < s.desk.asked + 600 { return }; s.desk.publish = true
+            if s.synced() || s.join() { if s.synced() { s.desk.step = .Sending; s.desk.note = "" }; s.sync.publish = true; s.sync.try_at = 0 } else { s.send_page(false, false) }
+        }
+        .Replace => { if s.sync.waiting.is_some() { s.put_ours(); s.desk.step = .Ready } else { s.send_page(true, false) } }
+        .Theirs => s.take_theirs(mut cmds)
+        .Fresh => { if s.sync.old { s.send_page(false, true) } else { s.sync.waiting = .None; s.sent = Sent {}; s.make_doc() } }
         .See => s.open_address(s.sent.url.clone())
         .Read => s.open_address(s.sent.article.clone())
-        .Rights => s.open_address("$SUB_APP/${s.desk.place}")
+        .Rights => s.open_address("${app_of(s.desk.server)}/${s.desk.place}")
+        .Visit => s.open_address(app_of(s.desk.server))
         .Leave => { if !s.desk.busy() { s.jobs.push(.Desk { want: .Leave }) } }
     }
     if s.desk.busy() { cmds.send(.Listen) }
@@ -94,8 +114,19 @@ pub fn State.on_press(mut s: State, press: Press, mut cmds: ui.Cmds<Msg>) needs 
     if s.desk.open { cmds.focus(desk_id()) }
 }
 
+/// Lets the page keep up with a document from now on. Answers false when this Substance can't.
+priv fn State.join(mut s: State) -> bool needs { std.sys.Fs } {
+    if s.away() || s.sync.old || s.synced() { return false }
+    if s.desk.busy() { return true }
+    s.desk.step = .Sending
+    s.desk.note = ""
+    if s.sent.doc.is_empty() || s.sent.server != s.desk.server { s.make_doc() }
+    else { s.sync.next = .Some(.Fetch { file: s.pages[s.open].file.clone(), doc: s.sent.doc.clone() }) }
+    true
+}
+
 priv fn State.send_page(mut s: State, overwrite: bool, fresh: bool) needs { std.sys.Fs } {
-    if s.desk.busy() { return }
+    if s.desk.busy() || s.away() { return }
     s.save()
     if s.saved != s.ed.rev { s.desk.note = "This page couldn't be saved on this Mac, so it wasn't sent."; return }
     s.desk.step = .Sending
@@ -105,14 +136,20 @@ priv fn State.send_page(mut s: State, overwrite: bool, fresh: bool) needs { std.
 
 /// Does what needs the keychain, and hands the rest to the worker.
 pub fn State.do_want(mut s: State, want: Want, todo: std.sync.Channel<Errand>) needs { std.sys.Env, ui.desktop.CredentialHost } {
-    let server = substance_server()
-    let trial = server != SUBSTANCE
-    let login = if trial { s.desk.login.clone() } else { kept_login() }
+    let server = s.server()
+    let trial = is_trial(server)
+    let login = if trial { s.desk.login.clone() } else { kept_login(server) }
+    s.desk.server = server.clone()
     match want {
         .Look => { s.desk.connected = login.is_some() }
+        .List => {
+            s.desk.connected = login.is_some()
+            if login is .None { s.sync.docs_say = "Connect to Substance to see your documents here." }
+            else if s.sync.next.is_none() { s.sync.next = .Some(.List) }
+        }
         .Connect => { let _ = todo.send(.Connect { server: move server }) }
         .Leave => {
-            if trial { s.desk.login = .None } else { forget_login() }
+            if trial { s.desk.login = .None } else { forget_login(server) }
             s.desk.connected = false
             if move login is .Some(l) { let _ = todo.send(.Leave { login: move l }) }
         }
@@ -124,12 +161,24 @@ pub fn State.do_want(mut s: State, want: Want, todo: std.sync.Channel<Errand>) n
     }
 }
 
+/// Hands the chore that waits to the worker.
+pub fn State.do_chores(mut s: State, todo: std.sync.Channel<Errand>) needs { std.sys.Env, ui.desktop.CredentialHost } {
+    if s.sync.busy || s.sync.next.is_none() { return }
+    // One thing at a time: a sign-in that is renewed twice at once ends.
+    if s.desk.step is .Sending && s.sync.next is .Some(c) && c is .List { return }
+    let server = s.server()
+    let login = if is_trial(server) { s.desk.login.clone() } else { kept_login(server) }
+    let next = std.mem.replace(mut s.sync.next, .None)
+    let .Some(l) = move login else { s.desk.connected = false; return }
+    if move next is .Some(c) { s.sync.busy = true; let _ = todo.send(.Do { login: move l, chore: move c }) }
+}
+
 /// Takes in one piece of news about Substance.
-pub fn State.take_word(mut s: State, move w: Word, mut cmds: ui.Cmds<Msg>) needs { ui.desktop.CredentialHost, std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn State.take_word(mut s: State, move w: Word, mut cmds: ui.Cmds<Msg>) needs { ui.desktop.CredentialHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     match move w {
         .Browse { url } => {
             s.desk.url = move url
-            if substance_server() == SUBSTANCE { s.open_address(s.desk.url.clone()) }
+            if !is_trial(s.server()) { s.open_address(s.desk.url.clone()) }
             else {
                 // In a test, curl is the browser.
                 let cmd = std.sys.command("/usr/bin/curl")
@@ -138,17 +187,29 @@ pub fn State.take_word(mut s: State, move w: Word, mut cmds: ui.Cmds<Msg>) needs
             }
         }
         .Login { login } => {
-            if substance_server() != SUBSTANCE { s.desk.login = .Some(move login) }
+            if is_trial(login.server) { s.desk.login = .Some(move login) }
             else if !keep_login(login) { s.desk.note = "The keychain didn't take the sign-in, so you'll have to connect again next time." }
         }
         .Connected => {
             s.desk.connected = true
             s.desk.step = .Ready
             s.desk.url = ""
+            s.shelf.at = 0
+            s.shelf.stuck = Set.new()
+            if s.sync.then_pick { s.sync.then_pick = false; s.desk.open = false; s.open_docs(mut cmds) }
         }
         .Stopped => { if s.desk.step is .Connecting { s.desk.step = .Ready } }
-        .Failed { why } => { s.desk.step = .Ready; s.desk.note = move why }
+        .Failed { why } => {
+            s.desk.step = .Ready
+            if s.sync.busy { s.sync.busy = false; s.sync.publish = false; s.sync.try_at = std.time.wall_ns() / 1_000_000 + 60_000; s.sync.say = "Couldn't save to Substance"; s.sync.docs_say = why.clone(); if s.sync.base is .Some(b) && b.doc.is_empty() { s.sync.base = .None } }
+            s.desk.note = move why
+        }
         .SignedOut => {
+            s.sync.busy = false
+            s.sync.publish = false
+            s.sync.say = "Saved on this Mac"
+            s.sync.docs_say = "Your sign-in to Substance has ended."
+            if s.sync.base is .Some(b) && b.doc.is_empty() { s.sync.base = .None }
             s.desk.step = .Ready
             s.desk.connected = false
             s.desk.note = "Your sign-in to Substance has ended. Connect again to go on."
@@ -161,6 +222,7 @@ pub fn State.take_word(mut s: State, move w: Word, mut cmds: ui.Cmds<Msg>) needs
             s.desk.note = move note
             s.record(file, sent)
         }
+        .Note { notice } => s.take_notice(move notice, mut cmds)
     }
     let _ = cmds
 }

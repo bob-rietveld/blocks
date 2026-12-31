@@ -3,10 +3,8 @@
 /// `desk.blood` is the side of the window.
 namespace blocks
 
-const SUBSTANCE: str = "https://api.substance.page"
 const SCOPES: str = "documents:read documents:write publish"
 const SUB_CHAIN: str = "Blocks: Substance sign-in"
-const SUB_ACCOUNT: str = "substance"
 /// How long the browser may take, in ms.
 const PATIENCE: i64 = 600_000
 
@@ -39,6 +37,8 @@ pub enum Errand {
     Connect { server: str }
     Send { login: Login, parcel: Parcel }
     Leave { login: Login }
+    /// Work about the documents themselves; see `sync.blood`.
+    Do { login: Login, chore: Chore }
 }
 
 pub enum Word {
@@ -56,6 +56,7 @@ pub enum Word {
     Gone
     MayNotPublish { why: str, place: str }
     Sent { file: str, sent: Sent, note: str }
+    Note { notice: Notice }
 }
 
 pub enum Trouble { Stopped, SignedOut, Said { why: str } }
@@ -433,6 +434,11 @@ priv fn run_errand(e: Errand, news: std.sync.Channel<Word>, stop: std.sync.Chann
                 let _ = post_form(login.revoke_url, [("token", if login.refresh.is_empty() { login.access.clone() } else { login.refresh.clone() }), ("client_id", login.client.clone())])
                 .Stopped
             }
+            .Do { login, chore } => {
+                let own = login.clone()
+                let n = do_chore(mut own, chore, news)?
+                .Note { notice: move n }
+            }
         }
     } catch {
         Trouble.Stopped => .Stopped
@@ -467,24 +473,18 @@ pub fn with_substance(body: |std.sync.Channel<Errand>, std.sync.Channel<Word>, s
     std.sync.Channel.release(move stop)
 }
 
-/// The address of the service. A test gives its own in `BLOCKS_SUBSTANCE_URL`.
-pub fn substance_server() -> str needs { std.sys.Env } {
-    let other = std.os.env("BLOCKS_SUBSTANCE_URL") catch { _ => "" }
-    if other.starts_with("http://127.0.0.1:") { other } else { SUBSTANCE.clone() }
-}
-
-/// The sign-in in the keychain.
-pub fn kept_login() -> Option<Login> needs { ui.desktop.CredentialHost } {
-    let raw = ui.desktop.CredentialHost.get(SUB_CHAIN, SUB_ACCOUNT) catch { _ => return .None }
+/// The sign-in to `server` in the keychain.
+pub fn kept_login(server: str) -> Option<Login> needs { ui.desktop.CredentialHost } {
+    let raw = ui.desktop.CredentialHost.get(SUB_CHAIN, account_of(server)) catch { _ => return .None }
     let text = std.text.from_utf8(raw) catch { _ => return .None }
     let login: Login = std.json.decode<Login>(text) catch { _ => return .None }
-    if login.server == SUBSTANCE { .Some(move login) } else { .None }
+    if login.server == server { .Some(move login) } else { .None }
 }
 
 pub fn keep_login(login: Login) -> bool needs { ui.desktop.CredentialHost } {
     let ok = true
-    ui.desktop.CredentialHost.set(SUB_CHAIN, SUB_ACCOUNT, std.json.encode(login)) catch { _ => { ok = false } }
+    ui.desktop.CredentialHost.set(SUB_CHAIN, account_of(login.server), std.json.encode(login)) catch { _ => { ok = false } }
     ok
 }
 
-pub fn forget_login() needs { ui.desktop.CredentialHost } { ui.desktop.CredentialHost.delete(SUB_CHAIN, SUB_ACCOUNT) catch { _ => {} } }
+pub fn forget_login(server: str) needs { ui.desktop.CredentialHost } { ui.desktop.CredentialHost.delete(SUB_CHAIN, account_of(server)) catch { _ => {} } }

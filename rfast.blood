@@ -1,0 +1,295 @@
+/// What makes R start at once. This goes in front of webR's own worker, and can write down everything
+/// R has in its memory once the packages are loaded, and put it back in a later session: that takes a
+/// fifth of a second, where loading tidyverse takes six.
+///
+/// It leans on R starting the same way every time. Until R has started, the clock stands still and
+/// random numbers come from a fixed row, so its memory is the same to the byte. `base` adds that memory
+/// up; only when the sum is the one of the saved session does `back` go on. The saved memory then
+/// replaces R's own, and the compiled parts of packages, which live outside it, are loaded again at the
+/// addresses they had. Files of packages are read from the saved file when R first opens them.
+///
+/// `data` puts a data file of this Mac where R code can open it. What R reads of it comes over in pieces when
+/// it is read, so a large file is never in memory as a whole.
+///
+/// The page reaches this by reading files that aren't there: `/@NAME?JSON`.
+namespace blocks
+
+pub const R_FAST: str = r##"(() => {
+const LIB = '/usr/lib/R/library';
+const real = { now: Date.now, tick: performance.now, fill: crypto.getRandomValues, random: Math.random, uuid: crypto.randomUUID, Date };
+let seed = 1, still = true;
+const draw = () => { seed = (Math.imul(seed, 1103515245) + 12345) >>> 0; return seed >>> 8 & 0xffff; };
+Date.now = () => 1.7e12;
+performance.now = () => 1000;
+globalThis.Date = new Proxy(real.Date, { construct: (t, a) => (a.length || !still ? new t(...a) : new t(1.7e12)) });
+crypto.getRandomValues = (v) => {
+  const b = new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+  for (let i = 0; i < b.length; i++) b[i] = draw();
+  return v;
+};
+Math.random = () => draw() / 65536;
+crypto.randomUUID = () => {
+  let h = '';
+  while (h.length < 32) h += (draw() & 15).toString(16);
+  return h.replace(/^(.{8})(.{4})(.{4})(.{4})/, '$1-$2-$3-$4-');
+};
+/** Gives the clock and chance back. Nothing of a session may run before this. */
+function wake() {
+  still = false;
+  Date.now = real.now;
+  performance.now = real.tick;
+  crypto.getRandomValues = real.fill;
+  Math.random = real.random;
+  crypto.randomUUID = real.uuid;
+  globalThis.Date = real.Date;
+}
+
+const WORDS = 1024, BYTES = 4096;
+/** A sum for each 4 KB of R's memory. */
+function sums() {
+  const h = new Uint32Array(HEAPU8.buffer), out = new Int32Array(h.length / WORDS);
+  for (let p = 0; p < out.length; p++) {
+    let x = 0;
+    for (let i = p * WORDS, end = i + WORDS; i < end; i++) x = (Math.imul(x, 31) + h[i]) | 0;
+    out[p] = x;
+  }
+  return out;
+}
+function walk(at, out, skip) {
+  for (const n of FS.readdir(at)) {
+    const p = (at === '/' ? '' : at) + '/' + n;
+    if (n === '.' || n === '..' || skip(p)) continue;
+    const { mode } = FS.lookupPath(p, { follow: false }).node;
+    if (FS.isDir(mode)) { out.set(p, true); walk(p, out, skip); } else if (FS.isFile(mode)) out.set(p, false);
+  }
+  return out;
+}
+const outside = (p) => p === '/dev' || p === '/proc' || p === LIB;
+const streams = () => FS.streams.filter(Boolean).length;
+const now = () => ({ size: HEAPU8.length, stack: stackSave(), table: wasmTable.length, streams: streams() });
+
+let first = null, files = null, own = null, log = null, depth = 0, forced = null;
+const given = {};
+addEventListener('message', (e) => { if (e.data?.blocks) Object.assign(given, e.data); });
+
+/** Writes down in which order parts of packages are loaded, and where they end up. */
+function follow() {
+  const load = globalThis.loadDynamicLibrary, add = globalThis.addFunction, room = globalThis.getMemory;
+  log = [];
+  globalThis.loadDynamicLibrary = function (name, flags = { global: true, nodelete: true }, scope, handle) {
+    if (depth) return load(name, flags, scope, handle);
+    const e = { op: 'lib', name, flags: { ...flags }, scope: scope === null ? 0 : scope === undefined ? 1 : 2, handle, at: [] };
+    log.push(e);
+    depth++;
+    forced = { rec: e };
+    try { return load(name, flags, scope, handle); } finally { depth--; forced = null; }
+  };
+  globalThis.getMemory = (n) => {
+    if (forced?.give) return forced.give.shift();
+    const r = room(n);
+    forced?.rec?.at.push(r);
+    return r;
+  };
+  globalThis.addFunction = (f, sig) => {
+    const known = getFunctionAddress(f);
+    if (depth || known) return add(f, sig);
+    const at = add(f, sig);
+    for (const lib of Object.values(LDSO.loadedLibsByHandle)) {
+      for (const k in lib.exports) if (lib.exports[k] === f) { log.push({ op: 'fn', lib: lib.name, sym: k, sig, at }); return at; }
+    }
+    log.push({ op: 'unknown' });
+    return at;
+  };
+}
+
+/** A part of the saved file. */
+function part(from, size) {
+  const x = new XMLHttpRequest();
+  x.open('GET', `${given.home}saved/data?${from}-${size}`, false);
+  x.responseType = 'arraybuffer';
+  x.send();
+  if (x.status !== 200 || x.response.byteLength !== size) throw new Error('The saved session could not be read.');
+  return new Uint8Array(x.response);
+}
+
+const PIECE = 1 << 20;
+/** The newest pieces of data files, a few at a time. */
+const pieces = new Map();
+function piece(url, n, size) {
+  const key = `${url} ${n}`;
+  let b = pieces.get(key);
+  if (b) pieces.delete(key);
+  else {
+    const from = n * PIECE, much = Math.min(PIECE, size - from), x = new XMLHttpRequest();
+    x.open('GET', `${url}?${from}-${much}`, false);
+    x.responseType = 'arraybuffer';
+    x.send();
+    // 29 is Emscripten's number for a device that fails.
+    if (x.status !== 200 || x.response.byteLength !== much) throw new FS.ErrnoError(29);
+    b = new Uint8Array(x.response);
+    if (pieces.size >= 24) pieces.delete(pieces.keys().next().value);
+  }
+  pieces.set(key, b);
+  return b;
+}
+
+const hooks = {
+  /** Puts a data file at a path. It can only be read. */
+  data({ path, url, size }) {
+    const i = path.lastIndexOf('/');
+    FS.mkdirTree(path.slice(0, i));
+    const node = MEMFS.createNode(FS.lookupPath(path.slice(0, i)).node, path.slice(i + 1), 33060, 0);
+    node.usedBytes = size;
+    const read = (stream, to, offset, length, position) => {
+      const much = Math.max(0, Math.min(length, size - position));
+      for (let done = 0; done < much;) {
+        const at = position + done, n = Math.floor(at / PIECE), b = piece(url, n, size);
+        const some = b.subarray(at - n * PIECE, at - n * PIECE + much - done);
+        to.set(some, offset + done);
+        done += some.length;
+      }
+      return much;
+    };
+    const no = () => { throw new FS.ErrnoError(69); };
+    node.stream_ops = {
+      ...MEMFS.stream_ops, read, write: no, allocate: no,
+      mmap(stream, length, position) {
+        const ptr = mmapAlloc(length);
+        if (!ptr) throw new FS.ErrnoError(48);
+        read(stream, HEAP8, ptr, length, position);
+        return { ptr, allocated: true };
+      },
+      msync: () => 0,
+    };
+    return true;
+  },
+  /** R has just started. Says what its memory adds up to. */
+  base(save) {
+    wake();
+    first = sums();
+    let sum = 0;
+    for (const v of first) sum = (Math.imul(sum, 31) + v) | 0;
+    own = new Set(FS.readdir(LIB).map((n) => LIB + '/' + n));
+    if (save) { files = walk('/', new Map(), outside); follow(); }
+    return { sum, ...now() };
+  },
+  /** Hands over all files of installed packages, one after another, without what is only for a browser. */
+  library() {
+    const at = [], parts = [];
+    let size = 0;
+    const skip = (p) => own.has(p) || /^\/usr\/lib\/R\/library\/[^/]+\/(?:doc|html|demo|tests)$/.test(p);
+    for (const [p, dir] of walk(LIB, new Map(), skip)) {
+      if (dir) { at.push([p]); continue; }
+      const b = FS.readFile(p);
+      at.push([p, size, b.length]);
+      parts.push(b);
+      size += b.length;
+    }
+    const data = new Uint8Array(size);
+    let o = 0;
+    for (const b of parts) { data.set(b, o); o += b.length; }
+    postMessage({ blocks: 'library', at, data: data.buffer }, [data.buffer]);
+    return size;
+  },
+  /** Puts the saved packages in place. A file is only read when R opens it. */
+  mount() {
+    for (const [p, from, size] of given.at) {
+      const i = p.lastIndexOf('/'), dir = p.slice(0, i), name = p.slice(i + 1);
+      if (from === undefined) { FS.mkdir(p); continue; }
+      const node = MEMFS.createNode(FS.lookupPath(dir).node, name, 33188, 0);
+      let data = null;
+      Object.defineProperty(node, 'contents', {
+        configurable: true, enumerable: true,
+        get: () => (data ??= size === 0 ? new Uint8Array(0) : given.library ? new Uint8Array(given.library, from, size) : part(from, size)),
+        set: (v) => { data = v; },
+      });
+      node.usedBytes = size;
+    }
+    return true;
+  },
+  /** Hands over what changed in R's memory since `base`, and the way back to it. */
+  snap() {
+    const last = sums(), runs = [];
+    let pages = 0;
+    for (let p = 0; p < last.length; p++) {
+      if (last[p] === (first[p] ?? 0)) continue;
+      const run = runs[runs.length - 1];
+      if (run && run[0] + run[1] === p) run[1]++; else runs.push([p, 1]);
+      pages++;
+    }
+    const fresh = [];
+    let much = 0;
+    for (const [p, dir] of walk('/', new Map(), outside)) {
+      if (files.has(p)) continue;
+      const b = dir ? null : FS.readFile(p);
+      much += b ? b.length : 0;
+      if (much > 2_000_000) throw new Error('Too many files were made.');
+      fresh.push(b ? [p, Array.from(b)] : [p]);
+    }
+    if (log.some((e) => e.op === 'unknown')) throw new Error('A package adds functions in a way that is not known.');
+    if (Object.keys(Module.webr.canvas).length) throw new Error('A plot is still open.');
+    const memory = new Uint8Array(pages * BYTES);
+    let o = 0;
+    for (const [p, n] of runs) { memory.set(HEAPU8.subarray(p * BYTES, (p + n) * BYTES), o); o += n * BYTES; }
+    postMessage({ blocks: 'memory', data: memory.buffer }, [memory.buffer]);
+    return { ...now(), log, runs, fresh, bytes: o };
+  },
+  /** Makes this R the saved one. When this fails, R is of no use any more. */
+  back() {
+    const m = given.snap;
+    const before = HEAPU8.slice();
+    if (HEAPU8.length < m.size && !growMemory(m.size)) throw new Error('There is not enough memory.');
+    follow();
+    for (const e of m.log) {
+      if (e.op === 'fn') {
+        if (addFunction(LDSO.loadedLibsByName[e.lib].exports[e.sym], e.sig) !== e.at) throw new Error(`${e.sym} moved.`);
+        continue;
+      }
+      FS.stat(e.name);
+      // Where a library's bytes would be, if they had been in memory.
+      if (e.handle) HEAPU32[e.handle + 28 >> 2] = 0;
+      forced = { give: e.at.slice() };
+      depth++;
+      try { loadDynamicLibrary(e.name, { ...e.flags }, e.scope === 0 ? null : e.scope === 1 ? undefined : {}, e.handle); } finally { depth--; forced = null; }
+    }
+    HEAPU8.set(before);
+    HEAPU8.fill(0, before.length);
+    // In small pieces, so that little is left lying about: nothing tidies up while R waits for work.
+    const STEP = 2048 * BYTES;
+    let piece = null, o = 0;
+    for (let [p, n] of m.runs) {
+      let to = p * BYTES, left = n * BYTES;
+      while (left) {
+        if (o % STEP === 0) piece = part(given.size + o, Math.min(STEP, m.bytes - o));
+        const size = Math.min(left, STEP - o % STEP);
+        HEAPU8.set(piece.subarray(o % STEP, o % STEP + size), to);
+        o += size; to += size; left -= size;
+      }
+    }
+    for (const [p, b] of m.fresh) { if (b) FS.writeFile(p, new Uint8Array(b)); else FS.mkdirTree(p); }
+    const t = now();
+    for (const k of ['size', 'stack', 'table', 'streams']) if (t[k] !== m[k]) throw new Error(`The ${k} came out differently.`);
+    given.snap = null;
+    return true;
+  },
+};
+
+// webR sets `Module` before it loads R, which is the moment to get in between.
+let kept;
+Object.defineProperty(globalThis, 'Module', {
+  configurable: true,
+  get: () => kept,
+  set(m) {
+    delete globalThis.Module;
+    globalThis.Module = kept = m;
+    m.preRun.push(() => {
+      const read = m.FS.readFile;
+      m.FS.readFile = (path, how) => {
+        const ask = typeof path === 'string' && /^\/@(\w+)\?(.*)$/s.exec(path);
+        return ask ? new TextEncoder().encode(JSON.stringify(hooks[ask[1]](JSON.parse(ask[2])))) : read(path, how);
+      };
+    });
+  },
+});
+})();
+"##

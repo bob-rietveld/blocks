@@ -1,0 +1,149 @@
+namespace blocks
+
+priv fn container(id: str, inner: str) -> str { "{\"type\":\"blockContainer\",\"attrs\":{\"id\":\"$id\"},\"content\":[$inner]}" }
+
+priv fn para(id: str, text: str) -> str {
+    container(id, "{\"type\":\"paragraph\",\"attrs\":{\"backgroundColor\":\"default\",\"textColor\":\"default\",\"textAlignment\":\"left\"}${if text.is_empty() { "" } else { ",\"content\":[{\"type\":\"text\",\"text\":\"$text\"}]" }}}")
+}
+
+priv fn kept(id: str, text: str) -> Kept { Kept { id: id.clone(), print: "p-$text", block: para(id, text) } }
+
+priv fn base_of(version: u64, blocks: Vec<Kept>) -> Base { Base { doc: "d1", title: "Doc", version, blocks: blocks.clone() } }
+
+priv fn texts(blocks: [Block]) -> str {
+    let out = ""
+    for i in 1..blocks.len { if i > 1 { out.push("|") }; if blocks[i].clash != 0 { out.push("${blocks[i].clash}:") }; out.push(blocks[i].text) }
+    out
+}
+
+/// Every kind of block and of thing in the text comes back out as it went in.
+test "blocks of Substance come back the same" {
+    let same: Vec<str> = [
+        para("a", "Hello"),
+        para("b", ""),
+        "{\"type\":\"blockContainer\",\"attrs\":{\"id\":\"c\"},\"content\":[{\"type\":\"heading\",\"attrs\":{\"backgroundColor\":\"red\",\"textColor\":\"blue\",\"textAlignment\":\"center\",\"level\":5,\"isToggleable\":true},\"content\":[{\"type\":\"text\",\"marks\":[{\"type\":\"bold\"},{\"type\":\"textColor\",\"attrs\":{\"stringValue\":\"red\"}}],\"text\":\"Wide\"},{\"type\":\"text\",\"text\":\" title\"}]}]}",
+        "{\"type\":\"blockContainer\",\"attrs\":{\"id\":\"d\"},\"content\":[{\"type\":\"bulletListItem\",\"attrs\":{\"backgroundColor\":\"default\",\"textColor\":\"default\",\"textAlignment\":\"left\"},\"content\":[{\"type\":\"text\",\"text\":\"One\"}]},{\"type\":\"blockGroup\",\"content\":[${para("e", "under")},${para("f", "too")}]}]}",
+        container("g", "{\"type\":\"paragraph\",\"attrs\":{\"backgroundColor\":\"default\",\"textColor\":\"default\",\"textAlignment\":\"left\"},\"content\":[{\"type\":\"text\",\"text\":\"See \"},{\"type\":\"math\",\"content\":[{\"type\":\"text\",\"text\":\"x^2\"}]},{\"type\":\"text\",\"text\":\" and \"},{\"type\":\"crossref\",\"attrs\":{\"label\":\"fig-a\",\"numberOnly\":false}},{\"type\":\"text\",\"marks\":[{\"type\":\"link\",\"attrs\":{\"href\":\"#there\"}}],\"text\":\"there\"}]}"),
+        container("h", "{\"type\":\"rcode\",\"attrs\":{\"output\":\"\",\"images\":\"[\\\"s1\\\"]\",\"charts\":\"\",\"plotStyle\":\"\",\"status\":\"done\",\"ranAt\":\"2026-01-01\",\"sentFor\":\"zz\",\"folded\":false,\"cue\":\"\"},\"content\":[{\"type\":\"text\",\"text\":\"plot(1)\"}]}"),
+        container("i", "{\"type\":\"mathBlock\",\"content\":[{\"type\":\"text\",\"text\":\"a=b\"}]}"),
+        container("j", "{\"type\":\"control\",\"attrs\":{\"name\":\"n\",\"label\":\"N\",\"kind\":\"slider\",\"min\":0,\"max\":10,\"step\":1,\"options\":\"\",\"value\":\"4\",\"sentFor\":\"\"}}"),
+        "{\"type\":\"blockContainer\",\"attrs\":{\"id\":\"k\"},\"content\":[{\"type\":\"part\",\"attrs\":{\"kind\":\"note\",\"url\":\"\",\"alt\":\"\",\"look\":\"good\",\"height\":480,\"title\":\"Hey\",\"fold\":\"open\"},\"content\":[{\"type\":\"text\",\"text\":\"Note\"}]},{\"type\":\"blockGroup\",\"content\":[${para("l", "in it")}]}]}",
+        "{\"type\":\"columnList\",\"attrs\":{\"id\":\"m\"},\"content\":[{\"type\":\"column\",\"attrs\":{\"id\":\"n\",\"width\":1.5},\"content\":[${para("o", "left")}]},{\"type\":\"column\",\"attrs\":{\"id\":\"p\",\"width\":0.5},\"content\":[${para("q", "right")},${para("r", "more")}]}]}",
+        container("s", "{\"type\":\"somethingNew\",\"attrs\":{\"a\":[1,2,{\"b\":null}]},\"content\":[{\"type\":\"text\",\"text\":\"kept\"}]}"),
+        container("t", "{\"type\":\"image\",\"attrs\":{\"textAlignment\":\"left\",\"backgroundColor\":\"default\",\"name\":\"a.png\",\"url\":\"https://x.test/a.png#st1\",\"caption\":\"Cap\",\"previewWidth\":320}}"),
+        container("u", "{\"type\":\"caption\",\"attrs\":{\"label\":\"fig-a\"},\"content\":[{\"type\":\"text\",\"text\":\"A plot\"}]}"),
+        container("v", "{\"type\":\"references\",\"attrs\":{\"bibtex\":\"@book{a, title={T}}\",\"all\":false}}"),
+        container("w", "{\"type\":\"mermaid\",\"attrs\":{\"folded\":false},\"content\":[{\"type\":\"text\",\"text\":\"graph TD\"}]}"),
+        container("x", "{\"type\":\"divider\"}"),
+        container("y", "{\"type\":\"app\",\"attrs\":{\"code\":\"library(shiny)\",\"height\":500}}"),
+        container("z", "{\"type\":\"table\",\"attrs\":{\"textColor\":\"default\"},\"content\":[{\"type\":\"tableRow\",\"content\":[{\"type\":\"tableHeader\",\"attrs\":{\"colspan\":1,\"rowspan\":1,\"colwidth\":[120],\"backgroundColor\":\"default\",\"textColor\":\"default\",\"textAlignment\":\"left\"},\"content\":[{\"type\":\"tableParagraph\",\"content\":[{\"type\":\"text\",\"text\":\"A\"}]}]},{\"type\":\"tableHeader\",\"attrs\":{\"colspan\":1,\"rowspan\":1,\"colwidth\":null,\"backgroundColor\":\"default\",\"textColor\":\"default\",\"textAlignment\":\"left\"},\"content\":[{\"type\":\"tableParagraph\"}]}]}]}"),
+    ]
+    for one in same {
+        let blocks: Vec<Block> = [Block.new(.Title, "T")]
+        let got = read_top(one) ?? []
+        assert !got.is_empty()
+        for b in got { blocks.push(b.clone()) }
+        let e = Editor.new(move blocks)
+        let all = tops(e.blocks)
+        assert all.len() == 1
+        if all[0].json != one { let _ = dbg(all[0].json.clone()) }
+        assert all[0].json == one
+        assert settled_json(one) == all[0].json
+    }
+}
+
+/// A page saved on this Mac and opened again is still the same document.
+test "the page on disk keeps what Substance needs" {
+    let base = base_of(1, [kept("a", "One"), Kept { id: "k", print: "p", block: "{\"type\":\"blockContainer\",\"attrs\":{\"id\":\"k\"},\"content\":[{\"type\":\"part\",\"attrs\":{\"kind\":\"tab\",\"url\":\"\",\"alt\":\"\",\"look\":\"new\",\"height\":480,\"title\":\"\",\"fold\":\"\"},\"content\":[{\"type\":\"text\",\"text\":\"Tab\"}]},{\"type\":\"blockGroup\",\"content\":[${para("l", "in it")}]}]}" }])
+    let e = Editor.new(page_of(base))
+    assert changes_of(base, e.blocks).is_empty()
+    let back = load_all(save_page(e.blocks, Sent {})) ?? { ([], Sent {}) }
+    let again = Editor.new(back.0.clone())
+    assert changes_of(base, again.blocks).is_empty()
+}
+
+test "only what changed is sent" {
+    let base = base_of(3, [kept("a", "One"), kept("b", "Two"), kept("c", "Three"), kept("d", "Four")])
+    let e = Editor.new(page_of(base))
+    e.seed = "n"
+    assert changes_of(base, e.blocks).list.is_empty()
+    e.go(Pos { block: 2, at: 3 }, false)
+    e.type_text("!")
+    let one = changes_of(base, e.blocks)
+    assert one.list.len() == 1 && one.list[0].contains("\"do\":\"replace\",\"id\":\"b\",\"print\":\"p-Two\"") && one.list[0].contains("Two!")
+    e.enter()
+    e.type_text("new")
+    let two = changes_of(base, e.blocks)
+    assert two.list.len() == 2 && two.list[1].contains("\"do\":\"insert\",\"after\":[\"b\",\"a\"]")
+    let _ = e.blocks.remove(1)?
+    let three = changes_of(base, e.blocks)
+    assert three.list[0] == "{\"do\":\"remove\",\"id\":\"a\",\"print\":\"p-One\"}"
+}
+
+test "a block that moved is taken out and put back" {
+    let base = base_of(3, [kept("a", "One"), kept("b", "Two"), kept("c", "Three")])
+    let blocks = page_of(base)
+    let a = blocks.remove(1)?
+    blocks.push(move a)
+    let c = changes_of(base, blocks)
+    assert c.list.len() == 2
+    assert c.list[0].contains("\"do\":\"remove\",\"id\":\"a\"")
+    assert c.list[1].contains("\"after\":[\"c\",\"b\"]")
+}
+
+test "changes on both sides come together" {
+    let old = base_of(1, [kept("a", "One"), kept("b", "Two"), kept("c", "Three"), kept("d", "Four")])
+    let mine = page_of(old)
+    mine[1].text = "One mine"
+    mine[1].marks = Vec.filled(8, 0)
+    // Another block, one deleted, one new, and one that both changed.
+    let there = base_of(2, [kept("a", "One"), kept("b", "Two there"), kept("x", "New"), kept("d", "Four")])
+    assert texts(merged(mine, old, there)) == "One mine|Two there|New|Four"
+    let both = base_of(2, [kept("a", "One there"), kept("b", "Two"), kept("c", "Three"), kept("d", "Four")])
+    let torn = merged(mine, old, both)
+    assert texts(torn) == "1:One mine|2:One there|Two|Three|Four"
+    // Nothing of the block goes to Substance until somebody chose.
+    assert changes_of(both, torn).is_empty()
+    let gone = base_of(2, [kept("b", "Two"), kept("c", "Three"), kept("d", "Four")])
+    assert texts(merged(mine, old, gone)) == "3:One mine|Two|Three|Four"
+    // Deleted here and changed there: it comes back.
+    let less = page_of(old)
+    let _ = less.remove(2)?
+    assert texts(merged(less, old, base_of(2, [kept("a", "One"), kept("b", "Two there"), kept("c", "Three"), kept("d", "Four")]))) == "One|Two there|Three|Four"
+    assert texts(merged(less, old, base_of(2, [kept("a", "One!"), kept("b", "Two"), kept("c", "Three"), kept("d", "Four")]))) == "One!|Three|Four"
+    // Moved there.
+    assert texts(merged(page_of(old), old, base_of(2, [kept("d", "Four"), kept("a", "One"), kept("b", "Two"), kept("c", "Three")]))) == "Four|One|Two|Three"
+}
+
+test "numbers, citations and controls read as in Substance" {
+    let works = read_works("@article{wick, author = {Wickham, Hadley and Grolemund, Garrett}, title = {R for {Data}}, year = 2017, doi = {10.1/x}}\n@book{one, author=\"Ann Lee\", title=\"A Book\", year=\"1999\"}")
+    assert works.len() == 2
+    assert cite_text("[@wick, p. 3; @one]", works) == "(Wickham and Grolemund 2017, p. 3; Lee 1999)"
+    assert cite_text("@one", works) == "Lee (1999)"
+    let c = Block.new(.Control, "")
+    c.attrs = "{\"name\":\"n\",\"label\":\"\",\"kind\":\"slider\",\"min\":0,\"max\":1,\"step\":0.1,\"options\":\"\",\"value\":\"0.3\",\"sentFor\":\"\"}"
+    assert c.control_code() == "n <- 0.3"
+    c.attrs = "{\"name\":\"kind\",\"kind\":\"choice\",\"options\":\"a, b\",\"value\":\"b\"}"
+    assert c.control_code() == "kind <- \"b\""
+    let r = Block.new(.R, "#| label: fig-x\nplot(kind)")
+    let page: Vec<Block> = [Block.new(.Title, "T"), c.clone(), r.clone(), Block.new(.R, "other <- 2")]
+    assert with_controls(page, r.text) == "#| label: fig-x\nkind <- \"b\"\nplot(kind)"
+    assert depending(page, "kind") == [2]
+}
+
+test "typing makes equations and values" {
+    let e = Editor.new([Block.new(.Title, "T"), Block {}])
+    e.go(Pos { block: 1, at: 0 }, false)
+    let typed = "Take $$x^2$$ or `r 1+1` for $$5 and $$6"
+    for i in 0..typed.len() { e.type_text(typed[i..(i + 1)]) }
+    let b = e.blocks[1]
+    assert b.extras.len() == 2
+    assert thing_of(b.extras[0]).kind == "math" && thing_of(b.extras[0]).text == "x^2"
+    assert thing_of(b.extras[1]).kind == "rvalue" && thing_of(b.extras[1]).text == "1+1"
+    assert b.text.ends_with(" for $$5 and $$6")
+}
+
+test "a block that both sides changed isn't taken as saved" {
+    let r = read_receipt("{\"id\":\"d\",\"url\":\"u\",\"title\":\"T\",\"from\":3,\"version\":4,\"saved\":[{\"id\":\"a\",\"print\":\"1\",\"block\":\"{}\"},{\"id\":\"b\",\"print\":\"2\",\"block\":\"{}\"}],\"conflicts\":[{\"id\":\"b\",\"now\":null}]}") ?? Receipt { doc: "", url: "", title: "", from: 0, version: 0, saved: [], conflicts: 0 }
+    assert r.conflicts == 1 && r.saved.len() == 1 && r.saved[0].id == "a"
+}
