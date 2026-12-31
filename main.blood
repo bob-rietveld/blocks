@@ -36,7 +36,7 @@ priv fn turn(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, calls: std.syn
             .Ask { run, text, deep } => {
                 if access() is .Some(found) {
                     let (url, key) = found
-                    let _ = calls.send(Call { run, text: text.clone(), url: url.clone(), key: key.clone(), deep })
+                    let _ = calls.send(Call { run, text: text.clone(), url: url.clone(), key: key.clone(), skills: load_skills(resources(), WRITER_SKILLS), deep })
                 } else { s.hear(.NeedKey { run, why: "" }, mut cmds) }
             }
             .Peek => { if s.next_peek(true) is .Some(p) { let _ = peeks.send(Peek { title: p.title.clone(), article: p.article.clone(), front: true }) } }

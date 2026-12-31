@@ -67,7 +67,7 @@ pub enum Job {
 }
 
 /// A question on its way to the worker, with where to send it.
-pub struct Call { pub run: u64, pub text: str, pub url: str, pub key: str, pub deep: bool = false }
+pub struct Call { pub run: u64, pub text: str, pub url: str, pub key: str, pub skills: str, pub deep: bool = false }
 
 pub enum News {
     Part { run: u64, text: str }
@@ -79,8 +79,8 @@ pub enum News {
 }
 
 /// The rules are the same every time, so Claude keeps them for a while and they cost little.
-pub fn body_of(text: str, deep: bool = false) -> str {
-    "{\"model\":\"$MODEL\",\"max_tokens\":32000,\"stream\":true,\"fallbacks\":\"default\",\"output_config\":{\"effort\":\"${if deep { "medium" } else { "low" }}\"},\"system\":[{\"type\":\"text\",\"text\":${std.json.encode(writer_rules())},$KEEP}],\"messages\":[{\"role\":\"user\",\"content\":${std.json.encode(text)}}]}"
+pub fn body_of(text: str, skills: str, deep: bool = false) -> str {
+    "{\"model\":\"$MODEL\",\"max_tokens\":32000,\"stream\":true,\"fallbacks\":\"default\",\"output_config\":{\"effort\":\"${if deep { "medium" } else { "low" }}\"},\"system\":[{\"type\":\"text\",\"text\":${std.json.encode(writer_rules(skills))},$KEEP}],\"messages\":[{\"role\":\"user\",\"content\":${std.json.encode(text)}}]}"
 }
 
 /// Quotes a value for curl's settings.
@@ -191,7 +191,7 @@ priv fn ask(call: Call, news: std.sync.Channel<News>, stop: std.sync.Channel<u64
     let lost: News = .Failed { run, why: "Couldn't start the connection to Claude." }
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { _ => return lost }
     let sent = true
-    child.write_all(curl_config(call.url, call.key, body_of(call.text, call.deep))) catch { _ => { sent = false } }
+    child.write_all(curl_config(call.url, call.key, body_of(call.text, call.skills, call.deep))) catch { _ => { sent = false } }
     child.close_stdin()
     if !sent { child.abort(); return lost }
     let r = Reply {}

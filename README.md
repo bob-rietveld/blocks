@@ -103,6 +103,8 @@ The question mark at the top right, or Cmd+/, opens a chat that answers question
 - It only opens files that you name in your question or choose in a window.
 - It never sends or publishes: you press that button.
 
+Help and Cmd+J have skills of their own, in [resources/skills](resources/skills): how to write R that runs here, charts, tables, articles and dashboards, and for Help how to do whole jobs. They started from the skills of Substance, and say what works differently in the app.
+
 Questions go to Claude with your own key, together with the title of the open page, the names and columns of its data files, its references and its design. The text of a page goes along when the question needs it.
 
 ## Build it

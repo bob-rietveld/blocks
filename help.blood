@@ -316,7 +316,7 @@ priv fn State.ask_for_help(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys
 priv fn help_rules(from: str) -> str needs { std.sys.Fs } {
     let guide = std.sys.Fs.read_text("$from/help/SKILL.md") catch { _ => "" }
     let own = std.sys.Fs.read_text("$from/help/blocks.md") catch { _ => "" }
-    "$HELP_RULES\n\n# What goes on a page\n\n$FORMS\n\n$CRAFT\n\n<blocks>\n$own\n</blocks>\n\n<guide>\n$guide\n</guide>"
+    "$HELP_RULES\n\n# What goes on a page\n\n$FORMS\n\n# Skills\n\nHow to do the work well in this app. Follow those that a request needs.\n\n${load_skills(from, WRITER_SKILLS)}\n\n${load_skills(from, [HELP_SKILL.clone()])}\n\n<blocks>\n$own\n</blocks>\n\n<guide>\n$guide\n</guide>"
 }
 
 pub fn State.send_help(mut s: State, helps: std.sync.Channel<HelpCall>, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, ui.desktop.CredentialHost } {
