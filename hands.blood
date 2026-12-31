@@ -207,6 +207,16 @@ pub fn gave_words(blocks: [Block], ids: [str]) -> str {
         out.push("$more\n\n")
         if b.gave is .None { out.push("(This block gave no result.)\n\n") }
     }
+    let values: Vec<str> = []
+    for b in blocks {
+        for x in b.extras {
+            let t = thing_of(x)
+            if t.kind != "rvalue" || attr_in(t.attrs, "evaluated") != t.text { continue }
+            let line = if attr_in(t.attrs, "status") == "error" { "- `r ${t.text}` gave an error: ${attr_in(t.attrs, "error")}" } else { "- `r ${t.text}` is ${attr_in(t.attrs, "value")}" }
+            if values.len() < 60 && !values.contains(line) { values.push(move line) }
+        }
+    }
+    if !values.is_empty() { out.push("Values in the text:\n${std.text.join(values, "\n")}\n") }
     out
 }
 
@@ -284,15 +294,21 @@ priv fn State.wait_runs(mut s: State, id: str, said: str, ids: Vec<str>) -> Give
 /// Runs the new code among these blocks, and that above it that it may need.
 priv fn State.run_fresh(mut s: State, id: str, said: str, fresh: Vec<str>, mut cmds: ui.Cmds<Msg>) -> Given needs { std.sys.Clock } {
     let ran: Vec<str> = []
-    let any = false
     for i in 0..s.ed.blocks.len() {
         let b = s.ed.blocks[i]
         if !(b.kind is .R) || !is_among(fresh, b.id) { continue }
-        any = true
         if b.gave is .Some(g) && g.code == b.text { continue }
         ran.push(b.id.clone())
     }
-    if !any || ran.is_empty() { return yes(id, said) }
+    if ran.is_empty() {
+        // Values in new text are asked of R at once, when it is there.
+        let new: Vec<Block> = [b.clone() for b in s.ed.blocks if is_among(fresh, b.id)]
+        let asks = asked_values(new)
+        if asks.is_empty() || !s.r_there { return yes(id, said) }
+        s.ask_values(move asks)
+        s.hand_over()
+        return Given { id: id.clone(), said: said.clone(), wait: .Runs { file: s.pages[s.open].file.clone(), jobs: [], ids: [] }, since: std.time.wall_ns() / 1_000_000 }
+    }
     for i in 0..s.ed.blocks.len() { if is_among(ran, s.ed.blocks[i].id) { s.run_block(i, mut cmds) } }
     s.wait_runs(id, said, ran)
 }
@@ -729,12 +745,13 @@ pub fn State.came_back(s: State, g: Given, now: i64) -> Option<Given> needs { st
         .None => .Some(g.clone())
         .Runs { file, jobs, ids } => {
             let left = false
-            for r in s.runs { if jobs.contains(r.id) { left = true } }
+            for r in s.runs { if jobs.contains(r.id) || (r.file == file && !r.asks.is_empty()) { left = true } }
             if left && !late { return .None }
             let blocks = if s.is_open(file) { s.ed.blocks.clone() } else if read_page(s.dir, file) is .Some(p) { p.0.clone() } else { [] }
             let gave = gave_words(blocks, ids)
             if left { return .Some(yes(g.id, "${g.said} R is still busy. The first time it downloads itself and its packages, which can take minutes. What it gives shows on the page by itself. So far:\n\n$gave")) }
-            .Some(yes(g.id, "${g.said} This is what the R code gave:\n\n$gave"))
+            if gave.is_empty() { return .Some(yes(g.id, g.said)) }
+            .Some(yes(g.id, "${g.said} This is what R gave:\n\n$gave"))
         }
         .Files { file, keys } => {
             let left = false

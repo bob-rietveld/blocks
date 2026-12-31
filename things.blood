@@ -210,9 +210,10 @@ pub fn with_controls(blocks: [Block], code: str) -> str {
     "${code[0..at]}$set${code[at..code.len()]}"
 }
 
-/// R that answers the values of all `asked` at once, each after a \x02.
+/// R that answers the values of all `asked` at once, each after a \x02. It looks where the code of the page keeps
+/// its variables, which isn't the global environment: every page has its own.
 pub fn values_code(asked: [str]) -> str {
-    let out = ".blocks_value <- function(code) {\n  number <- function(v) {\n    digits <- getOption(\"digits\")\n    exact <- grepl(\"\\\\b(round|signif)\\\\s*\\\\(\", code) || is.integer(v) || !is.finite(v) || abs(v - round(v, 4)) <= 1e-9 * abs(v)\n    format(v, digits = if (exact || digits != 7) digits else 3)\n  }\n  show <- function(x) {\n    if (is.null(x)) return(\"\")\n    if (is.factor(x)) x <- as.character(x)\n    if (!is.atomic(x)) return(paste0(\"<\", paste(class(x), collapse = \"/\"), \">\"))\n    x <- if (is.numeric(x) && !is.object(x)) vapply(x, number, \"\") else trimws(format(x))\n    paste(x, collapse = \", \")\n  }\n  tryCatch(show(eval(parse(text = code), envir = globalenv())), error = function(e) paste0(\"\\001\", conditionMessage(e)))\n}\n"
+    let out = ".blocks_value <- function(code) {\n  page <- parent.env(environment())\n  number <- function(v) {\n    digits <- getOption(\"digits\")\n    exact <- grepl(\"\\\\b(round|signif)\\\\s*\\\\(\", code) || is.integer(v) || !is.finite(v) || abs(v - round(v, 4)) <= 1e-9 * abs(v)\n    format(v, digits = if (exact || digits != 7) digits else 3)\n  }\n  show <- function(x) {\n    if (is.null(x)) return(\"\")\n    if (is.factor(x)) x <- as.character(x)\n    if (!is.atomic(x)) return(paste0(\"<\", paste(class(x), collapse = \"/\"), \">\"))\n    x <- if (is.numeric(x) && !is.object(x)) vapply(x, number, \"\") else trimws(format(x))\n    paste(x, collapse = \", \")\n  }\n  tryCatch(show(eval(parse(text = code), envir = page)), error = function(e) paste0(\"\\001\", conditionMessage(e)))\n}\n"
     out.push("cat(paste0(\"\\002\", c(")
     for i in 0..asked.len { if i > 0 { out.push(", ") }; out.push(".blocks_value(${std.json.encode(asked[i])})") }
     out.push("), collapse = \"\"), \"\\n\")\nrm(.blocks_value)")
