@@ -91,7 +91,7 @@ test "results are kept with the page, and arrive on the page that asked" {
         let job = s.ed.blocks[1].job
         s.save()
         assert s.show(1)
-        s.take_r(.Done { id: job, text: "[1] 2", plots: [], failed: false, broken: false }, mut cmds)
+        s.take_r(.Done { id: job, text: "[1] 2", plots: [], faces: [], failed: false, broken: false }, mut cmds)
         assert s.runs.is_empty()
         for b in s.ed.blocks { assert b.gave is .None }
         assert s.show(0)
@@ -109,7 +109,7 @@ test "results are kept with the page, and arrive on the page that asked" {
         let late = s.ed.blocks[1].job
         s.stop_block(1)
         assert s.runs.is_empty() && s.asks.len() == 2 && s.ed.blocks[1].job == 0
-        s.take_r(.Done { id: late, text: "late", plots: [], failed: false, broken: false }, mut cmds)
+        s.take_r(.Done { id: late, text: "late", plots: [], faces: [], failed: false, broken: false }, mut cmds)
         assert s.ed.blocks[1].gave is .Some(g) && g.text == "[1] 2"
     }
 }
@@ -171,5 +171,61 @@ test "R is taken along from where it was kept before" {
         blocks.move_r(old, new)
         assert std.sys.Fs.read_text("$new/session")? == "s"
         assert std.sys.Fs.exists(old)?
+    }
+}
+
+const PLOT: str = "<?xml version='1.0' encoding='UTF-8' ?>\n<svg xmlns='http://www.w3.org/2000/svg' width='720.00pt' height='480.00pt' viewBox='0 0 720.00 480.00'><rect/></svg>"
+
+test "the size of a plot, at two pixels for each of its own" {
+    assert blocks.size_of(std.bytes.of_str(PLOT)) is .Some(p) && p.0 == 1440 && p.1 == 960
+    assert blocks.size_of(std.bytes.of_str("<svg viewBox=\"0,0,10,20.5\"/>")) is .Some(p) && p.0 == 20 && p.1 == 41
+    for bad in ["", "<", "<svg", "<svg>", "<svg viewBox=", "<svg viewBox=>", "<svg viewBox='0 0 1'>", "<svg viewBox='0 0 a b'>", "<svg viewBox='0 0 0 5'>", "<svg viewBox='0 0 -4 5'>", "<svg viewBox='0 0 9e30 5'>", "<svg viewBox='0 0 nan 5'>", "<p>é</p>"] {
+        assert blocks.size_of(std.bytes.of_str(bad)) is .None
+    }
+}
+
+test "a plot has a picture for the light and for the dark page" {
+    assert blocks.plot_face("plot-a.svg", false) == "plot-a.light.png"
+    assert blocks.plot_face("plot-a.svg", true) == "plot-a.dark.png"
+    assert blocks.plot_face("plot-a.png", true) == "plot-a.png"
+    assert blocks.r_news("{\"id\":3,\"state\":\"done\",\"plots\":[\"aGk=\",\"aGk=\"],\"faces\":[[\"aGk=\",\"aGk=\"],[]]}") is .Some(.Done { plots, faces, .. }) && plots.len() == 2 && faces.len() == 2 && faces[0].len() == 2 && faces[1].is_empty()
+}
+
+test "plots as SVG are kept with their pictures, and missing pictures are asked for once" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("blocks")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let s = blocks.State.start(td.join("pages")?, blocks.SUBSTANCE, 0)
+        let cmds: ui.Cmds<blocks.Msg> = ui.Cmds.new()
+        s.add_page()
+        s.ed.type_text("Page")
+        s.ed.enter()
+        s.ed.type_text("```")
+        s.ed.type_text("{r}")
+        s.ed.type_text("plot(1)")
+        s.run_block(1, mut cmds)
+        let job = s.ed.blocks[1].job
+        s.take_r(.Done { id: job, text: "", plots: [std.bytes.of_str(PLOT)], faces: [[std.bytes.of_str("light"), std.bytes.of_str("dark")]], failed: false, broken: false }, mut cmds)
+        let .Some(g) = s.ed.blocks[1].gave.clone() else { assert false
+            return }
+        assert g.plots.len() == 1 && g.plots[0].w == 1440 && g.plots[0].src.ends_with(".svg")
+        let src = g.plots[0].src.clone()
+        assert std.sys.Fs.read_text("${s.dir}/images/${blocks.plot_face(src, false)}")? == "light"
+        assert std.sys.Fs.read_text("${s.dir}/images/${blocks.plot_face(src, true)}")? == "dark"
+        assert g.shows(blocks.plot_face(src, true), true) && !g.shows(blocks.plot_face(src, true), false)
+        // Substance hears that they follow the design by themselves, but not of a plot that is a picture.
+        assert blocks.tops(s.ed.blocks)[0].json.contains("\"plotStyle\":\"${blocks.PLOT_NOTE}\"")
+        let picture = s.ed.blocks[1].clone()
+        picture.gave = .Some(blocks.Outcome { code: picture.text.clone(), ours: true, plots: [blocks.Plot { src: "plot-a.png", w: 10, h: 10 }] })
+        assert blocks.tops([blocks.Block.new(.Title, "T"), move picture])[0].json.contains("\"plotStyle\":\"\"")
+        // A picture that is gone.
+        s.front.dark = true
+        s.draw.faces = [src.clone(), src.clone()]
+        let asks = s.wish_faces()
+        assert asks.len() == 1 && asks[0] is .Run { call } && call.page == "plot-dark" && call.code == PLOT
+        s.draw.faces = [src.clone()]
+        assert s.wish_faces().is_empty()
+        s.draw.faces = ["plot-gone.svg"]
+        assert s.wish_faces().is_empty() && s.shown.lookup("plot-gone.dark.png") is .Some(0)
     }
 }

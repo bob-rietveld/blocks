@@ -68,6 +68,10 @@ priv fn turn(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, calls: std.syn
         cmds.send(.Listen)
     }
     s.load_pictures()
+    if !s.draw.faces.is_empty() {
+        for a in s.wish_faces() { let _ = wants.send(a.clone()) }
+        cmds.send(.Listen)
+    }
 }
 
 /// With `--headless-render PICTURE --frames 100000 LINE...`, plays the lines without a window and

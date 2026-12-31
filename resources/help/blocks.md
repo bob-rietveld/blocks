@@ -36,6 +36,7 @@ Blocks is the companion of Substance on the Mac: write in blocks, run R, and pub
 
 - Type `/r`, write code, and press Cmd+Return to run the block. Cmd+Shift+Return runs all of them from the top.
 - R doesn't have to be installed. The first run downloads it, and packages come when `library()` asks for them; with the tidyverse that is about 100 MB. After that it works without internet.
+- Plots take the fonts and colours of the page, in light and in dark. A colour chosen in the code stays, and `doc_colors()` gives the page's own. In Substance the same plot follows the document's design. A very large plot, over 1 MB, is a picture that keeps its colours.
 - R can't go on the web, and reads only the data files of the page. Interactive charts, maps and Shiny apps don't run in Blocks; they do in Substance.
 
 ## Claude

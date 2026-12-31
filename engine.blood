@@ -143,7 +143,7 @@ priv fn plain(status: str) -> Served { Served { status: status.clone(), kind: "t
 priv fn json(text: str) -> Served { Served { status: "200 OK", kind: "application/json", body: std.bytes.of_str(text) } }
 
 /// Which saved sessions fit this program: everything that has a say in how R starts.
-priv fn session_key() -> str { "$WEBR-${std.hash.xxh64(std.bytes.of_str("$R_FAST$R_PAGE$R_SETUP"), 1)}" }
+priv fn session_key() -> str { "$WEBR-${std.hash.xxh64(std.bytes.of_str("$R_FAST$R_PAGE$R_SETUP$PLOT_DEVICE$PLOT_STYLE$PLOT_SCRIPT"), 1)}" }
 
 /// Where the head of a saved session ends.
 priv fn head_end(file: std.os.Fd) -> Option<u64> needs { std.sys.Fs } {
@@ -315,6 +315,9 @@ priv fn answer_all(listener: std.os.Fd, session: std.os.Fd, k: Place, jobs: std.
                 bare = parts[0] == "HEAD"
                 r = match path {
                     "" => Served { status: "200 OK", kind: "text/html; charset=utf-8", body: std.bytes.of_str(if k.draws { DRAW_PAGE } else { R_PAGE }) }
+                    "plots.js" => Served { status: "200 OK", kind: "text/javascript; charset=utf-8", body: std.bytes.of_str(PLOT_SCRIPT) }
+                    "plots.R" => Served { status: "200 OK", kind: "text/plain; charset=utf-8", body: std.bytes.of_str(PLOT_DEVICE) }
+                    "style.R" => Served { status: "200 OK", kind: "text/plain; charset=utf-8", body: std.bytes.of_str(PLOT_STYLE) }
                     "setup.R" => Served { status: "200 OK", kind: "text/plain; charset=utf-8", body: std.bytes.of_str(R_SETUP) }
                     "next" => match jobs.recv_timeout(15_000_000_000) {
                         .Ok(line) => Served { status: "200 OK", kind: "application/json", body: std.bytes.of_str(line) }

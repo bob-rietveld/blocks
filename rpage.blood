@@ -105,6 +105,7 @@ globalThis.Worker = class extends Worker {
   }
 };
 const { WebR } = await import('./webr/webr.mjs');
+const plots = await import('./plots.js');
 const hook = async (r, name, value = null) => JSON.parse(new TextDecoder().decode(await r.FS.readFile(`/@${name}?${JSON.stringify(value)}`)));
 
 async function open() {
@@ -139,6 +140,49 @@ async function dress(webR) {
   })`);
   await webR.evalRVoid(await (await fetch('setup.R')).text());
 }
+/** Whether R draws plots as SVG. Without svglite, which may not be there yet without internet, they are pictures. */
+let easel = false;
+async function setUpEasel(r) {
+  try {
+    const missing = await lacking(r, ['svglite']);
+    if (missing.length) {
+      await gather(r, missing);
+      await r.installPackages(missing, { repos, quiet: true });
+    }
+    await r.evalRVoid('dir.create("/opt/substance-fonts", recursive = TRUE, showWarnings = FALSE)');
+    await Promise.all(['Inter-Regular', 'Inter-Bold', 'Newsreader-Regular', 'Newsreader-Bold'].map(async (name) => {
+      const answer = await fetch(`plot-fonts/${name}.woff`);
+      if (answer.status !== 200) throw new Error("A font couldn't be downloaded.");
+      await r.FS.writeFile(`/opt/substance-fonts/${name}.woff`, new Uint8Array(await answer.arrayBuffer()));
+    }));
+    await r.evalRVoid(await (await fetch('plots.R')).text());
+    return true;
+  } catch { return false; }
+}
+/** Gives plots the look of the page. */
+const style = async (r) => { try { await r.evalRVoid(await (await fetch('style.R')).text()); } catch {} };
+const openPlots = (r, { width, height }) =>
+  r.evalRVoid(`get(".substance_plots_open", envir = as.environment("substance"))(${width}, ${height}, ${quoted(plots.LIGHT.colors.paper)}, ${quoted(plots.LIGHT.chartFont)})`);
+const closePlots = (r) => r.evalRRaw('get(".substance_plots_close", envir = as.environment("substance"))()', 'string[]');
+
+/** Text and lines of a plot that is shown smaller than drawn are made larger to match. */
+let zoomed = 1;
+async function fit(r, width) {
+  const zoom = Math.max(1, width / 720);
+  if (zoom === zoomed) return;
+  await r.evalRVoid(`local({ f <- getOption("substance.plot.zoom"); if (is.function(f)) try(f(${zoom.toFixed(3)}), silent = TRUE) })`);
+  zoomed = zoom;
+}
+
+/** Puts a drawn plot in what is said about a run: the SVG, and its pictures for a light and a dark page. A very large one only as a picture. */
+async function addPlot(out, drawn) {
+  const svg = plots.mark(drawn), bytes = new TextEncoder().encode(svg);
+  if (bytes.length > plots.MOST) { out.plots.push(await plots.face(svg, 'light')); out.faces.push([]); return; }
+  const pictures = await Promise.all([plots.face(svg, 'light'), plots.face(svg, 'dark')]);
+  out.plots.push(await plots.base64(new Blob([bytes])));
+  out.faces.push(pictures);
+}
+
 const point = (webR) => webR.evalRVoid(`options(webr_pkg_repos = ${quoted(repos[0])})`);
 
 /** Starts R from a saved session, or fails. */
@@ -168,13 +212,15 @@ async function start() {
   former = s?.names ?? [];
   if (s && s.key === key) {
     webR = await revive(s).catch(() => null);
-    if (webR) { saved = s; stale = Date.now() - s.made > 14 * 86_400_000; return; }
+    if (webR) { saved = s; easel = s.easel; stale = !easel || Date.now() - s.made > 14 * 86_400_000; return; }
   }
   stale = true;
   webR = await open();
   // Lets go of the clock, which stands still until now.
   await hook(webR, 'base');
   await dress(webR);
+  easel = await setUpEasel(webR);
+  await style(webR);
   await point(webR);
 }
 
@@ -285,6 +331,8 @@ async function keep() {
   const had = saved?.names ?? [];
   if (!stale && [...used].every((n) => had.includes(n) || unsaved.has(n))) return;
   const names = [...new Set([...used, ...former])].filter((n) => !unsaved.has(n)).slice(0, 30);
+  // Plots of R's own need no package, but what draws them takes time to load.
+  if (!names.length && easel) names.push('svglite');
   const what = `${key} ${names.join(' ')}`;
   if (!names.length || what === asked || what === failed) return;
   asked = what;
@@ -324,8 +372,8 @@ async function save(names) {
   const rest = parts();
   let r = await open();
   await hook(r, 'base');
-  await gather(r, names);
-  await r.installPackages(names, { repos, quiet: true }).catch(() => {});
+  await gather(r, [...names, 'svglite']);
+  await r.installPackages([...names, 'svglite'], { repos, quiet: true }).catch(() => {});
   const left = await lacking(r, names);
   names = names.filter((n) => !left.includes(n));
   if (!names.length) throw new Error('There are no packages.');
@@ -340,10 +388,13 @@ async function save(names) {
   const first = await hook(r, 'base', true);
   await hook(r, 'mount');
   await dress(r);
+  const draws = await setUpEasel(r);
+  await style(r);
   const list = `c(${names.map(quoted).join(', ')})`;
   await r.evalRVoid(`for (n in ${list}) try(suppressWarnings(suppressMessages(loadNamespace(n))), silent = TRUE)`);
   // Does some usual work, so that R has read and compiled what that needs.
   const shelter = await new r.Shelter();
+  if (draws) await openPlots(r, { width: 720, height: 480 });
   await shelter.captureR(`local({
     there <- function(n) n %in% ${list} || "tidyverse" %in% ${list}
     try({
@@ -356,8 +407,10 @@ async function save(names) {
       print(ggplot2::ggplot(datasets::mtcars, ggplot2::aes(wt, mpg, colour = factor(cyl))) + ggplot2::geom_point() + ggplot2::labs(title = "T"))
       ggplot2::set_last_plot(NULL)
     }, silent = TRUE)
-  })`, { captureStreams: true, captureConditions: false, captureGraphics: { width: 720, height: 480 } })
+    if (!there("ggplot2")) try(plot(1:3), silent = TRUE)
+  })`, { captureStreams: true, captureConditions: false, captureGraphics: draws ? false : { width: 720, height: 480 } })
     .then((got) => got.images.forEach((i) => i.close()));
+  if (draws) await closePlots(r);
   await shelter.purge();
   // Without this, every session would draw the same random numbers.
   await r.evalRVoid('graphics.off(); unlink("Rplots.pdf"); suppressWarnings(rm(list = ls(globalenv(), all.names = TRUE), envir = globalenv())); invisible(gc())');
@@ -366,7 +419,7 @@ async function save(names) {
   const memory = handed.memory.data;
 
   await rest.catch(() => {});
-  const head = { key, names, made: Date.now(), at, library: size, base: first, snap };
+  const head = { key, names, made: Date.now(), at, library: size, base: first, snap, easel: draws };
   await fetch('pack/new', { method: 'POST', body: JSON.stringify(head) });
   for (const data of [library, memory]) {
     for (let o = 0; o < data.byteLength; o += 16_000_000) {
@@ -384,7 +437,7 @@ async function save(names) {
 async function run(job) {
   const { id, code, page, data = [], codes = [] } = job;
   const o = optionsOf(code);
-  const out = { id, state: 'done', text: '', failed: false, plots: [], error: '' };
+  const out = { id, state: 'done', text: '', failed: false, plots: [], faces: [], error: '' };
   let shelter = null, begun = isOff(o.eval);
   try {
     if (!isOff(o.eval)) {
@@ -397,15 +450,26 @@ async function run(job) {
       await say({ id, state: 'running', text: '' });
       shelter = await new webR.Shelter();
       const env = await shelter.evalR(`get(".blocks_page", envir = as.environment("substance"))(${quoted(page)})`);
-      const got = await shelter.captureR(`get(".substance_run", envir = as.environment("substance"))(${quoted(code)}, environment())`, {
-        env, withAutoprint: true, captureStreams: true, captureConditions: false,
-        captureGraphics: { ...sizeOf(o), bg: 'white' },
-      });
+      const size = sizeOf(o);
+      await fit(webR, size.width);
+      const asSvg = easel;
+      let drawn = [], got;
+      if (asSvg) await openPlots(webR, size);
+      try {
+        got = await shelter.captureR(`get(".substance_run", envir = as.environment("substance"))(${quoted(code)}, environment())`, {
+          env, withAutoprint: true, captureStreams: true, captureConditions: false,
+          captureGraphics: asSvg ? false : { ...size, bg: plots.LIGHT.colors.paper },
+        });
+      } finally {
+        // Also when that went wrong: what is open would take the plots of the next run.
+        if (asSvg) drawn = await closePlots(webR);
+      }
       const lines = got.output.filter((x) => x.type === 'stdout' || x.type === 'stderr');
       out.failed = lines.some((x) => x.type === 'stderr' && /^Error\b/.test(String(x.data)));
       out.text = shown(o, note + lines.map((x) => (x.type === 'stderr' ? '! ' : '') + String(x.data)).join('\n'));
       const hidden = isOff(o.include) || isOff(o.output) || o['fig-show'] === 'hide';
-      for (const image of got.images) { if (hidden) image.close(); else out.plots.push(await picture(image)); }
+      for (const image of got.images) { if (hidden) image.close(); else { out.plots.push(await picture(image)); out.faces.push([]); } }
+      if (!hidden) for (const svg of drawn) await addPlot(out, svg);
     }
   } catch (e) {
     out.error = words(e);

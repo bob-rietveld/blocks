@@ -6,6 +6,8 @@ namespace blocks
 
 /// What the page may do: show what this server gives, and nothing from elsewhere.
 const PREVIEW_RULES: str = "default-src 'none'; img-src 'self' data:; font-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'"
+/// A plot has its fonts inside. Opened by itself it can run nothing.
+const DRAWING_RULES: str = "default-src 'none'; style-src 'unsafe-inline' data:; font-src data:; img-src data:; sandbox"
 
 /// A page to show. With `front`, its window opens or comes to the front.
 pub struct Peek { pub title: str, pub article: str, pub front: bool }
@@ -43,7 +45,7 @@ pub fn preview_page() -> str {
 
 /// The files that the page can ask for: pictures of the pages and the app's own fonts.
 priv fn preview_file(dir: str, fonts: str, path: str) -> Option<(str, Vec<u8>)> needs { std.sys.Fs } {
-    let (file, kind): (str, str) = if path.starts_with("images/") && is_picture_name(path[7..path.len()]) { ("$dir/$path", if path.ends_with(".png") { "image/png" } else if path.ends_with(".gif") { "image/gif" } else if path.ends_with(".webp") { "image/webp" } else { "image/jpeg" }) }
+    let (file, kind): (str, str) = if path.starts_with("images/") && is_picture_name(path[7..path.len()]) { ("$dir/$path", if path.ends_with(".png") { "image/png" } else if path.ends_with(".gif") { "image/gif" } else if path.ends_with(".webp") { "image/webp" } else if path.ends_with(".svg") { "image/svg+xml" } else { "image/jpeg" }) }
         else if path.starts_with("fonts/") && path.ends_with(".ttf") && is_picture_name(path[6..path.len()].clone()) { ("$fonts/$path", "font/ttf") }
         else { return .None }
     let body = std.sys.Fs.read(file) catch { _ => return .None }
@@ -75,7 +77,7 @@ priv fn answer_preview(listener: std.os.Fd, secret: str, dir: str, fonts: str, n
                 else if preview_file(dir, fonts, path) is .Some(f) { status = "200 OK"; kind = f.0.clone(); body = f.1.clone() }
             }
         }
-        let head = "HTTP/1.1 $status\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nContent-Security-Policy: $PREVIEW_RULES\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+        let head = "HTTP/1.1 $status\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nContent-Security-Policy: ${if kind == "image/svg+xml" { DRAWING_RULES } else { PREVIEW_RULES }}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
         std.sys.Net.send(fd, std.bytes.of_str(head)) catch { _ => {} }
         if !body.is_empty() { std.sys.Net.send(fd, body) catch { _ => {} } }
         std.sys.Net.shutdown_write(fd) catch { _ => {} }

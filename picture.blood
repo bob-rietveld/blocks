@@ -43,8 +43,42 @@ priv fn exif_turn(bytes: [u8], base: u64, end: u64) -> u32 {
     1
 }
 
+/// The size of an SVG in pixels, two for each of its own as R's plots have, or none when this isn't one.
+pub fn svg_size(bytes: [u8]) -> Option<(u64, u64)> {
+    let head = (std.text.from_utf8_slice(bytes[0..std.num.min(bytes.len, 1)]) catch { _ => return .None })
+    if head != "<" { return .None }
+    // The first tag is at the start; the rest can be long, and the cut may go through a letter.
+    let start = ""
+    for i in 0..std.num.min(bytes.len, 3000) { if bytes[i] < 128 { start.push_byte(bytes[i]) } }
+    let at = start.find("<svg") catch { _ => return .None }
+    let end = start.find_from(">", at) catch { _ => return .None }
+    let tag = start[at..end].clone()
+    let from = (tag.find("viewBox=") catch { _ => return .None }) + 9
+    if from >= tag.len() { return .None }
+    let quote = tag[(from - 1)..from].clone()
+    let to = tag.find_from(quote, from) catch { _ => return .None }
+    let sides: Vec<f64> = []
+    let box = tag[from..to].clone().replace(",", " ")
+    for word in box.split(" ") { if !word.is_empty() { sides.push(std.num.parse_f64(word) catch { _ => return .None }) } }
+    if sides.len() != 4 || !(sides[2] >= 1.0 && sides[2] <= 20000.0 && sides[3] >= 1.0 && sides[3] <= 20000.0) { return .None }
+    .Some(((sides[2] * 2.0).to_u64(), (sides[3] * 2.0).to_u64()))
+}
+
+/// The file to show for a picture: itself, or for an SVG the picture that was made of it for the light or the dark page.
+pub fn plot_face(src: str, dark: bool) -> str {
+    if !src.ends_with(".svg") { return src.clone() }
+    "${src[0..(src.len() - 4)]}.${if dark { "dark" } else { "light" }}.png"
+}
+
+pub fn write_file(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    if bytes.len == 0 { return false }
+    std.sys.Fs.write_atomic(path, bytes) catch { _ => return false }
+    true
+}
+
 /// The size a picture is shown at, or none when it can't be read.
 pub fn size_of(bytes: [u8]) -> Option<(u64, u64)> {
+    if svg_size(bytes) is .Some(size) { return .Some(size) }
     let .Some(h) = image.probe(bytes, image.Caps.default()) else { return .None }
     let (w, tall) = (h.w.to_u64(), h.h.to_u64())
     if w == 0 || tall == 0 { return .None }
@@ -90,8 +124,7 @@ priv fn upright(move pic: image.Image, how: u32) -> image.Image {
 /// size. The name comes from what is in the file, so the same picture is kept once.
 pub fn keep_file(dir: str, bytes: [u8], front: str) -> Option<Plot> needs { std.sys.Fs } {
     let .Some(size) = size_of(bytes) else { return .None }
-    let .Some(h) = image.probe(bytes, image.Caps.default()) else { return .None }
-    let mime = h.format.mime()
+    let mime = if svg_size(bytes) is .Some(_) { "image/svg+xml" } else if image.probe(bytes, image.Caps.default()) is .Some(h) { h.format.mime().clone() } else { return .None }
     let kind = if mime.contains("jpeg") { "jpg" } else { mime.split("/")[1].replace("x-", "").split("-")[0].split("+")[0].clone() }
     let b3 = std.hash.Blake3.new()
     b3.update(bytes)

@@ -206,11 +206,13 @@ priv fn draw_picture(s: State, l: Layout, mut v: ui.View<Msg>, i: u64) needs { P
 /// Draws the picture in the file `src` at a place in the window.
 priv fn draw_shot(s: State, mut v: ui.View<Msg>, i: u64, src: str, p: Shot) needs { Paint } {
     let y = p.y
-    let id = s.shown.lookup(src) ?? 0
+    let known = s.shown.lookup(plot_face(src, s.front.dark))
+    let id = known ?? 0
     if y + p.h <= 0.0 || y > s.page_h { return }
     if id == 0 {
         slab(mut v, "pic", i, p.x, y, p.w, p.h, ui.Style { bg: .Some(shade(0.05)) })
-        words(mut v, "nopic", i, p.x + 14.0, y + 14.0, 300.0, "This picture can't be shown", ui.Font.sized(13.0, SANS), soft())
+        // The picture of a plot can still be on its way.
+        if known is .Some(_) || !src.ends_with(".svg") { words(mut v, "nopic", i, p.x + 14.0, y + 14.0, 300.0, "This picture can't be shown", ui.Font.sized(13.0, SANS), soft()) }
     } else {
         // The part above the window's top is cut off.
         let top = std.num.max(y, 0.0)

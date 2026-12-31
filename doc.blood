@@ -112,8 +112,9 @@ pub struct Block {
     pub shut: bool = false
 }
 
-pub fn Outcome.shows(g: Outcome, name: str) -> bool {
-    for p in g.plots { if p.src == name { return true } }
+/// Whether the picture file `name` is on the page for what R gave.
+pub fn Outcome.shows(g: Outcome, name: str, dark: bool) -> bool {
+    for p in g.plots { if plot_face(p.src, dark) == name { return true } }
     false
 }
 

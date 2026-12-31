@@ -1,0 +1,1225 @@
+/// How plots are drawn as SVG, and put in the design for a light or a dark page. Made from Substance by
+/// `tools/plots.mjs`: change it there, not here.
+namespace blocks
+
+/// What a block says about plots that follow the design, in Substance's words: the design they are drawn in.
+pub const PLOT_NOTE: str = "paper/serif/none/medium/light+live"
+
+/// Draws plots with svglite: `.substance_plots_open()` and `.substance_plots_close()`.
+pub const PLOT_DEVICE: str = r###"local({
+  env <- if ("substance" %in% search()) as.environment("substance") else attach(NULL, name = "substance")
+  fonts <- list(
+    Inter = file.path("/opt/substance-fonts", c("Inter-Regular.woff", "Inter-Bold.woff")),
+    Newsreader = file.path("/opt/substance-fonts", c("Newsreader-Regular.woff", "Newsreader-Bold.woff"))
+  )
+  if (!requireNamespace("svglite", quietly = TRUE)) stop("svglite isn't installed")
+  if (!all(file.exists(unlist(fonts)))) stop("the plot fonts aren't here")
+  systemfonts::add_fonts(unlist(fonts))
+  imports <- sapply(names(fonts), function(f) systemfonts::fonts_as_import(f, repositories = NULL))
+
+  # The fonts a plot uses, and only those (about 40 KB each), in its stylesheet.
+  embed <- function(svg) {
+    used <- names(imports)[vapply(names(imports), function(f)
+      grepl(sprintf('font-family: "%s"', f), svg, fixed = TRUE), logical(1))]
+    if (!length(used)) return(svg)
+    sub("<![CDATA[\n", paste0("<![CDATA[\n", paste0("    @import url('", imports[used], "');\n", collapse = "")), svg, fixed = TRUE)
+  }
+  # Which embedded font draws a family that R code asks for.
+  font_of <- function(family) {
+    f <- tolower(family)
+    if (grepl("sans", f) || !grepl("serif|georgia|times|newsreader|garamond", f)) "Inter" else "Newsreader"
+  }
+
+  # New pages since the device opened, so a run that draws nothing has no plot.
+  pages <- 0L
+  open <- NULL
+  setHook("plot.new", function() pages <<- pages + 1L)
+  setHook("grid.newpage", function() pages <<- pages + 1L)
+
+  # A plot is a picture: on a phone, or in a small card, its text shrinks along
+  # with it. So each file holds the plot twice: as it was asked for, and drawn
+  # again NARROW pixels wide. A media query in an SVG looks at the size the SVG is
+  # shown at, and picks one.
+  NARROW <- 440
+  narrow_size <- function(width, height) {
+    share <- max(NARROW / width, 0.5)
+    if (share < 0.85) c(width, height) * share
+  }
+  # The plots so far, by page. Asked for before anything starts a new plot and at
+  # the end, so the last answer for a page has all of it (par(mfrow) draws
+  # several plots on one).
+  records <- list()
+  recording <- NULL
+  keep_page <- function(...) {
+    if (is.null(recording) || grDevices::dev.cur() != recording$dev) return()
+    page <- length(list.files(recording$dir))
+    if (page > 0L) records[[page]] <<- tryCatch(grDevices::recordPlot(), error = function(e) FALSE)
+  }
+  # For every run: the document's style clears the first of these hooks.
+  watch_pages <- function() {
+    for (event in c("before.plot.new", "before.grid.newpage")) {
+      if (!any(vapply(getHook(event), identical, NA, keep_page))) setHook(event, keep_page, "prepend")
+    }
+  }
+
+  # The same plot again at another size, or NULL when it doesn't fit there.
+  redraw <- function(record, size, open_device) {
+    if (!inherits(record, "recordedplot")) return(NULL)
+    file <- tempfile(fileext = ".svg")
+    on.exit(unlink(file))
+    was <- grDevices::dev.cur()
+    tryCatch({
+      open_device(file, size)
+      narrow <- grDevices::dev.cur()
+      on.exit({
+        if (narrow %in% grDevices::dev.list()) grDevices::dev.off(narrow)
+        if (was %in% grDevices::dev.list()) grDevices::dev.set(was)
+        unlink(file)
+      })
+      suppressWarnings(grDevices::replayPlot(record))
+      grDevices::dev.off(narrow)
+      readChar(file, file.size(file), useBytes = TRUE)
+    }, error = function(e) NULL)
+  }
+
+  # One SVG with both. The first keeps its size, so it is what a page makes room for.
+  two_sizes <- function(wide, narrow, size) {
+    if (is.null(narrow) || nchar(wide, "bytes") + nchar(narrow, "bytes") > 900000) return(wide)
+    root <- regmatches(wide, regexpr("<svg [^>]*>", wide, useBytes = TRUE))
+    box <- function(svg) sub(".*viewBox='([^']*)'.*", "\\1", regmatches(svg, regexpr("<svg [^>]*>", svg, useBytes = TRUE)))
+    whole <- as.numeric(strsplit(box(wide), " ")[[1]])[3:4]
+    part <- function(svg, class) paste0(
+      sprintf("<svg class='svglite %s' width='%s' height='%s' viewBox='%s'>", class, whole[1], whole[2], box(svg)),
+      sub("(?s)^.*?<svg [^>]*>", "", svg, perl = TRUE, useBytes = TRUE))
+    turn <- size[1] * 1.15
+    paste0(
+      sub("<svg .*$", "", wide, useBytes = TRUE), root,
+      "\n<style type='text/css'><![CDATA[\n",
+      sprintf("    @media (max-width: %.0fpx) { .plot-wide { display: none; } }\n", turn),
+      sprintf("    @media (min-width: %.2fpx) { .plot-narrow { display: none; } }\n", floor(turn) + 0.02),
+      "]]></style>\n", part(wide, "plot-wide"), part(narrow, "plot-narrow"), "</svg>\n")
+  }
+
+  open_svg <- function(file, size, bg, families) {
+    svglite::svglite(file, width = size[1] / 72, height = size[2] / 72, bg = bg,
+                     system_fonts = stats::setNames(lapply(families, font_of), families))
+  }
+
+  env$.substance_plots_open <- function(width, height, bg, family = character()) {
+    dir <- tempfile("plots")
+    dir.create(dir)
+    families <- unique(c(family, "sans", "serif", "Helvetica", "Arial", "Georgia", "Times"))
+    open_svg(file.path(dir, "plot%03d.svg"), c(width, height), bg, families)
+    pages <<- 0L
+    records <<- list()
+    open <<- list(dir = dir, dev = grDevices::dev.cur(), narrow = narrow_size(width, height), bg = bg, families = families)
+    if (!is.null(open$narrow)) {
+      grDevices::dev.control("enable")
+      recording <<- open
+      watch_pages()
+    }
+    invisible()
+  }
+
+  # The plots drawn since, each as the text of its SVG.
+  env$.substance_plots_close <- function() {
+    if (is.null(open)) return(character())
+    now <- open
+    open <<- NULL
+    if (now$dev %in% grDevices::dev.list()) {
+      grDevices::dev.set(now$dev)
+      keep_page()
+    }
+    recording <<- NULL
+    if (now$dev %in% grDevices::dev.list()) grDevices::dev.off(now$dev)
+    on.exit(unlink(now$dir, recursive = TRUE))
+    if (pages == 0L) return(character())
+    files <- sort(list.files(now$dir, full.names = TRUE))
+    files <- files[file.size(files) > 0]
+    vapply(files, function(f) {
+      svg <- readChar(f, file.size(f), useBytes = TRUE)
+      page <- as.integer(sub("^plot0*([0-9]+)[.]svg$", "\\1", basename(f)))
+      if (page <= length(records)) {
+        narrow <- redraw(records[[page]], now$narrow, function(file, size) open_svg(file, size, now$bg, now$families))
+        svg <- two_sizes(svg, narrow, now$narrow)
+      }
+      svg <- embed(svg)
+      Encoding(svg) <- "UTF-8"
+      svg
+    }, "", USE.NAMES = FALSE)
+  }
+  invisible()
+})
+"###
+
+/// Gives plots the look of the page, for ggplot2 and for R's own.
+pub const PLOT_STYLE: str = r###"local({
+  .style <- list(
+    ink = "#262022", muted = "#4E4446", paper = "#F8F5F1",
+    surface = "#F1ECE7", border = "#E0D7CF", accent = "#00846C",
+    palette = c("#00846C", "#D97A1F", "#3366CC", "#C2456B", "#7B5BC4", "#6E8F1A"),
+    sequential = c("#E6EFEC", "#00594A"),
+    diverging = c("#B5502B", "#E4DDD8", "#3366CC")
+  )
+  .family <- "serif"
+  .heading <- "sans"
+  assign("doc_colors", function(which = "palette") {
+    if (!which %in% names(.style)) {
+      stop("doc_colors() knows: ", paste(names(.style), collapse = ", "))
+    }
+    .style[[which]]
+  }, envir = as.environment("substance"))
+
+  .mix <- function(a, b, share) {
+    m <- grDevices::col2rgb(a) * (1 - share) + grDevices::col2rgb(b)[, 1] * share
+    grDevices::rgb(m[1, ], m[2, ], m[3, ], maxColorValue = 255)
+  }
+  # ggplot2 leaves out the groups that a palette has no colour for. After the
+  # style's own colours come lighter and darker ones, then steps in between.
+  .groups <- unique(c(
+    .style$palette, .mix(.style$palette, .style$paper, 0.45), .mix(.style$palette, .style$ink, 0.45),
+    grDevices::colorRampPalette(.style$palette)(41)
+  ))
+  # Points and lines need more contrast with the page than a filled area.
+  .steps <- c(.mix(.style$sequential[1], .style$sequential[2], 0.3), .style$sequential[2])
+  # Numbers get a colour on the straight line between the two ends, so that a
+  # page can tell which colours of a plot are the style's (src/lib/plotSvg.ts).
+  .ramp <- function(ends) {
+    between <- grDevices::colorRamp(ends, space = "rgb")
+    function(x) {
+      out <- rep(NA_character_, length(x))
+      ok <- !is.na(x)
+      if (any(ok)) {
+        m <- between(pmin(pmax(x[ok], 0), 1))
+        out[ok] <- grDevices::rgb(m[, 1], m[, 2], m[, 3], maxColorValue = 255)
+      }
+      out
+    }
+  }
+  # For interactive charts (src/lib/rCharts.ts).
+  options(substance.palette = .groups, substance.sequential = .style$sequential, substance.steps = .steps)
+
+  grDevices::palette(.style$palette)
+  setHook("before.plot.new", NULL, "replace")
+  setHook("before.plot.new", function() {
+    graphics::par(
+      family = .family, fg = .style$muted, col.axis = .style$muted,
+      col.lab = .style$ink, col.main = .style$ink, col.sub = .style$muted,
+      bty = "n", las = 1, tcl = -0.25, mgp = c(2.4, 0.6, 0),
+      font.main = 1
+    )
+  })
+
+  .set <- NULL
+  # `zoom` makes up for a plot that is drawn wider than the page and shown
+  # smaller, so its text comes out as large as that of other plots.
+  .apply <- function(zoom = 1) {
+    if (!requireNamespace("ggplot2", quietly = TRUE)) return(invisible())
+    size <- 16 * zoom
+    # What every theme takes from the page.
+    page <- ggplot2::theme(
+      plot.title = ggplot2::element_text(family = .heading, face = "bold", colour = .style$ink, size = ggplot2::rel(1.15), hjust = 0, margin = ggplot2::margin(b = 4 * zoom)),
+      plot.subtitle = ggplot2::element_text(colour = .style$muted, hjust = 0, margin = ggplot2::margin(b = 8 * zoom)),
+      plot.caption = ggplot2::element_text(colour = .style$muted, size = ggplot2::rel(0.8), hjust = 0),
+      plot.title.position = "plot",
+      plot.caption.position = "plot",
+      legend.position = "top",
+      legend.justification = "left",
+      legend.location = "plot",
+      palette.colour.discrete = .groups,
+      palette.fill.discrete = .groups,
+      palette.colour.continuous = .ramp(.steps),
+      palette.fill.continuous = .ramp(.style$sequential),
+      geom = ggplot2::element_geom(
+        ink = .style$ink, paper = .style$paper, accent = .style$accent,
+        colour = .style$accent, fill = .style$accent,
+        linewidth = 0.7 * zoom, pointsize = 2.2 * zoom, family = .family
+      )
+    )
+    ns <- asNamespace("ggplot2")
+    for (name in paste0("theme_", c("grey", "gray", "bw", "linedraw", "light", "dark", "minimal", "classic", "void", "test"))) {
+      now <- get(name, envir = ns)
+      theme <- attr(now, "substance")
+      if (is.null(theme)) theme <- now
+      own <- theme
+      args <- list(base_size = size, base_family = .family, ink = .style$ink, paper = .style$paper, accent = .style$accent)
+      for (arg in intersect(names(args), names(formals(own)))) formals(own)[[arg]] <- args[[arg]]
+      body(own) <- call("+", body(theme), page)
+      attr(own, "substance") <- theme
+      # library(ggplot2) made a copy of its own.
+      for (env in c(ns, if ("package:ggplot2" %in% search()) as.environment("package:ggplot2"))) try({
+        unlockBinding(name, env)
+        assign(name, own, envir = env)
+        lockBinding(name, env)
+      }, silent = TRUE)
+    }
+    # A colour bar above a plot is long enough for the numbers under it.
+    try({
+      draw <- get("setup_elements", envir = ns$GuideColourbar)
+      if (is.null(attr(draw, "substance"))) {
+        long <- function(params, elements, theme) {
+          if (identical(params$direction, "horizontal") && is.null(theme$legend.key.width)) {
+            theme$legend.key.width <- ggplot2::rel(2)
+          }
+          draw(params, elements, theme)
+        }
+        attr(long, "substance") <- TRUE
+        assign("setup_elements", long, envir = ns$GuideColourbar)
+      }
+    }, silent = TRUE)
+    # A theme that the document's code has set itself stays.
+    mine <- is.null(.set) || identical(ggplot2::theme_get(), .set)
+    if (mine) {
+      ggplot2::theme_set(ggplot2::theme_minimal() + ggplot2::theme(
+        panel.grid.major = ggplot2::element_blank(),
+        panel.grid.minor = ggplot2::element_blank(),
+        axis.ticks = ggplot2::element_line(colour = .style$muted, linewidth = 0.3 * zoom),
+        axis.ticks.length = grid::unit(3 * zoom, "pt"),
+        axis.text = ggplot2::element_text(colour = .style$muted),
+        axis.title = ggplot2::element_text(colour = .style$muted, size = ggplot2::rel(0.9)),
+        plot.margin = ggplot2::margin(10 * zoom, 14 * zoom, 8 * zoom, 8 * zoom),
+        legend.title = ggplot2::element_text(colour = .style$muted, size = ggplot2::rel(0.85)),
+        legend.key.size = grid::unit(1.1, "lines"),
+        strip.text = ggplot2::element_text(colour = .style$ink, hjust = 0)
+      ))
+      .set <<- ggplot2::theme_get()
+    }
+    # Ordered groups go from light to dark, like numbers.
+    ordered <- function(aesthetic, ends) function(...) {
+      ggplot2::discrete_scale(aesthetic, palette = grDevices::colorRampPalette(ends), ...)
+    }
+    options(
+      ggplot2.ordinal.colour = ordered("colour", .steps),
+      ggplot2.ordinal.fill = ordered("fill", .steps)
+    )
+    # Bars and tiles: outlined in the paper colour, which leaves a thin gap
+    # between stacked segments and neighbours instead of a dark border.
+    for (geom in c("bar", "col", "rect", "tile")) {
+      try(ggplot2::update_geom_defaults(geom, list(colour = .style$paper, linewidth = 0.4 * zoom)), silent = TRUE)
+    }
+    try(ggplot2::update_geom_defaults("boxplot", list(colour = .style$muted, fill = .style$surface)), silent = TRUE)
+    # A band around a line is not the first group's, so it isn't in its colour.
+    try(ggplot2::update_geom_defaults("smooth", list(fill = .style$muted, alpha = 0.2)), silent = TRUE)
+    try(ggplot2::update_geom_defaults("violin", list(colour = .style$muted, fill = .style$surface)), silent = TRUE)
+    invisible()
+  }
+  .zoom <- 1
+  there <- function() "ggplot2" %in% loadedNamespaces()
+  options(substance.plot.zoom = function(zoom) { .zoom <<- zoom; if (there()) .apply(zoom) })
+  if (there()) .apply() else setHook(packageEvent("ggplot2", "onLoad"), function(...) .apply(.zoom))
+})
+"###
+
+/// Recolours a plot and makes a picture of it. The two hidden pages load this.
+pub const PLOT_SCRIPT: str = r###"const look = (() => {
+const LIGHT_BASE = {
+    ink: "#262022",
+    muted: "#4E4446",
+    paper: "#F8F5F1",
+    surface: "#F1ECE7",
+    border: "#E0D7CF"
+};
+const DARK_BASE = {
+    ink: "#F8F5F1",
+    muted: "#B1A8A6",
+    paper: "#141012",
+    surface: "#231D20",
+    border: "#5A4F54"
+};
+const PRESETS = [
+    {
+        id: "paper",
+        name: "Teal",
+        light: {
+            ...LIGHT_BASE,
+            accent: "#00846C",
+            palette: [
+                "#00846C",
+                "#D97A1F",
+                "#3366CC",
+                "#C2456B",
+                "#7B5BC4",
+                "#6E8F1A"
+            ],
+            sequential: [
+                "#E6EFEC",
+                "#00594A"
+            ],
+            diverging: [
+                "#B5502B",
+                "#E4DDD8",
+                "#3366CC"
+            ]
+        },
+        dark: {
+            ...DARK_BASE,
+            accent: "#1FA88C",
+            palette: [
+                "#1FA88C",
+                "#D9792A",
+                "#6390EB",
+                "#E2689A",
+                "#9F86F0",
+                "#86A82A"
+            ],
+            sequential: [
+                "#16302A",
+                "#5FD1B6"
+            ],
+            diverging: [
+                "#D9672E",
+                "#3A3A3C",
+                "#6390EB"
+            ]
+        }
+    },
+    {
+        id: "clay",
+        name: "Terracotta",
+        light: {
+            ...LIGHT_BASE,
+            accent: "#B5502B",
+            palette: [
+                "#B5502B",
+                "#00846C",
+                "#3366CC",
+                "#8C6D0A",
+                "#7B5BC4",
+                "#C2456B"
+            ],
+            sequential: [
+                "#F4E7E0",
+                "#7A3219"
+            ],
+            diverging: [
+                "#B5502B",
+                "#E4DDD8",
+                "#00846C"
+            ]
+        },
+        dark: {
+            ...DARK_BASE,
+            accent: "#D9672E",
+            palette: [
+                "#D9672E",
+                "#1FA88C",
+                "#6390EB",
+                "#B8962A",
+                "#9F86F0",
+                "#E2689A"
+            ],
+            sequential: [
+                "#33201A",
+                "#F09A6E"
+            ],
+            diverging: [
+                "#D9672E",
+                "#3A3A3C",
+                "#1FA88C"
+            ]
+        }
+    },
+    {
+        id: "graphite",
+        name: "Blue",
+        light: {
+            ...LIGHT_BASE,
+            accent: "#3366CC",
+            palette: [
+                "#3366CC",
+                "#00846C",
+                "#D97A1F",
+                "#7B5BC4",
+                "#C2456B",
+                "#6E8F1A"
+            ],
+            sequential: [
+                "#E5ECF8",
+                "#1D3F85"
+            ],
+            diverging: [
+                "#B5502B",
+                "#E4DDD8",
+                "#3366CC"
+            ]
+        },
+        dark: {
+            ...DARK_BASE,
+            accent: "#6390EB",
+            palette: [
+                "#6390EB",
+                "#1FA88C",
+                "#D9792A",
+                "#9F86F0",
+                "#E2689A",
+                "#86A82A"
+            ],
+            sequential: [
+                "#1A2440",
+                "#9DBBF5"
+            ],
+            diverging: [
+                "#D9672E",
+                "#3A3A3C",
+                "#6390EB"
+            ]
+        }
+    }
+];
+const DEFAULT_PRESET = "paper";
+const DEFAULT_DOC_STYLE = {
+    preset: DEFAULT_PRESET,
+    chartFont: "serif",
+    gridlines: "none",
+    textSize: "medium"
+};
+const CHART_FONTS = {
+    serif: {
+        label: "Serif",
+        family: "Georgia, 'Times New Roman', serif",
+        plotFamily: "Newsreader, Georgia, 'Times New Roman', serif"
+    },
+    sans: {
+        label: "Sans-serif",
+        family: "'Helvetica Neue', Helvetica, Arial, sans-serif",
+        plotFamily: "'Inter Tight', 'Helvetica Neue', Helvetica, Arial, sans-serif"
+    }
+};
+const TEXT_SIZES = {
+    small: {
+        label: "Small",
+        points: 13
+    },
+    medium: {
+        label: "Medium",
+        points: 16
+    },
+    large: {
+        label: "Large",
+        points: 19
+    }
+};
+const GRIDLINES = {
+    none: {
+        label: "None"
+    },
+    faint: {
+        label: "Faint"
+    }
+};
+function cleanHex(value) {
+    return typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value.trim()) ? value.trim().toUpperCase() : undefined;
+}
+const cleanAccent = cleanHex;
+const toLinear = (v)=>v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+const fromLinear = (v)=>v <= 0.0031308 ? v * 12.92 : 1.055 * v ** (1 / 2.4) - 0.055;
+function rgbOf(hex) {
+    const n = parseInt(hex.slice(1), 16);
+    return [
+        n >> 16 & 255,
+        n >> 8 & 255,
+        n & 255
+    ];
+}
+function lchOf(hex) {
+    const [r, g, b] = rgbOf(hex).map((v)=>toLinear(v / 255));
+    const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+    const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+    const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+    const L = 0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s;
+    const A = 1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s;
+    const B = 0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s;
+    return {
+        l: L,
+        c: Math.hypot(A, B),
+        h: Math.atan2(B, A)
+    };
+}
+function linearOf({ l: L, c, h }) {
+    const A = c * Math.cos(h);
+    const B = c * Math.sin(h);
+    const l = (L + 0.3963377774 * A + 0.2158037573 * B) ** 3;
+    const m = (L - 0.1055613458 * A - 0.0638541728 * B) ** 3;
+    const s = (L - 0.0894841775 * A - 1.291485548 * B) ** 3;
+    return [
+        4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+        -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+        -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s
+    ];
+}
+function hexOf(lch) {
+    let color = {
+        ...lch,
+        l: Math.min(1, Math.max(0, lch.l))
+    };
+    for(let i = 0; i < 40; i++){
+        const rgb = linearOf(color);
+        if (rgb.every((v)=>v >= -0.0005 && v <= 1.0005)) break;
+        color = {
+            ...color,
+            c: color.c * 0.92
+        };
+    }
+    return "#" + linearOf(color).map((v)=>Math.round(fromLinear(Math.min(1, Math.max(0, v))) * 255).toString(16).padStart(2, "0")).join("").toUpperCase();
+}
+function luminance(hex) {
+    const [r, g, b] = rgbOf(hex).map((v)=>toLinear(v / 255));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+function contrast(a, b) {
+    const [hi, lo] = [
+        luminance(a),
+        luminance(b)
+    ].sort((x, y)=>y - x);
+    return (hi + 0.05) / (lo + 0.05);
+}
+function readable(color, background, ratio) {
+    const step = luminance(background) > 0.5 ? -0.02 : 0.02;
+    let lch = lchOf(color);
+    let hex = hexOf(lch);
+    for(let i = 0; i < 50 && contrast(hex, background) < ratio; i++){
+        lch = {
+            ...lch,
+            l: lch.l + step
+        };
+        hex = hexOf(lch);
+    }
+    return hex;
+}
+function mix(a, b, share) {
+    const [x, y] = [
+        rgbOf(a),
+        rgbOf(b)
+    ];
+    return "#" + x.map((v, i)=>Math.round(v + (y[i] - v) * share).toString(16).padStart(2, "0")).join("").toUpperCase();
+}
+function lightPaper(hex) {
+    const { l, c, h } = lchOf(hex);
+    return l >= 0.92 ? hex : hexOf({
+        l: 0.92,
+        c: Math.min(c, 0.06),
+        h
+    });
+}
+function pageColors(paper, ink) {
+    const page = lightPaper(paper);
+    const { c, h } = lchOf(page);
+    const night = hexOf({
+        l: 0.18,
+        c: Math.min(c, 0.02),
+        h
+    });
+    const of = (ground, text)=>{
+        const surface = mix(ground, text, ground === page ? 0.045 : 0.08);
+        const readableOnBoth = (color, ratio)=>readable(readable(color, surface, ratio), ground, ratio);
+        const strong = readableOnBoth(text, 7);
+        return {
+            paper: ground,
+            ink: strong,
+            muted: readableOnBoth(mix(strong, ground, 0.22), 4.5),
+            surface,
+            hover: mix(ground, strong, 0.12),
+            border: mix(ground, strong, 0.12),
+            contrasted: mix(ground, strong, 0.27),
+            control: readable(mix(ground, strong, 0.45), ground, 3)
+        };
+    };
+    return {
+        light: of(page, ink),
+        dark: of(night, hexOf({
+            l: 0.96,
+            c: Math.min(c, 0.02),
+            h
+        }))
+    };
+}
+function toned(hex, chroma, light = 0) {
+    const { l, c, h } = lchOf(hex);
+    if (c <= chroma + 0.002 && l >= light - 0.002) return hex;
+    return hexOf({
+        l: Math.max(l, light),
+        c: Math.min(c, chroma),
+        h
+    });
+}
+function distance(a, b) {
+    const [p, q] = [
+        lchOf(a),
+        lchOf(b)
+    ];
+    return Math.hypot(p.l - q.l, p.c * Math.cos(p.h) - q.c * Math.cos(q.h), p.c * Math.sin(p.h) - q.c * Math.sin(q.h));
+}
+function withAccent(colors, accent, mode) {
+    const own = cleanAccent(accent);
+    if (!own) return colors;
+    const main = readable(own, colors.paper, 3);
+    const nearest = colors.palette.reduce((best, color)=>distance(color, main) < distance(best, main) ? color : best);
+    const { l, c, h } = lchOf(main);
+    return {
+        ...colors,
+        accent: main,
+        palette: [
+            main,
+            ...colors.palette.filter((color)=>color !== nearest)
+        ],
+        sequential: mode === "light" ? [
+            mix(main, colors.paper, 0.86),
+            hexOf({
+                l: Math.min(l, 0.38),
+                c,
+                h
+            })
+        ] : [
+            mix(main, colors.paper, 0.78),
+            hexOf({
+                l: Math.max(l, 0.82),
+                c,
+                h
+            })
+        ]
+    };
+}
+function isPresetId(value) {
+    return PRESETS.some((preset)=>preset.id === value);
+}
+function presetById(id) {
+    return PRESETS.find((preset)=>preset.id === id) ?? PRESETS[0];
+}
+const colourOf = ({ accent, preset })=>cleanAccent(accent) ?? presetById(preset).light.accent;
+function withColour(style, colour) {
+    const { accent: _before, ...rest } = style;
+    const ready = PRESETS.find((preset)=>preset.light.accent === cleanAccent(colour));
+    return ready ? {
+        ...rest,
+        preset: ready.id
+    } : {
+        ...rest,
+        preset: DEFAULT_PRESET,
+        accent: colour
+    };
+}
+function onPage(colors, page) {
+    return {
+        ...colors,
+        ink: page.ink,
+        muted: page.muted,
+        paper: page.paper,
+        surface: page.surface,
+        border: page.border,
+        accent: readable(colors.accent, page.paper, 3),
+        palette: colors.palette.map((color)=>readable(color, page.paper, 3))
+    };
+}
+function resolveStyle(settings, mode = "light") {
+    const preset = presetById(settings.preset);
+    const accent = cleanAccent(settings.accent);
+    const { paper, ink } = settings;
+    const colors = paper && ink ? onPage(preset[mode], pageColors(paper, ink)[mode]) : preset[mode];
+    return {
+        ...settings,
+        mode,
+        colors: accent ? withAccent(colors, accent, mode) : colors,
+        fontFamily: CHART_FONTS[settings.chartFont].family,
+        plotFont: CHART_FONTS[settings.chartFont].plotFamily,
+        plotHeadingFont: CHART_FONTS.sans.plotFamily,
+        fontSize: TEXT_SIZES[settings.textSize].points,
+        key: [
+            settings.preset,
+            settings.chartFont,
+            settings.gridlines,
+            settings.textSize,
+            mode,
+            ...accent ? [
+                accent
+            ] : [],
+            ...paper && ink ? [
+                paper,
+                ink
+            ] : []
+        ].join("/")
+    };
+}
+
+return { resolveStyle, DEFAULT_DOC_STYLE };
+})();
+const svg = (() => {
+const MARK_ID = "substance-plot";
+const MARK = new RegExp(`<metadata id=["']${MARK_ID}["']>([^<]*)</metadata>`);
+const isHex = (value)=>typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value);
+const hexes = (value, least)=>Array.isArray(value) && value.length >= least && value.every(isHex);
+function readColors(value) {
+    if (typeof value !== "object" || value === null) return null;
+    const c = value;
+    const single = [
+        "ink",
+        "muted",
+        "paper",
+        "surface",
+        "border",
+        "accent"
+    ].every((name)=>isHex(c[name]));
+    if (!single || !hexes(c.palette, 1) || !hexes(c.sequential, 2) || !hexes(c.diverging, 3)) {
+        return null;
+    }
+    return value;
+}
+function readDrawnIn(value) {
+    if (typeof value !== "object" || value === null) return null;
+    const { key, colors } = value;
+    const read = readColors(colors);
+    return read && typeof key === "string" ? {
+        key,
+        colors: read
+    } : null;
+}
+function drawnIn(style) {
+    const { ink, muted, paper, surface, border, accent, palette, sequential, diverging } = style.colors;
+    return {
+        key: style.key,
+        colors: {
+            ink,
+            muted,
+            paper,
+            surface,
+            border,
+            accent,
+            palette,
+            sequential,
+            diverging
+        }
+    };
+}
+function plotMark(svg) {
+    const found = MARK.exec(svg);
+    if (!found) return null;
+    try {
+        const parsed = JSON.parse(found[1].replace(/&lt;/g, "<").replace(/&amp;/g, "&"));
+        const colors = readColors(parsed.colors);
+        return colors && typeof parsed.key === "string" ? {
+            v: 1,
+            key: parsed.key,
+            colors
+        } : null;
+    } catch  {
+        return null;
+    }
+}
+function markText(style) {
+    const mark = {
+        v: 1,
+        ...drawnIn(style)
+    };
+    const json = JSON.stringify(mark).replace(/&/g, "&amp;").replace(/</g, "&lt;");
+    return `<metadata id="${MARK_ID}">${json}</metadata>`;
+}
+function markPlot(svg, style) {
+    const text = markText(style);
+    if (MARK.test(svg)) return svg.replace(MARK, ()=>text);
+    const open = /<svg\b[^>]*>/.exec(svg);
+    if (!open) return svg;
+    const at = open.index + open[0].length;
+    return svg.slice(0, at) + text + svg.slice(at);
+}
+const rgbOf = (hex)=>{
+    const n = parseInt(hex.slice(1), 16);
+    return [
+        n >> 16 & 255,
+        n >> 8 & 255,
+        n & 255
+    ];
+};
+const hexOf = ([r, g, b])=>`#${[
+        r,
+        g,
+        b
+    ].map((v)=>Math.min(255, Math.max(0, Math.round(v))).toString(16).padStart(2, "0")).join("").toUpperCase()}`;
+const ON_THE_LINE = 1.5;
+function colourMatcher(from, to) {
+    const exact = new Map();
+    const lines = [];
+    const same = (a, b)=>a.toUpperCase() === b.toUpperCase();
+    const pair = (a, b)=>{
+        if (!a || !b) return;
+        const key = a.toUpperCase();
+        if (!exact.has(key)) exact.set(key, b.toUpperCase());
+    };
+    const line = (a, b, a2, b2)=>{
+        if (same(a, b)) return;
+        lines.push({
+            from: [
+                rgbOf(a),
+                rgbOf(b)
+            ],
+            to: [
+                rgbOf(a2),
+                rgbOf(b2)
+            ]
+        });
+    };
+    const other = (i)=>to.palette[i % to.palette.length];
+    from.palette.forEach((color, i)=>pair(color, other(i)));
+    pair(from.accent, to.accent);
+    for (const name of [
+        "ink",
+        "muted",
+        "paper",
+        "surface",
+        "border"
+    ]){
+        pair(from[name], to[name]);
+    }
+    from.sequential.forEach((color, i)=>pair(color, to.sequential[i]));
+    from.diverging.forEach((color, i)=>pair(color, to.diverging[i]));
+    line(from.sequential[0], from.sequential[1], to.sequential[0], to.sequential[1]);
+    line(from.diverging[0], from.diverging[1], to.diverging[0], to.diverging[1]);
+    line(from.diverging[1], from.diverging[2], to.diverging[1], to.diverging[2]);
+    line(from.ink, from.paper, to.ink, to.paper);
+    line(from.muted, from.paper, to.muted, to.paper);
+    line(from.accent, from.paper, to.accent, to.paper);
+    line(from.accent, from.ink, to.accent, to.ink);
+    from.palette.forEach((color, i)=>{
+        line(color, from.paper, other(i), to.paper);
+        line(color, from.ink, other(i), to.ink);
+        const next = from.palette[i + 1];
+        if (next) line(color, next, other(i), other(i + 1));
+    });
+    const onLine = (c)=>{
+        let best = null;
+        for (const candidate of lines){
+            const [a, b] = candidate.from;
+            const d = [
+                b[0] - a[0],
+                b[1] - a[1],
+                b[2] - a[2]
+            ];
+            const length2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            const raw = ((c[0] - a[0]) * d[0] + (c[1] - a[1]) * d[1] + (c[2] - a[2]) * d[2]) / length2;
+            const t = Math.min(1, Math.max(0, raw));
+            const far = Math.hypot(c[0] - (a[0] + t * d[0]), c[1] - (a[1] + t * d[1]), c[2] - (a[2] + t * d[2]));
+            if (far <= ON_THE_LINE && (!best || far < best.far - 1e-9)) best = {
+                far,
+                line: candidate,
+                t
+            };
+        }
+        if (!best) return null;
+        const [a, b] = best.line.to;
+        const { t } = best;
+        return hexOf([
+            a[0] + t * (b[0] - a[0]),
+            a[1] + t * (b[1] - a[1]),
+            a[2] + t * (b[2] - a[2])
+        ]);
+    };
+    const known = new Map();
+    return (hex)=>{
+        const key = hex.toUpperCase();
+        let found = known.get(key);
+        if (found === undefined) {
+            found = exact.get(key) ?? onLine(rgbOf(key));
+            known.set(key, found);
+        }
+        return found;
+    };
+}
+function recolourer(from, to) {
+    const match = colourMatcher(from, to);
+    return (hex)=>match(hex) ?? hex;
+}
+const HEX = /#[0-9a-fA-F]{6}\b/g;
+function swapColours(svg, swap) {
+    return svg.replace(/<(?!image\b|metadata\b|\/)[^>]+>/g, (tag)=>tag.includes("#") ? tag.replace(HEX, swap) : tag);
+}
+function recolourPlot(svg, style) {
+    const mark = plotMark(svg);
+    if (!mark || mark.key === style.key) return null;
+    const swap = recolourer(mark.colors, style.colors);
+    return markPlot(swapColours(svg, swap), style);
+}
+const LIVE = "+live";
+function plotStyleNote(key, live) {
+    return live ? `${key}${LIVE}` : key;
+}
+function drawnKey(note) {
+    return note.endsWith(LIVE) ? note.slice(0, -LIVE.length) : note;
+}
+function layoutOf(key) {
+    return key.split("/").slice(1, 4).join("/");
+}
+function needsRedraw(note, key) {
+    if (!note || !key) return false;
+    if (!note.endsWith(LIVE)) return note !== key;
+    return layoutOf(drawnKey(note)) !== layoutOf(key);
+}
+
+return { colourMatcher, markPlot, plotMark, recolourPlot, plotStyleNote };
+})();
+const plots = (() => {
+const { colourMatcher, markPlot, plotMark, recolourPlot } = svg;
+const MAX_SVG_BYTES = 1_000_000;
+function isSvg(blob) {
+    return blob.type === "image/svg+xml";
+}
+async function compactPlot(plot) {
+    if (!isSvg(plot) || plot.size <= MAX_SVG_BYTES) return plot;
+    try {
+        return await svgToPng(plot);
+    } catch (error) {
+        console.warn("Could not turn a large SVG plot into a PNG:", error);
+        return plot;
+    }
+}
+async function svgToPng(svg, scale = 2) {
+    const url = URL.createObjectURL(svg);
+    try {
+        const image = new Image();
+        image.decoding = "async";
+        image.src = url;
+        await image.decode();
+        const [width, height] = viewBoxSize(await svg.slice(0, 2000).text()) ?? [
+            image.naturalWidth,
+            image.naturalHeight
+        ];
+        if (!width || !height) throw new Error("The SVG has no size.");
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.round(width * scale);
+        canvas.height = Math.round(height * scale);
+        const context = canvas.getContext("2d");
+        if (!context) throw new Error("Canvas 2D context is unavailable.");
+        context.drawImage(image, 0, 0, canvas.width, canvas.height);
+        return await new Promise((resolve, reject)=>canvas.toBlob((blob)=>blob ? resolve(blob) : reject(new Error("Could not encode the PNG.")), "image/png"));
+    } finally{
+        URL.revokeObjectURL(url);
+    }
+}
+function viewBoxSize(head) {
+    const match = /viewBox=['"]\s*[-\d.]+[\s,]+[-\d.]+[\s,]+([\d.]+)[\s,]+([\d.]+)/.exec(head);
+    return match ? [
+        Number(match[1]),
+        Number(match[2])
+    ] : null;
+}
+const INNER_PNG = /(<image\b[^>]*?href=['"])(data:image\/png;base64,[A-Za-z0-9+/=]+)(['"])/g;
+const A_SCALE = 0.9;
+function bytesOf(base64) {
+    const text = atob(base64);
+    const bytes = new Uint8Array(text.length);
+    for(let i = 0; i < text.length; i++)bytes[i] = text.charCodeAt(i);
+    return bytes;
+}
+async function recolourPng(dataUrl, match) {
+    const blob = new Blob([
+        bytesOf(dataUrl.slice(dataUrl.indexOf(",") + 1))
+    ], {
+        type: "image/png"
+    });
+    const bitmap = await createImageBitmap(blob, {
+        colorSpaceConversion: "none"
+    });
+    try {
+        const canvas = document.createElement("canvas");
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+        const context = canvas.getContext("2d", {
+            willReadFrequently: true
+        });
+        if (!context) return null;
+        context.drawImage(bitmap, 0, 0);
+        const image = context.getImageData(0, 0, canvas.width, canvas.height);
+        const { data } = image;
+        const known = new Map();
+        let seen = 0;
+        let ours = 0;
+        let changed = false;
+        for(let i = 0; i < data.length; i += 4){
+            if (data[i + 3] === 0) continue;
+            seen++;
+            const from = data[i] << 16 | data[i + 1] << 8 | data[i + 2];
+            let to = known.get(from);
+            if (to === undefined) {
+                const hex = match(`#${from.toString(16).padStart(6, "0")}`);
+                to = hex ? parseInt(hex.slice(1), 16) : null;
+                known.set(from, to);
+            }
+            if (to === null) continue;
+            ours++;
+            if (to === from) continue;
+            changed = true;
+            data[i] = to >> 16;
+            data[i + 1] = to >> 8 & 255;
+            data[i + 2] = to & 255;
+        }
+        if (!changed || ours < seen * A_SCALE) return null;
+        context.putImageData(image, 0, 0);
+        return canvas.toDataURL("image/png");
+    } finally{
+        bitmap.close();
+    }
+}
+async function plotInDesign(svg, style) {
+    const mark = plotMark(svg);
+    const swapped = recolourPlot(svg, style);
+    if (!mark || swapped === null) return null;
+    if (typeof document === "undefined" || !swapped.includes("<image")) return swapped;
+    const match = colourMatcher(mark.colors, style.colors);
+    const found = Array.from(swapped.matchAll(INNER_PNG));
+    const made = await Promise.all(found.map(([, , png])=>recolourPng(png, match).catch(()=>null)));
+    let at = 0;
+    return swapped.replace(INNER_PNG, (whole, before, _png, after)=>{
+        const png = made[at++];
+        return png ? `${before}${png}${after}` : whole;
+    });
+}
+async function plotBlobInDesign(plot, style) {
+    if (!isSvg(plot)) return plot;
+    try {
+        const made = await plotInDesign(await plot.text(), style);
+        return made === null ? plot : new Blob([
+            made
+        ], {
+            type: "image/svg+xml"
+        });
+    } catch (error) {
+        console.warn("Could not put a plot in the document's design:", error);
+        return plot;
+    }
+}
+async function markPlots(images, style) {
+    const marked = await Promise.all(images.map(async (image)=>isSvg(image) ? new Blob([
+            markPlot(await image.text(), style)
+        ], {
+            type: "image/svg+xml"
+        }) : image));
+    return {
+        images: marked,
+        live: marked.length > 0 && marked.every(isSvg)
+    };
+}
+const texts = new Map();
+const MAX_TEXTS = 60;
+function plotText(url) {
+    let text = texts.get(url);
+    if (!text) {
+        text = fetch(url).then(async (response)=>{
+            if (!response.ok) throw new Error(`The plot didn't load (${response.status}).`);
+            if (!(response.headers.get("content-type") ?? "").includes("image/svg+xml")) {
+                void response.body?.cancel().catch(()=>undefined);
+                return null;
+            }
+            const svg = await response.text();
+            return plotMark(svg) ? svg : null;
+        });
+        text.catch(()=>texts.delete(url));
+        texts.set(url, text);
+        if (texts.size > MAX_TEXTS) texts.delete(Array.from(texts.keys())[0]);
+    }
+    return text;
+}
+const made = new Map();
+function plotUrlInDesign(url, style) {
+    const key = `${style.key} ${url}`;
+    let entry = made.get(key);
+    if (!entry) {
+        const result = plotText(url).then(async (svg)=>{
+            if (svg === null) return {
+                url: null,
+                live: false
+            };
+            const text = await plotInDesign(svg, style);
+            if (text === null) return {
+                url: null,
+                live: true
+            };
+            return {
+                url: URL.createObjectURL(new Blob([
+                    text
+                ], {
+                    type: "image/svg+xml"
+                })),
+                live: true
+            };
+        });
+        entry = {
+            result,
+            users: 0
+        };
+        made.set(key, entry);
+        result.catch(()=>made.delete(key));
+    }
+    const mine = entry;
+    clearTimeout(mine.drop);
+    mine.users++;
+    let released = false;
+    return {
+        result: mine.result,
+        release: ()=>{
+            if (released) return;
+            released = true;
+            if (--mine.users > 0) return;
+            mine.drop = setTimeout(()=>{
+                if (made.get(key) === mine) made.delete(key);
+                void mine.result.then(({ url: copy })=>copy && URL.revokeObjectURL(copy)).catch(()=>undefined);
+            }, 15_000);
+        }
+    };
+}
+
+return { svgToPng, plotInDesign, MAX_SVG_BYTES };
+})();
+const { resolveStyle, DEFAULT_DOC_STYLE } = look;
+/** The design that R draws in. */
+export const LIGHT = resolveStyle(DEFAULT_DOC_STYLE, 'light');
+export const MOST = plots.MAX_SVG_BYTES;
+export const mark = (text) => svg.markPlot(text, LIGHT);
+export const base64 = (blob) => new Promise((done, fail) => {
+  const reader = new FileReader();
+  reader.onload = () => done(reader.result.slice(reader.result.indexOf(',') + 1));
+  reader.onerror = () => fail(reader.error);
+  reader.readAsDataURL(blob);
+});
+/** The design a plot is in, by its mark, for a light or a dark page. */
+function design(key, mode) {
+  const [preset, chartFont, gridlines, textSize, , ...own] = key.split('/');
+  const accent = own.length % 2 ? own.shift() : undefined;
+  return resolveStyle({ preset, chartFont, gridlines, textSize, accent, paper: own[0], ink: own[1] }, mode);
+}
+/** A plot's picture for a light or a dark page, as a PNG in base64. */
+export async function face(text, mode) {
+  const found = svg.plotMark(text);
+  const now = found ? (await plots.plotInDesign(text, design(found.key, mode))) ?? text : text;
+  const root = /<svg\b[^>]*\bviewBox=(['"])\s*0[\s,]+0[\s,]+([\d.]+)[\s,]+([\d.]+)\s*\1[^>]*>/.exec(now);
+  if (!root) return base64(await plots.svgToPng(new Blob([now], { type: 'image/svg+xml' })));
+  const w = Number(root[2]), h = Number(root[3]);
+  // WebKit draws a plot before the fonts inside it are there, and leaves its words out. So a letter of each
+  // font stands in a strip under the plot, and the plot is drawn again until all of them are seen.
+  const fonts = ['Inter', 'Newsreader'].filter((f) => now.includes('font-family: "' + f + '"')).flatMap((f) => (/font-weight: (?:bold|[67]00)/.test(now) ? [[f, 400], [f, 700]] : [[f, 400]]));
+  const strip = 24;
+  const open = root[0].replace(/\s(?:width|height|viewBox)=(['"]).*?\1/g, '').replace('<svg', `<svg width="${w}" height="${h + strip}" viewBox="0 0 ${w} ${h + strip}"`);
+  const end = now.lastIndexOf('</svg>');
+  const letters = fonts.map(([f, weight], i) => `<text x="${i * 24 + 2}" y="${h + 19}" style="font-family:'${f}';font-weight:${weight};font-size:20px;fill:#808080">H</text>`).join('');
+  const whole = now.slice(0, root.index) + open + now.slice(root.index + root[0].length, end)
+    + `<rect x="0" y="${h}" width="${w}" height="${strip}" style="fill:#FFFFFF;stroke:none"/>${letters}</svg>`;
+  const url = URL.createObjectURL(new Blob([whole], { type: 'image/svg+xml' }));
+  try {
+    const image = new Image();
+    image.src = url;
+    await image.decode();
+    const scale = Math.min(2, 4000 / w, 4000 / h);
+    const canvas = document.createElement('canvas'), test = document.createElement('canvas');
+    test.width = Math.max(1, fonts.length * 24);
+    test.height = strip;
+    const seen = test.getContext('2d', { willReadFrequently: true });
+    for (let tries = 0; ; tries++) {
+      seen.clearRect(0, 0, test.width, strip);
+      seen.drawImage(image, 0, -h, w, h + strip);
+      const there = fonts.every((_, i) => seen.getImageData(i * 24, 0, 24, strip).data.some((v, k) => k % 4 === 0 && v < 200));
+      if (there || tries >= 100) break;
+      await new Promise((done) => setTimeout(done, 15));
+    }
+    canvas.width = Math.round(w * scale);
+    canvas.height = Math.round(h * scale);
+    canvas.getContext('2d').drawImage(image, 0, 0, w * scale, (h + strip) * scale);
+    return base64(await new Promise((done, fail) => canvas.toBlob((blob) => (blob ? done(blob) : fail(new Error('The plot could not be drawn.'))), 'image/png')));
+  } finally { URL.revokeObjectURL(url); }
+}
+"###

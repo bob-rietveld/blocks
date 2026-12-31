@@ -302,7 +302,7 @@ priv fn address(src: str, pictures: Pictures) -> str needs { std.sys.Fs } {
         .Near => "images/$src"
         .Inside { dir } => {
             let data = std.sys.Fs.read("$dir/images/$src") catch { _ => return "" }
-            let kind = if src.ends_with(".jpg") || src.ends_with(".jpeg") { "jpeg" } else if src.ends_with(".gif") { "gif" } else if src.ends_with(".webp") { "webp" } else { "png" }
+            let kind = if src.ends_with(".jpg") || src.ends_with(".jpeg") { "jpeg" } else if src.ends_with(".gif") { "gif" } else if src.ends_with(".webp") { "webp" } else if src.ends_with(".svg") { "svg+xml" } else { "png" }
             "data:image/$kind;base64,${std.enc.base64_str(data, .Standard)}"
         }
     }

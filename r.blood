@@ -27,15 +27,16 @@ pub enum RAsk {
 pub enum RNews {
     /// What R is busy with for a block.
     Doing { id: u64, what: str }
+    /// `faces` has for each plot that is an SVG its pictures, for the light and for the dark page.
     /// `broken` says that R isn't there for a next run.
-    Done { id: u64, text: str, plots: Vec<Vec<u8>>, failed: bool, broken: bool }
+    Done { id: u64, text: str, plots: Vec<Vec<u8>>, faces: Vec<Vec<Vec<u8>>>, failed: bool, broken: bool }
     /// R ended. What was asked up to number `last` won't come.
     Ended { last: u64, why: str }
 }
 
 /// A line from the helper.
 @derive(std.Json)
-priv struct RLine { id: u64, state: str, text: str = "", failed: bool = false, plots: Vec<str> = [], error: str = "", broken: bool = false }
+priv struct RLine { id: u64, state: str, text: str = "", failed: bool = false, plots: Vec<str> = [], faces: Vec<Vec<str>> = [], error: str = "", broken: bool = false }
 
 /// News in a line from the helper, or none when it isn't one.
 pub fn r_news(line: str) -> Option<RNews> {
@@ -46,10 +47,15 @@ pub fn r_news(line: str) -> Option<RNews> {
         "loading" => .Some(.Doing { id: l.id, what: "Loading ${l.text}…" })
         "running" => .Some(.Doing { id: l.id, what: "Running…" })
         "done" => {
-            let plots: Vec<Vec<u8>> = []
-            for p in l.plots { plots.push(std.enc.base64_decode_vec(std.bytes.of_str(p), .Standard) catch { _ => continue }) }
+            let (plots, faces): (Vec<Vec<u8>>, Vec<Vec<Vec<u8>>>) = ([], [])
+            for i in 0..l.plots.len() {
+                plots.push(std.enc.base64_decode_vec(std.bytes.of_str(l.plots[i]), .Standard) catch { _ => continue })
+                let own: Vec<Vec<u8>> = []
+                if i < l.faces.len() { for f in l.faces[i] { own.push(std.enc.base64_decode_vec(std.bytes.of_str(f), .Standard) catch { _ => [] }) } }
+                faces.push(move own)
+            }
             let text = if l.error.is_empty() { cut_output(l.text) } else { "! Error: ${l.error}" }
-            .Some(.Done { id: l.id, text: move text, plots: move plots, failed: l.failed || !l.error.is_empty(), broken: l.broken })
+            .Some(.Done { id: l.id, text: move text, plots: move plots, faces: move faces, failed: l.failed || !l.error.is_empty(), broken: l.broken })
         }
         _ => .None
     }
