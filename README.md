@@ -117,7 +117,7 @@ You need a Mac with Apple silicon, macOS 15 or later, Apple's command line tools
 open Blocks.app
 ```
 
-The build is signed for local use only. `tools/release.sh` makes a zip of it, about 3.5 MB. To give that to other people without a warning from macOS, it has to be signed and notarized with an Apple developer account.
+The build is signed for local use only. Run `tools/certificate.sh` once to make a certificate for that in your keychain; without it, macOS asks for your password again after every build, before Blocks can read your Claude key. `tools/release.sh` makes a zip of it, about 3.5 MB. To give that to other people without a warning from macOS, it has to be signed and notarized with an Apple developer account.
 
 ## Not there yet
 
