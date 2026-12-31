@@ -104,7 +104,7 @@ priv fn State.fetch_file(mut s: State, key: u64) {
     s.bring(key, .Choose, url, f.file)
 }
 
-priv fn State.bring(mut s: State, key: u64, aim: Aim, url: str, name: str) {
+pub fn State.bring(mut s: State, key: u64, aim: Aim, url: str, name: str) {
     let trial = !s.desk.server.is_empty() && is_trial(s.desk.server)
     if url.starts_with("http://") && !trial { s.data.say = "Only addresses that start with https:// can be fetched."; return }
     let page = s.pages[s.open].file.clone()
@@ -118,7 +118,7 @@ pub fn State.beat_data(mut s: State) {
     let any = false
     for b in s.ed.blocks { if b.kind is .R { any = true; break } }
     // Without R code on the page there may be no R yet, and then it isn't fetched just for this.
-    if !any { return }
+    if !any && !s.r_there { return }
     for f in s.data.list.shown() {
         if f.counted || f.have != f.sha || !worth_reading(f) || !s.data.tried.insert("read ${f.sha}") { continue }
         let run = s.pending(about_code(copy_name(f.sha, f.format), f.format))
@@ -271,12 +271,22 @@ pub fn State.on_data(mut s: State, press: DataPress, mut cmds: ui.Cmds<Msg>) nee
 }
 
 /// A person changed the list: what was refused before may go now.
-priv fn State.data_changed(mut s: State) needs { std.sys.Fs } { s.data.refused = Set.new(); s.save_data() }
+pub fn State.data_changed(mut s: State) needs { std.sys.Fs } { s.data.refused = Set.new(); s.save_data() }
 
-priv fn State.keep(mut s: State, key: u64, aim: Aim, path: str) {
+pub fn State.keep(mut s: State, key: u64, aim: Aim, path: str) {
     let page = s.pages[s.open].file.clone()
     let _ = s.data.doing.insert(doing_name(page, key))
     s.data.jobs.push(.Keep { dir: s.dir.clone(), page: move page, key, aim, path: path.clone() })
+}
+
+/// Gives a data file another name. Answers why not, or nothing.
+pub fn State.name_data(mut s: State, key: u64, name: str) -> str needs { std.sys.Fs } {
+    let .Some(i) = s.data.list.find(key) else { return "" }
+    if !is_data_word(name) { return "Use lowercase letters, numbers and underscores, starting with a letter, up to 40 of them." }
+    if has_word(s.data.list.names(key), name) { return "Another data file of this page has that name." }
+    s.data.list.files[i].name = name.clone()
+    s.data_changed()
+    ""
 }
 
 /// Return in the field, or the button beside it.
@@ -285,12 +295,9 @@ priv fn State.data_go(mut s: State) needs { std.sys.Fs } {
     match s.data.ask {
         .None => {}
         .Name => {
-            let .Some(i) = s.data.list.find(s.data.at) else { s.data.ask = .None; return }
-            if !is_data_word(text) { s.data.say = "Use lowercase letters, numbers and underscores, starting with a letter, up to 40 of them."; return }
-            if has_word(s.data.list.names(s.data.at), text) { s.data.say = "Another data file of this page has that name."; return }
-            s.data.list.files[i].name = move text
+            let why = s.name_data(s.data.at, text)
+            if !why.is_empty() { s.data.say = move why; return }
             s.data.ask = .None
-            s.data_changed()
         }
         .Web => {
             let (url, why) = data_address(text)
@@ -332,8 +339,9 @@ priv fn settle_copy(dir: str, part: str, file: str, url: str) -> Result<Copy, st
     let printed = said_by("/usr/bin/shasum", ["-a", "256", part.clone()]) ?? ""
     let sha = if printed.len() >= 64 && printed.is_char_boundary(64) { printed[0..64].clone() } else { "" }
     if !is_print(sha) { return .Err("$file couldn't be read.") }
+    let heads = if format == "csv" { heads_in(said_by("/usr/bin/head", ["-n", "1", part.clone()]) ?? "") } else { [] }
     std.sys.Fs.rename(part, "$dir/data/${copy_name(sha, format)}") catch { _ => return .Err("$file couldn't be kept on this Mac.") }
-    .Ok(Copy { file: file.clone(), format: move format, size: st.len, sha: move sha, url: url.clone() })
+    .Ok(Copy { file: file.clone(), format: move format, size: st.len, sha: move sha, url: url.clone(), heads: move heads })
 }
 
 priv fn first_bytes(path: str) -> str needs { std.sys.Process } { said_by("/usr/bin/head", ["-c", "4", path.clone()]) ?? "" }

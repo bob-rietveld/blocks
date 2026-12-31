@@ -14,7 +14,8 @@ key with a local stand-in. Scripts with Cmd+C, X or V touch the real clipboard.
 
 `BLOCKS_TEST_PICK=file:file` answers the panels that ask for a picture or documents. `BLOCKS_TEST_SAVE=/tmp/out` answers the
 panel to export, and keeps printing from opening the browser. `BLOCKS_RESOURCES` is the folder `resources` when the program
-isn't in an app. A script that opens the preview shows a real window. Deleting a page puts its file in the real Trash.
+isn't in an app. A script that opens the preview shows a real window. Deleting a page puts its file in the real Trash,
+unless `BLOCKS_TEST_TRASH` names another folder.
 
 ## Look, bar, search and help
 
@@ -29,8 +30,22 @@ isn't in an app. A script that opens the preview shows a real window. Deleting a
   path. Pages go in as lines of JSON. With a fourth word there is no window, and the address goes to standard output.
 - `help.blood` is the chat. `resources/help` has Substance's guide, copied by `tools/guide.sh PATH_TO_SUBSTANCE`, and
   `blocks.md` about this app: **when a feature changes, change `blocks.md` in the same pull request.** What was said is only
-  added to (`past`), and answers go back as they came, or Claude refuses them. Tools may only do what can be undone and
-  stays on this Mac.
+  added to (`past`), and answers go back as they came, or Claude refuses them. What it can do is
+  in `hands.blood`: **when a person can do something new in the app, give the chat a tool for it.** Tools may only do what can
+  be undone and stays on this Mac, or what the person does themself in the app without being asked, such as folders that also
+  change in Substance. Sending and publishing keep their button. Files and addresses are only used when the person wrote them
+  in the chat, since pages can hold words of somebody else. A tool that takes a while gives a `Wait`.
+- `script.blood` writes a page as text for Claude and reads it back, for Cmd+J and for the chat. Every kind of block needs a
+  form there and in `FORMS` (`guide.blood`), or Claude would lose it. `check.blood` finds what Substance would refuse or show
+  as broken. 
+- `resources/skills` has Blocks' own skills, which Claude always gets: five for writing, for Cmd+J and the chat, and `tasks.md` for
+  the chat, which has tools. They started from Substance's `convex/designSkills.ts`, but R, data, widgets, references and
+  dashboards work differently here. **When one of those changes, change the skill.** Their R examples have to run in Blocks.
+- An R from a saved session can break when DuckDB and a package that isn't in the session are used together: "call_indirect",
+  "Out of bounds memory access" or "Maximum call stack size exceeded", and after it nothing works. Why isn't known: memory, the
+  table of functions and the linker's state come back exactly. `heal` in `rpage.blood` then starts a clean R, does again what was
+  run before, and saves a session with the package.
+- `design.blood` has the design of plots and diagrams, with Substance's three presets (`convex/docStyleConfig.ts` there).
 
 ## Voice
 

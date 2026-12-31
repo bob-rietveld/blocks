@@ -163,9 +163,11 @@ async function start() {
   let s = null;
   try {
     const answer = await fetch('saved/head');
+    if (afresh && answer.status === 200) former = (await answer.json()).names ?? [];
+    else
     if (answer.status === 200) s = await answer.json();
   } catch { s = null; }
-  former = s?.names ?? [];
+  if (!afresh) former = s?.names ?? [];
   if (s && s.key === key) {
     webR = await revive(s).catch(() => null);
     if (webR) { saved = s; stale = Date.now() - s.made > 14 * 86_400_000; return; }
@@ -252,6 +254,17 @@ async function lay(data, codes) {
   if (code === told) return;
   await webR.evalRVoid(code);
   told = code;
+}
+
+/** Gives plots the design of the page. A wide plot is shown smaller than it is drawn, so its letters are larger. */
+let worn = '', widened = 1;
+async function dressPlots(style, wide) {
+  if (!style) return;
+  if (style !== worn) { await webR.evalRVoid(style); worn = style; widened = 1; }
+  const zoom = Math.max(1, wide);
+  if (zoom === widened) return;
+  await webR.evalRVoid(`getOption("substance.plot.zoom")(${zoom.toFixed(3)})`);
+  widened = zoom;
 }
 
 /** Packages that were asked for, and those that turned out not to exist. */
@@ -381,8 +394,52 @@ async function save(names) {
   if (!works) throw new Error('The session does not work.');
 }
 
+/** What was run in this R, for when it has to be done again. */
+let past = [];
+/** Whether R has to start without the saved session. */
+let afresh = false;
+/** What the web view says when R itself broke, not the code. After it, nothing that R does is right. */
+const isTrap = (e) => /call_indirect|out of bounds|call stack size|unreachable|null function|memory access/i.test(String(e?.message ?? e));
+
+/** An R from a saved session can break when DuckDB and a package that wasn't in the session are used together.
+    Starts a clean one, and does again what was run before. The session that is saved after it has the package. */
+async function heal() {
+  const again = past;
+  past = [];
+  afresh = true;
+  try { webR.close(); } catch {}
+  webR = ready = saved = null;
+  placed.clear();
+  told = worn = '';
+  widened = 1;
+  await begin();
+  for (const job of again) {
+    const shelter = await new webR.Shelter();
+    try { await evaluate(job, shelter, false); past.push(job); }
+    catch (e) { if (isTrap(e)) throw e; }
+    finally { await shelter.purge().catch(() => {}); }
+  }
+}
+
+/** Runs the code of a block in the R of its page. */
+async function evaluate({ code, page, data = [], codes = [], style = '', paper = 'white' }, shelter, first = true) {
+  const o = optionsOf(code);
+  if (!first) {
+    await install(code);
+    if (data.length || told) await lay(data, codes);
+    await dressPlots(style, sizeOf(o).width / 720);
+  }
+  const env = await shelter.evalR(`get(".blocks_page", envir = as.environment("substance"))(${quoted(page)})`);
+  const got = await shelter.captureR(`get(".substance_run", envir = as.environment("substance"))(${quoted(code)}, environment())`, {
+    env, withAutoprint: true, captureStreams: true, captureConditions: false,
+    captureGraphics: { ...sizeOf(o), bg: paper },
+  });
+  if (!first) for (const image of got.images) image.close();
+  return got;
+}
+
 async function run(job) {
-  const { id, code, page, data = [], codes = [] } = job;
+  const { id, code, data = [], codes = [], style = '' } = job;
   const o = optionsOf(code);
   const out = { id, state: 'done', text: '', failed: false, plots: [], error: '' };
   let shelter = null, begun = isOff(o.eval);
@@ -392,15 +449,24 @@ async function run(job) {
       front = id;
       await begin();
       begun = true;
-      const note = await install(code);
-      if (data.length || told) await lay(data, codes);
-      await say({ id, state: 'running', text: '' });
-      shelter = await new webR.Shelter();
-      const env = await shelter.evalR(`get(".blocks_page", envir = as.environment("substance"))(${quoted(page)})`);
-      const got = await shelter.captureR(`get(".substance_run", envir = as.environment("substance"))(${quoted(code)}, environment())`, {
-        env, withAutoprint: true, captureStreams: true, captureConditions: false,
-        captureGraphics: { ...sizeOf(o), bg: 'white' },
-      });
+      let note = '', got;
+      for (let tries = 0; ; tries++) {
+        try {
+          note = await install(code);
+          if (data.length || told) await lay(data, codes);
+          await dressPlots(style, sizeOf(o).width / 720);
+          await say({ id, state: 'running', text: '' });
+          shelter = await new webR.Shelter();
+          got = await evaluate(job, shelter);
+          past.push(job);
+          break;
+        } catch (e) {
+          if (tries || !saved || !isTrap(e)) throw e;
+          shelter = null;
+          await say({ id, state: 'starting', text: '' });
+          await heal();
+        }
+      }
       const lines = got.output.filter((x) => x.type === 'stdout' || x.type === 'stderr');
       out.failed = lines.some((x) => x.type === 'stderr' && /^Error\b/.test(String(x.data)));
       out.text = shown(o, note + lines.map((x) => (x.type === 'stderr' ? '! ' : '') + String(x.data)).join('\n'));

@@ -189,7 +189,7 @@ pub fn object_source(json: str) -> str {
         "rvalue" => "`r ${t.text}`"
         "footnote" => "^[${t.text}]"
         "citation" => t.text.clone()
-        "crossref" => "@${t.text}"
+        "crossref" => if attr_in(t.attrs, "numberOnly") == "true" { "[-@${t.text}]" } else { "@${t.text}" }
         _ => t.text.clone()
     }
 }

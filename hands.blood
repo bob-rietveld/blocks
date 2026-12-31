@@ -1,0 +1,845 @@
+/// What the help chat can do in the app: nearly everything a person can. It reads and changes pages, keeps
+/// folders, takes in documents and data files, runs R and looks at what came out.
+///
+/// Every tool answers in words for Claude. Some take a while, such as running R: those give a `Wait`, and the
+/// answer goes to Claude once `came_back` says so. What readers would see, and what can't be taken back, is left
+/// to the person: the chat only opens the panel for it. Files on the Mac and addresses are only touched when
+/// the person named them in the chat, because pages and documents can hold words of somebody else.
+namespace blocks
+
+/// Blocks at the top of the page that belong together, by the ids of the first and the last, and what they held.
+pub struct PagePart { pub first: str, pub last: str, pub print: str }
+
+pub enum Wait {
+    None
+    /// R code of a page, by the numbers of its runs and the ids of its blocks.
+    Runs { file: str, jobs: Vec<u64>, ids: Vec<str> }
+    /// Data files that are copied or fetched.
+    Files { file: str, keys: Vec<u64> }
+    Document { id: str }
+    Documents
+    /// A picture that is still being made, of a block with this id.
+    Picture { block: str }
+}
+
+/// What a tool answered, or will.
+pub struct Given { pub id: str, pub said: str, pub ok: bool = true, pub wait: Wait = .None, pub since: i64 = 0
+    /// A picture to look at, in base64, and its kind.
+    pub pic: str = "", pub mime: str = "" }
+
+/// How long an answer is waited for, in ms.
+const HAND_WAIT: i64 = 180_000
+/// The most that is told of one thing.
+const MOST_TOLD: u64 = 200_000
+
+pub const HAND_TOOLS: str = r##"
+{"name":"read_page","description":"Reads a page: its text in the forms of a page, with what R gave. Without an id it reads the open one, in numbered parts for edit_page.","input_schema":{"type":"object","properties":{"id":{"type":"string","description":"An id that list_pages gave. Leave out for the open page."}}},"eager_input_streaming":true},
+{"name":"edit_page","description":"Changes the open page. Call read_page first: parts are numbered as they were when you read it, also within one call with more changes. New R code runs at once, and the answer has what it gave. The person sees the change right away and can undo it.","input_schema":{"type":"object","properties":{"title":{"type":"string","description":"A new title, only to change it"},"changes":{"type":"array","items":{"type":"object","properties":{"do":{"type":"string","enum":["replace","insert","remove"]},"part":{"type":"integer","description":"The part to replace or remove, or after which to insert. With insert, 0 is the top of the page and -1 the end."},"through":{"type":"integer","description":"The last part to replace or remove, when it is more than one"},"text":{"type":"string","description":"What comes there, in the forms of a page"}},"required":["do","part"]}}}},"eager_input_streaming":true},
+{"name":"undo","description":"Takes back the last change to the open page, or with redo does it again.","input_schema":{"type":"object","properties":{"redo":{"type":"boolean"}}},"eager_input_streaming":true},
+{"name":"list_pages","description":"Lists the folders and pages in Blocks, with their ids.","input_schema":{"type":"object","properties":{"words":{"type":"string","description":"Only pages with these words in their title or text"}}},"eager_input_streaming":true},
+{"name":"open_page","description":"Opens a page on the person's screen.","input_schema":{"type":"object","properties":{"id":{"type":"string","description":"An id that list_pages gave"}},"required":["id"]},"eager_input_streaming":true},
+{"name":"make_page","description":"Makes a new page and opens it. R code on it runs at once, and the answer has what it gave. The other pages don't change.","input_schema":{"type":"object","properties":{"title":{"type":"string"},"text":{"type":"string","description":"What is under the title, in the forms of a page. May be empty."},"folder":{"type":"string","description":"The id of the folder it goes in"},"with_data":{"type":"boolean","description":"Gives the new page the data files of the page that is open now. A page only has its own data files."}},"required":["title"]},"eager_input_streaming":true},
+{"name":"change_pages","description":"Moves, deletes or puts back pages. A deleted page goes to the Trash of the Mac, and its document in Substance stays. put_back brings back the page that was deleted last, for some seconds.","input_schema":{"type":"object","properties":{"do":{"type":"string","enum":["move","delete","put_back"]},"ids":{"type":"array","items":{"type":"string"},"description":"Ids that list_pages gave"},"folder":{"type":"string","description":"With move, the id of the folder to go to; empty for the top level"}},"required":["do"]},"eager_input_streaming":true},
+{"name":"change_folders","description":"Makes, renames, moves or deletes a folder. What is in a deleted folder moves up and stays. With an account, the folders in Substance follow.","input_schema":{"type":"object","properties":{"do":{"type":"string","enum":["make","rename","move","delete"]},"id":{"type":"string","description":"The folder, unless you make one"},"name":{"type":"string","description":"With make and rename"},"into":{"type":"string","description":"With make and move, the id of the folder it goes in; empty for the top level"}},"required":["do"]},"eager_input_streaming":true},
+{"name":"import_documents","description":"Makes a page of each document: Word, Excel, PowerPoint, OpenDocument, RTF, EPUB, PDF, web pages, CSV and Markdown. Without a path a window opens in which the person chooses.","input_schema":{"type":"object","properties":{"path":{"type":"string","description":"A file or a folder on the Mac, only when the person wrote this path in the chat"},"folder":{"type":"string","description":"The id of the folder in Blocks that the pages go in"}}},"eager_input_streaming":true},
+{"name":"add_data","description":"Adds CSV, TSV or Parquet files to the open page, for R code to read with dataset(\"name\"). Without a path or address a window opens in which the person chooses. The answer has the names and the columns.","input_schema":{"type":"object","properties":{"path":{"type":"string","description":"A file or a folder on the Mac, only when the person wrote this path in the chat"},"url":{"type":"string","description":"The https address of a data file, only when the person wrote it in the chat"}}},"eager_input_streaming":true},
+{"name":"change_data","description":"Renames a data file of the open page, puts a newer file in its place, or takes it off the page. The person's own file doesn't change. When you rename one, change the R code that reads it too.","input_schema":{"type":"object","properties":{"do":{"type":"string","enum":["rename","replace","remove"]},"name":{"type":"string","description":"Its name now"},"to":{"type":"string","description":"With rename, the new name: lowercase letters, numbers and underscores"},"path":{"type":"string","description":"With replace, the newer file, only when the person wrote this path in the chat; otherwise they choose"}},"required":["do","name"]},"eager_input_streaming":true},
+{"name":"add_picture","description":"Puts a picture from the Mac on the open page. Without a path a window opens in which the person chooses.","input_schema":{"type":"object","properties":{"path":{"type":"string","description":"Only when the person wrote this path in the chat"},"after":{"type":"integer","description":"The part of the page after which it goes, as read_page numbered them. Leave out for the end."}}},"eager_input_streaming":true},
+{"name":"run_code","description":"Runs the R code of the open page and answers what it gave. all: from the top down, for when a result depends on code that hasn't run since the page was opened. new: what hasn't run or changed since. stop: stops R, which then starts afresh.","input_schema":{"type":"object","properties":{"what":{"type":"string","enum":["all","new","stop"]}},"required":["what"]},"eager_input_streaming":true},
+{"name":"look_at","description":"Shows you a plot, diagram or picture that is on the open page, to see whether it reads well.","input_schema":{"type":"object","properties":{"part":{"type":"integer","description":"Its part, as read_page numbered them"}},"required":["part"]},"eager_input_streaming":true},
+{"name":"set_design","description":"Chooses the design of plots and diagrams for pages that are only on this Mac. Leave out what stays. Documents of Substance have the design that is chosen there.","input_schema":{"type":"object","properties":{"colours":{"type":"string","enum":["teal","terracotta","blue"]},"letters":{"type":"string","enum":["serif","sans"]},"grid":{"type":"string","enum":["none","faint"]},"text":{"type":"string","enum":["small","medium","large"]},"as_in_substance":{"type":"boolean","description":"Follows the design of the person's publication again"}}},"eager_input_streaming":true},
+{"name":"substance","description":"Lists the person's documents in Substance, or opens one as a page that stays the same as the document.","input_schema":{"type":"object","properties":{"do":{"type":"string","enum":["list","open"]},"id":{"type":"string","description":"With open, an id that list gave"}},"required":["do"]},"eager_input_streaming":true},
+{"name":"show","description":"Shows or changes something in the app. preview: the window with the page as readers get it. publish: the panel to send the page to Substance and publish it, where the person presses the button. data: the data files of the page. documents: the list of documents in Substance. find: find words on the page. shortcuts: the keyboard shortcuts. settings: the settings. light and dark: how the app looks. side_bar: hides or shows the side bar. voice: the panel to turn on dictating and asking out loud. show_code and hide_code: whether the R code of the page shows, or only what it gives. export_web, export_markdown: a window to save the page as a file. print: prints it or saves it as a PDF, from the browser.","input_schema":{"type":"object","properties":{"what":{"type":"string","enum":["preview","publish","data","documents","find","shortcuts","settings","light","dark","side_bar","voice","show_code","hide_code","export_web","export_markdown","print"]}},"required":["what"]},"eager_input_streaming":true}"##
+
+/// What shows while a tool is used.
+pub fn doing_words(name: str) -> str {
+    match name {
+        "read_guide" => "Reading the guide…"
+        "read_page" | "list_pages" => "Reading…"
+        "edit_page" | "add_picture" => "Changing the page…"
+        "make_page" => "Making the page…"
+        "change_pages" | "change_folders" => "Tidying up…"
+        "import_documents" => "Importing…"
+        "add_data" | "change_data" => "Getting the data…"
+        "run_code" => "Running the R code…"
+        "look_at" => "Looking at the picture…"
+        "substance" => "Asking Substance…"
+        _ => "Thinking a bit more…"
+    }
+}
+
+// --- What Claude gave ---------------------------------------------------------------
+
+priv fn whole_in(json: str, name: str, other: i64) -> i64 {
+    let c = std.json.Cursor.new(json).field(name) catch { _ => return other }
+    let raw = std.text.from_utf8_slice(c.raw() catch { _ => return other }) catch { _ => return other }
+    std.num.parse_i64(raw.trim().replace("\"", "")) catch { _ => other }
+}
+
+priv fn yes_in(json: str, name: str) -> bool {
+    let c = std.json.Cursor.new(json).field(name) catch { _ => return false }
+    let raw = std.text.from_utf8_slice(c.raw() catch { _ => return false }) catch { _ => return false }
+    raw.trim() == "true"
+}
+
+priv fn has_field(json: str, name: str) -> bool { let _ = std.json.Cursor.new(json).field(name) catch { _ => return false }; true }
+
+/// The elements of a list, each as JSON.
+priv fn list_in(json: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let all = std.json.Cursor.new(json).field(name) catch { _ => return out }
+    while true {
+        let next = all.next_elem() catch { _ => return out }
+        let .Some(c) = next else { return out }
+        out.push(std.text.from_utf8_slice(c.raw() catch { _ => return out }) catch { _ => return out })
+    }
+    out
+}
+
+priv fn text_of_json(raw: str) -> str { std.json.decode<str>(raw) catch { _ => "" } }
+
+// --- A page in parts ----------------------------------------------------------------
+
+/// Where the parts of a page start and end. The title is none of them.
+pub fn pieces_of(blocks: [Block]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = 1
+    while i < blocks.len {
+        let end = i + 1
+        while end < blocks.len {
+            let b = blocks[end]
+            let row = blocks[i].col is .Some(c) && b.col is .Some(d) && c.list == d.list
+            let nested = blocks[i].col is .None && b.col is .None && b.depth > 0
+            let list = blocks[i].col is .None && b.col is .None && blocks[i].kind.is_list() && b.kind.is_list()
+            if !row && !nested && !list { break }
+            end += 1
+        }
+        out.push((i, end))
+        i = end
+    }
+    out
+}
+
+priv fn cut_told(text: str) -> str {
+    if text.len() <= MOST_TOLD { return text.clone() }
+    "${text[0..text.floor_char_boundary(MOST_TOLD)]}\n\n(There is more, but this is all that fits.)"
+}
+
+priv fn part_print(blocks: [Block]) -> str { std.enc.hex_str(std.crypto.sha256(to_script(blocks, false)))[0..24].clone() }
+
+/// The open page for Claude, and what its numbers stand for.
+pub fn numbered(blocks: [Block]) -> (str, Vec<PagePart>) {
+    let out = "Title: ${std.json.encode(title_of(blocks))}\n"
+    let all: Vec<PagePart> = []
+    for (from, to) in pieces_of(blocks) {
+        let some: Vec<Block> = [blocks[i].clone() for i in from..to]
+        all.push(PagePart { first: some[0].id.clone(), last: some[some.len() - 1].id.clone(), print: part_print(some) })
+        out.push("\n<part n=\"${all.len()}\">\n${to_script(some, true)}\n</part>\n")
+    }
+    if all.is_empty() { out.push("\nThe page is empty.\n") }
+    (move out, move all)
+}
+
+/// One change: blocks from one place up to another make way for others.
+pub struct Swap { pub from: u64, pub to: u64, pub text: str }
+
+/// The page after some changes, with the ids of what is new on it. Or what is wrong with them.
+pub fn swapped(page: [Block], move swaps: Vec<Swap>, data: [str], lenient: bool) -> Result<(Vec<Block>, Vec<str>), Vec<str>> {
+    swaps.sort_by { a, b => (a.from * 2 + if a.to > a.from { 1 } else { 0 }).cmp(b.from * 2 + if b.to > b.from { 1 } else { 0 }) }
+    for i in 1..swaps.len() { if swaps[i].from < swaps[i - 1].to { return .Err(["Two of the changes are about the same part. Make one of them."]) } }
+    let wrong: Vec<str> = []
+    let kept: Vec<Block> = []
+    let gone: Vec<Block> = []
+    let news: Vec<Vec<Block>> = []
+    let at: u64 = 0
+    for w in swaps {
+        for i in at..w.from { kept.push(page[i].clone()) }
+        let old: Vec<Block> = [page[i].clone() for i in w.from..w.to]
+        for b in old { gone.push(b.clone()) }
+        let (new, lost) = read_script(w.text.trim(), page)
+        for id in lost { wrong.push("There is no block $id on the page to keep.") }
+        if new.len() > 1 && new[0].kind is .H1 && new[0].text.trim() == title_of(page) { new = new.slice(1, new.len()) }
+        carry_over(mut new, old)
+        news.push(move new)
+        at = w.to
+    }
+    for i in at..page.len { kept.push(page[i].clone()) }
+    for k in 0..news.len() {
+        let rest = [b.clone() for b in kept]
+        for j in 0..news.len() { if j != k { for b in news[j] { rest.push(b.clone()) } } }
+        for p in problems(news[k], rest, data) { if !wrong.contains(p) { wrong.push(p.clone()) } }
+    }
+    // What the rest of the page still speaks of has to stay.
+    let all_new: Vec<Block> = []
+    for n in news { for b in n { all_new.push(b.clone()) } }
+    named_still(gone, all_new, kept, mut wrong)
+    if !wrong.is_empty() && !lenient { return .Err(move wrong) }
+    let out = [b.clone() for b in page]
+    let fresh: Vec<str> = []
+    // From the end, so that the places before it stay the same.
+    let k = swaps.len()
+    while k > 0 {
+        k -= 1
+        let w = swaps[k]
+        let listed = false
+        for i in w.from..w.to { if out[i].kind is .Refs { listed = true } }
+        let new = if listed { news[k].clone() } else { join_works(mut out, news[k].clone()) }
+        for _ in w.from..w.to { let _ = out.remove(w.from) catch { _ => break } }
+        for i in 0..new.len() {
+            let b = new[i].clone()
+            // An id of its own from the start, so that it is found again when its code ran.
+            if b.id.is_empty() { b.id = "n${std.enc.hex_str(std.crypto.sha256("$k $i ${w.from} ${page.len} ${part_print(page)} ${b.text}"))[0..20]}" }
+            fresh.push(b.id.clone())
+            out.insert(w.from + i, move b) catch { _ => {} }
+        }
+    }
+    if out.len() == 1 { out.push(Block {}) }
+    .Ok((move out, move fresh))
+}
+
+// --- What R gave --------------------------------------------------------------------
+
+/// What came out of R blocks, in words.
+pub fn gave_words(blocks: [Block], ids: [str]) -> str {
+    let out = ""
+    for b in blocks {
+        if !(b.kind is .R) || !is_among(ids, b.id) { continue }
+        let text = to_script([b.clone()], true)
+        let more = if text.len() > 12_000 { "${text[0..text.floor_char_boundary(12_000)]}\n(cut off)" } else { text }
+        out.push("$more\n\n")
+        if b.gave is .None { out.push("(This block gave no result.)\n\n") }
+    }
+    let values: Vec<str> = []
+    for b in blocks {
+        for x in b.extras {
+            let t = thing_of(x)
+            if t.kind != "rvalue" || attr_in(t.attrs, "evaluated") != t.text { continue }
+            let line = if attr_in(t.attrs, "status") == "error" { "- `r ${t.text}` gave an error: ${attr_in(t.attrs, "error")}" } else { "- `r ${t.text}` is ${attr_in(t.attrs, "value")}" }
+            if values.len() < 60 && !values.contains(line) { values.push(move line) }
+        }
+    }
+    if !values.is_empty() { out.push("Values in the text:\n${std.text.join(values, "\n")}\n") }
+    out
+}
+
+// --- Doing it -----------------------------------------------------------------------
+
+/// Whether a word is over at a place in a text.
+priv fn ends_there(text: str, at: u64) -> bool {
+    if at >= text.len() { return true }
+    for mark in [" ", "\n", "\t", ",", ";", ":", "!", "?", ")", "\"", "'", ">", "`", "”", "’", "»"] {
+        if at + mark.len() > text.len() { continue }
+        let same = true
+        for i in 0..mark.len() { if text.byte(at + i) != mark.byte(i) { same = false } }
+        if same { return true }
+    }
+    false
+}
+
+/// Whether a path or an address stands in a text, whole: a folder above a file that was named isn't named.
+pub fn is_named(text: str, words: str) -> bool {
+    if words.trim().len() < 2 { return false }
+    let from: u64 = 0
+    while true {
+        let at = text.find_from(words, from) catch { _ => return false }
+        let end = at + words.len()
+        if end < text.len() && text.byte(end) == '/' && !words.ends_with("/") { end += 1 }
+        if end < text.len() && text.byte(end) == '.' { end += 1 }
+        let quoted = false
+        for mark in ["“", "‘", "«"] { if at >= mark.len() && text.is_char_boundary(at - mark.len()) && text[(at - mark.len())..at] == mark { quoted = true } }
+        let before = at == 0 || quoted || !(is_alnum(text.byte(at - 1)) || text.byte(at - 1) == '/' || text.byte(at - 1) == '.' || text.byte(at - 1) == '~')
+        if before && ends_there(text, end) { return true }
+        from = at + 1
+        while from < text.len() && !text.is_char_boundary(from) { from += 1 }
+    }
+    false
+}
+
+/// Whether the person wrote this in the chat.
+priv fn State.person_said(s: State, words: str) -> bool {
+    for t in s.help.turns { if t.mine && is_named(t.text, words) { return true } }
+    false
+}
+
+/// The files at a path that the person wrote: that one, or those of these kinds in a folder. Or why not.
+priv fn State.files_at(s: State, path: str, kinds: [str]) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Env } {
+    let home = std.os.env("HOME") catch { _ => "" }
+    let t = path.trim().clone()
+    while t.len() > 1 && t.ends_with("/") { t = t[0..(t.len() - 1)].clone() }
+    let short = if !home.is_empty() && t.starts_with("$home/") { "~${t[home.len()..t.len()]}" } else { t.clone() }
+    let long = if !home.is_empty() && t.starts_with("~/") { "$home${t[1..t.len()]}" } else { t.clone() }
+    if !s.person_said(t) && !s.person_said(short) && !s.person_said(long) { return .Err("The person didn't write that path in the chat, so it can't be used. Leave the path out, and they choose in a window.") }
+    let full = if t.starts_with("~/") { "$home${t[1..t.len()]}" } else { t }
+    if !full.starts_with("/") || full.contains("/../") || full.ends_with("/..") { return .Err("That isn't a whole path. Leave it out, and the person chooses in a window.") }
+    let st = std.sys.Fs.stat(full) catch { _ => return .Err("There is nothing at that path, or Blocks may not read it. Leave it out, and the person chooses in a window.") }
+    let there = std.sys.Fs.list(full) catch { _ => return if fits_kind(full, kinds) { .Ok([full]) } else { .Err("That kind of file can't be used here. These can: ${std.text.join([k.clone() for k in kinds], ", ")}.") } }
+    let _ = st
+    let out: Vec<str> = []
+    for f in there { if !f.name.starts_with(".") && fits_kind(f.name, kinds) { out.push("$full/${f.name}") } }
+    out.sort()
+    if out.is_empty() { return .Err("There is no file in that folder that can be used here.") }
+    if out.len() > 30 { return .Err("There are ${out.len()} files in that folder, and 30 at once is the most. Leave the path out, and the person chooses in a window.") }
+    .Ok(move out)
+}
+
+priv fn fits_kind(name: str, kinds: [str]) -> bool { let n = lower(name); for k in kinds { if n.ends_with(".$k") { return true } }; false }
+
+const DATA_KINDS: [str; 5] = ["csv", "tsv", "txt", "parquet", "pq"]
+const PICTURE_KINDS: [str; 8] = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff"]
+
+priv fn no(id: str, why: str) -> Given { Given { id: id.clone(), said: why.clone(), ok: false } }
+priv fn yes(id: str, said: str) -> Given { Given { id: id.clone(), said: said.clone() } }
+
+const COVERED: str = "Another panel is open in the app. The person has to close it first."
+const STUCK: str = "The open page couldn't be saved, so it can't be left right now."
+
+/// The blocks that parts from one to another stand for now. Or why they can't be used.
+priv fn State.found_parts(s: State, from: i64, to: i64) -> Result<(u64, u64), str> {
+    if !s.is_open(s.help.parts_of) { return .Err("Call read_page first: the page that is open now is another one than you read.") }
+    if from < 1 || to < from || to > s.help.parts.len().to_i64() { return .Err("There is no part ${if from < 1 { from } else { to }}. The page had ${s.help.parts.len()} parts when you read it.") }
+    let (a, z) = (s.help.parts[(from - 1).to_u64()].first.clone(), s.help.parts[(to - 1).to_u64()].last.clone())
+    let (first, last): (Option<u64>, Option<u64>) = (.None, .None)
+    for i in 0..s.ed.blocks.len() { if s.ed.blocks[i].id == a { first = .Some(i) }; if s.ed.blocks[i].id == z { last = .Some(i) } }
+    if first is .Some(x) && last is .Some(y) && y >= x {
+        let end = y + 1
+        // Each part has to be as it was, or somebody's typing would be lost.
+        let at = x
+        for (p, q) in pieces_of(s.ed.blocks) {
+            if p < x || p >= end { continue }
+            let some: Vec<Block> = [s.ed.blocks[i].clone() for i in p..q]
+            let known = false
+            for n in (from - 1).to_u64()..to.to_u64() { if s.help.parts[n].print == part_print(some) { known = true } }
+            if p != at || !known { return .Err("The page changed since you read it. Call read_page again.") }
+            at = q
+        }
+        if at == end { return .Ok((x, end)) }
+    }
+    .Err("The page changed since you read it. Call read_page again.")
+}
+
+/// Waits for the R blocks that run now.
+priv fn State.wait_runs(mut s: State, id: str, said: str, ids: Vec<str>) -> Given needs { std.sys.Clock } {
+    let jobs: Vec<u64> = [b.job for b in s.ed.blocks if b.job != 0 && is_among(ids, b.id)]
+    if jobs.is_empty() { return yes(id, said) }
+    Given { id: id.clone(), said: said.clone(), wait: .Runs { file: s.pages[s.open].file.clone(), jobs: move jobs, ids: ids.clone() }, since: std.time.wall_ns() / 1_000_000 }
+}
+
+/// Runs the new code among these blocks, and that above it that it may need.
+priv fn State.run_fresh(mut s: State, id: str, said: str, fresh: Vec<str>, mut cmds: ui.Cmds<Msg>) -> Given needs { std.sys.Clock } {
+    let ran: Vec<str> = []
+    for i in 0..s.ed.blocks.len() {
+        let b = s.ed.blocks[i]
+        if !(b.kind is .R) || !is_among(fresh, b.id) { continue }
+        if b.gave is .Some(g) && g.code == b.text { continue }
+        ran.push(b.id.clone())
+    }
+    if ran.is_empty() {
+        // Values in new text are asked of R at once, when it is there.
+        let new: Vec<Block> = [b.clone() for b in s.ed.blocks if is_among(fresh, b.id)]
+        let asks = asked_values(new)
+        if asks.is_empty() || !s.r_there { return yes(id, said) }
+        s.ask_values(move asks)
+        s.hand_over()
+        return Given { id: id.clone(), said: said.clone(), wait: .Runs { file: s.pages[s.open].file.clone(), jobs: [], ids: [] }, since: std.time.wall_ns() / 1_000_000 }
+    }
+    for i in 0..s.ed.blocks.len() { if is_among(ran, s.ed.blocks[i].id) { s.run_block(i, mut cmds) } }
+    s.wait_runs(id, said, ran)
+}
+
+/// How many times Claude may be sent back with what is wrong, before the page takes it as it is.
+const TRIES: u64 = 2
+
+priv fn wrong_words(wrong: [str]) -> str { let l: Vec<str> = ["- $w" for w in wrong]; std.text.join(l, "\n") }
+
+priv fn State.edit_page(mut s: State, u: Use, mut cmds: ui.Cmds<Msg>) -> Given needs { Ruler, std.sys.Clock } {
+    if s.is_covered() { return no(u.id, COVERED) }
+    // Also for what goes at the top or the end: it must be the page that Claude thinks it is.
+    if !s.is_open(s.help.parts_of) { return no(u.id, "Call read_page first: the page that is open now is another one than you read. Nothing was changed.") }
+    let swaps: Vec<Swap> = []
+    let last = s.help.parts.len().to_i64()
+    for c in list_in(u.input, "changes") {
+        let (part, text) = (whole_in(c, "part", -2), attr_in(c, "text"))
+        match attr_in(c, "do") {
+            "insert" => {
+                if text.trim().is_empty() { return no(u.id, "An insert needs text. Nothing was changed.") }
+                let at = if part == 0 { 1 } else if part == -1 || (part == last && last == 0) { s.ed.blocks.len() } else { match s.found_parts(part, part) { .Ok(r) => r.1, .Err(why) => return no(u.id, "$why Nothing was changed.") } }
+                // An empty line at the end is only there to type on.
+                let n = s.ed.blocks.len()
+                let from = if at == n && n > 1 && s.ed.blocks[n - 1].kind is .Text && s.ed.blocks[n - 1].text.is_empty() && s.ed.blocks[n - 1].depth == 0 && s.ed.blocks[n - 1].col is .None { n - 1 } else { at }
+                swaps.push(Swap { from, to: at, text: move text })
+            }
+            "replace" | "remove" => {
+                let gone = attr_in(c, "do") == "remove"
+                if !gone && text.trim().is_empty() { return no(u.id, "A replace needs text. Use remove to take a part away. Nothing was changed.") }
+                let (from, to) = match s.found_parts(part, whole_in(c, "through", part)) { .Ok(r) => r, .Err(why) => return no(u.id, "$why Nothing was changed.") }
+                swaps.push(Swap { from, to, text: if gone { "" } else { move text } })
+            }
+            _ => return no(u.id, "A change is a replace, an insert or a remove. Nothing was changed.")
+        }
+    }
+    let title = folder_name(attr_in(u.input, "title"))
+    if swaps.is_empty() && title.is_empty() { return no(u.id, "There was nothing to change.") }
+    let lenient = s.help.misses >= TRIES
+    let (blocks, fresh) = match swapped(s.ed.blocks, move swaps, s.data_names(), lenient) {
+        .Ok(got) => (got.0.clone(), got.1.clone())
+        .Err(wrong) => { s.help.misses += 1; return no(u.id, "Nothing was changed, because this is wrong:\n${wrong_words(wrong)}\nMend it and call edit_page again.") }
+    }
+    s.help.misses = 0
+    s.menu = .None
+    s.link_open = false
+    let before = s.ed.snap()
+    if !title.is_empty() { let t = Block.new(.Title, title); t.id = blocks[0].id.clone(); t.attrs = blocks[0].attrs.clone(); blocks[0] = move t }
+    s.ed.blocks = move blocks
+    s.ed.keep_from(move before)
+    s.ed.tidy()
+    let at: u64 = 0
+    for i in 0..s.ed.blocks.len() { if fresh.len() > 0 && s.ed.blocks[i].id == fresh[fresh.len() - 1] { at = i } }
+    for i in 0..s.ed.blocks.len() { if is_among(fresh, s.ed.blocks[i].id) { at = i; break } }
+    s.ed.go(Pos { block: at, at: 0 }, false)
+    s.laid = 0
+    s.edited(mut cmds)
+    let said = "Changed. Call read_page before you change it again."
+    if s.sync.base is .Some(b) && !b.may_edit { said.push(" The person may only read this document in Substance, so the change stays on this Mac.") }
+    s.run_fresh(u.id, said, fresh, mut cmds)
+}
+
+priv fn State.make_a_page(mut s: State, u: Use, mut cmds: ui.Cmds<Msg>) -> Given needs { Ruler, std.sys.Fs, std.sys.Clock } {
+    let (title, text, folder) = (folder_name(attr_in(u.input, "title")), attr_in(u.input, "text"), attr_in(u.input, "folder"))
+    if s.is_covered() { return no(u.id, COVERED) }
+    if !folder.is_empty() && !s.has_folder(folder) { return no(u.id, "There is no folder with that id. Call list_pages.") }
+    let files: Vec<DataFile> = if yes_in(u.input, "with_data") { s.data.list.shown() } else { [] }
+    let names: Vec<str> = [f.name.clone() for f in files]
+    let page: Vec<Block> = [Block.new(.Title, title)]
+    let (blocks, fresh) = match swapped(page, [Swap { from: 1, to: 1, text: text.clone() }], names, s.help.misses >= TRIES) {
+        .Ok(got) => (got.0.clone(), got.1.clone())
+        .Err(wrong) => { s.help.misses += 1; return no(u.id, "No page was made, because this is wrong:\n${wrong_words(wrong)}${if names.is_empty() && text.contains("dataset(") { "\nWith with_data the new page gets the data files of the open one." } else { "" }}\nMend it and call make_page again.") }
+    }
+    if !s.can_leave() { return no(u.id, STUCK) }
+    s.help.misses = 0
+    s.add_page_of(move blocks)
+    if !folder.is_empty() { s.shelf.tree.move_page(s.pages[s.open].file.clone(), folder); s.shelf.tree.reveal(folder); s.save_tree() }
+    if !files.is_empty() {
+        for f in files {
+            let one = DataFile { key: s.data.list.next_key(), name: f.name.clone(), file: f.file.clone(), format: f.format.clone(), size: f.size, sha: f.sha.clone(), url: f.url.clone(), have: f.have.clone(), weight: f.weight, counted: f.counted, rows: f.rows, columns: f.columns.clone() }
+            s.data.list.files.push(move one)
+        }
+        s.save_data()
+    }
+    s.save()
+    s.layout()
+    let (_, parts) = numbered(s.ed.blocks)
+    s.help.parts = move parts
+    s.help.parts_of = s.pages[s.open].file.clone()
+    s.run_fresh(u.id, "Made and opened, with the id ${s.pages[s.open].file}.", fresh, mut cmds)
+}
+
+pub fn State.has_folder(s: State, id: str) -> bool { s.shelf.tree.find(id) is .Some(i) && !s.shelf.tree.folders[i].gone }
+
+/// The folders and pages as a list.
+priv fn State.all_pages(s: State, words: str) -> str {
+    let w = lower(words.trim())
+    let out = ""
+    if w.is_empty() {
+        for f in s.shelf.tree.folders { if !f.gone { out.push("- folder ${f.id}: ${std.json.encode(f.name)}${if s.has_folder(f.up) { ", in ${f.up}" } else { "" }}${if f.book { ", a book" } else { "" }}\n") } }
+        if !out.is_empty() { out.push("\n") }
+    }
+    let n: u64 = 0
+    for i in 0..s.pages.len() {
+        let p = s.pages[i]
+        if !w.is_empty() && !lower(p.title).contains(w) && !lower(p.text).contains(w) { continue }
+        n += 1
+        if n > 400 { continue }
+        let up = s.shelf.tree.up_of(p.file)
+        out.push("- page ${p.file}: ${std.json.encode(if i == s.open { title_of(s.ed.blocks) } else { p.title.clone() })}${if up.is_empty() { "" } else { ", in $up" }}${if p.doc.is_empty() { "" } else { ", also in Substance" }}${if i == s.open { ", open now" } else { "" }}\n")
+    }
+    if n > 400 { out.push("and ${n - 400} more; look for words to find one\n") }
+    if n == 0 { out.push("No page has these words.") }
+    out
+}
+
+priv fn State.page_at(s: State, id: str) -> Option<u64> {
+    for i in 0..s.pages.len() { if s.pages[i].file == id { return .Some(i) } }
+    .None
+}
+
+priv fn State.change_pages(mut s: State, u: Use) -> Given needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let ids: Vec<str> = [text_of_json(x) for x in list_in(u.input, "ids")]
+    let what = attr_in(u.input, "do")
+    if s.is_covered() { return no(u.id, COVERED) }
+    if what == "put_back" {
+        let .Some(g) = s.front.gone else { return no(u.id, "There is no page to put back any more. A page that was deleted is in the Trash of the Mac.") }
+        let file = g.file.clone()
+        s.put_back_page()
+        return if s.is_open(file) { yes(u.id, "The page is back and open.") } else { no(u.id, "The page couldn't be put back. It is in the Trash of the Mac.") }
+    }
+    if ids.is_empty() { return no(u.id, "Say which pages, by their ids.") }
+    for id in ids { if s.page_at(id) is .None { return no(u.id, "There is no page with the id $id. Nothing was changed.") } }
+    match what {
+        "move" => {
+            let to = attr_in(u.input, "folder")
+            if !to.is_empty() && !s.has_folder(to) { return no(u.id, "There is no folder with that id. Call list_pages.") }
+            s.unstick()
+            for id in ids { s.move_thing(.Page { file: id.clone() }, to) }
+            yes(u.id, "Moved.")
+        }
+        "delete" => {
+            let done: u64 = 0
+            for id in ids {
+                let .Some(i) = s.page_at(id) else { continue }
+                if i != s.open && (!s.can_leave() || !s.show(i)) { return no(u.id, "$done of ${ids.len()} pages are in the Trash. $STUCK") }
+                s.drop_page()
+                if s.page_at(id) is .Some(_) { return no(u.id, "$done of ${ids.len()} pages are in the Trash. The next one couldn't be deleted.") }
+                done += 1
+            }
+            yes(u.id, if done == 1 { "It is in the Trash of the Mac, and Undo at the bottom of the window puts it back for some seconds." } else { "$done pages are in the Trash of the Mac." })
+        }
+        _ => no(u.id, "Pages can be moved, deleted or put back.")
+    }
+}
+
+priv fn State.change_folders(mut s: State, u: Use) -> Given needs { std.sys.Fs, std.sys.Clock } {
+    let (what, id, name, into) = (attr_in(u.input, "do"), attr_in(u.input, "id"), folder_name(attr_in(u.input, "name")), attr_in(u.input, "into"))
+    if s.is_covered() { return no(u.id, COVERED) }
+    if !into.is_empty() && !s.has_folder(into) { return no(u.id, "There is no folder with the id $into. Call list_pages.") }
+    if what != "make" && !s.has_folder(id) { return no(u.id, "There is no folder with that id. Call list_pages.") }
+    s.unstick()
+    match what {
+        "make" => {
+            if name.is_empty() { return no(u.id, "A folder needs a name.") }
+            let new = "f${std.time.wall_ns() / 1000}"
+            while s.shelf.tree.find(new) is .Some(_) { new.push("0") }
+            s.shelf.tree.add(new, name, into)
+            s.shelf.tree.reveal(new)
+            s.save_tree()
+            yes(u.id, "Made, with the id $new.")
+        }
+        "rename" => {
+            if name.is_empty() { return no(u.id, "A folder needs a name.") }
+            s.shelf.tree.rename(id, name)
+            s.save_tree()
+            yes(u.id, "Renamed.")
+        }
+        "move" => {
+            if !s.shelf.tree.can_go(id, into) { return no(u.id, "A folder can't go in itself.") }
+            s.move_thing(.Folder { id }, into)
+            yes(u.id, "Moved.")
+        }
+        "delete" => {
+            if s.shelf.tree.find(id) is .Some(i) { if s.shelf.tree.folders[i].book { return no(u.id, "This is a book, and books can only be deleted in Substance itself.") } }
+            s.shelf.tree.drop(id)
+            s.save_tree()
+            yes(u.id, "Deleted. What was in it moved up.")
+        }
+        _ => no(u.id, "Folders can be made, renamed, moved or deleted.")
+    }
+}
+
+priv fn State.import_all(mut s: State, u: Use) -> Given needs { ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let (path, folder) = (attr_in(u.input, "path"), attr_in(u.input, "folder"))
+    if s.is_covered() { return no(u.id, COVERED) }
+    if !folder.is_empty() && !s.has_folder(folder) { return no(u.id, "There is no folder with that id. Call list_pages.") }
+    let files = if path.is_empty() { ask_files("Import documents", importer.ENDINGS, true) } else { match s.files_at(path, importer.ENDINGS) { .Ok(l) => l.clone(), .Err(why) => return no(u.id, why) } }
+    if files.is_empty() { return no(u.id, "The person closed the window without choosing a document.") }
+    let out = ""
+    for f in files {
+        if !s.can_leave() { return no(u.id, "$out$STUCK") }
+        let was = s.pages.len()
+        let said = s.import_file(f)
+        out.push("- $said")
+        if s.pages.len() > was {
+            out.push(", as the page ${s.pages[s.open].file}")
+            if !folder.is_empty() { s.shelf.tree.move_page(s.pages[s.open].file.clone(), folder); s.shelf.tree.reveal(folder); s.save_tree() }
+            s.save()
+        }
+        out.push("\n")
+    }
+    s.laid = 0
+    yes(u.id, "$out${if files.len() > 1 { "The last one is open." } else { "" }}")
+}
+
+priv fn State.add_data(mut s: State, u: Use) -> Given needs { ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let (path, url) = (attr_in(u.input, "path"), attr_in(u.input, "url"))
+    if s.is_covered() { return no(u.id, COVERED) }
+    if !s.data.ok { return no(u.id, "The list of data files of this page can't be read, so it can't be changed.") }
+    let n = s.data.list.next_key()
+    let keys: Vec<u64> = []
+    s.data.say = ""
+    if !url.is_empty() {
+        if !s.person_said(url.trim()) { return no(u.id, "The person didn't write that address in the chat, so it isn't fetched. Ask them for it.") }
+        let (to, why) = data_address(url.trim())
+        if to.is_empty() { return no(u.id, why) }
+        s.bring(n, .Add, to, "")
+        keys.push(n)
+    } else {
+        let files = if path.is_empty() { ask_files("Add data files", DATA_KINDS, true) } else { match s.files_at(path, DATA_KINDS) { .Ok(l) => l.clone(), .Err(why) => return no(u.id, why) } }
+        if files.is_empty() { return no(u.id, "The person closed the window without choosing a file.") }
+        for f in files { s.keep(n + keys.len(), .Add, f); keys.push(n + keys.len()) }
+    }
+    Given { id: u.id.clone(), said: "", wait: .Files { file: s.pages[s.open].file.clone(), keys: move keys }, since: std.time.wall_ns() / 1_000_000 }
+}
+
+priv fn State.change_data(mut s: State, u: Use) -> Given needs { ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if s.is_covered() { return no(u.id, COVERED) }
+    if !s.data.ok { return no(u.id, "The list of data files of this page can't be read, so it can't be changed.") }
+    let name = attr_in(u.input, "name")
+    let key: u64 = 0
+    for f in s.data.list.shown() { if f.name == name { key = f.key } }
+    if key == 0 { return no(u.id, "There is no data file with that name on the open page. It has:\n${data_words(s.data.list.shown())}") }
+    match attr_in(u.input, "do") {
+        "rename" => {
+            let why = s.name_data(key, attr_in(u.input, "to"))
+            if why.is_empty() { yes(u.id, "Renamed.") } else { no(u.id, why) }
+        }
+        "remove" => { s.data.list.take_out(key); s.data_changed(); yes(u.id, "It is off the page. The person's own file is still where it was.") }
+        "replace" => {
+            let path = attr_in(u.input, "path")
+            let files = if path.is_empty() { ask_files("Choose the newer file", DATA_KINDS, false) } else { match s.files_at(path, DATA_KINDS) { .Ok(l) => l.clone(), .Err(why) => return no(u.id, why) } }
+            if files.len() != 1 { return no(u.id, if files.is_empty() { "The person closed the window without choosing a file." } else { "That is a folder. Only one file can take the place of another." }) }
+            s.data.say = ""
+            s.keep(key, .Replace, files[0])
+            Given { id: u.id.clone(), said: "", wait: .Files { file: s.pages[s.open].file.clone(), keys: [key] }, since: std.time.wall_ns() / 1_000_000 }
+        }
+        _ => no(u.id, "A data file can be renamed, replaced or removed.")
+    }
+}
+
+priv fn State.add_picture(mut s: State, u: Use, mut cmds: ui.Cmds<Msg>) -> Given needs { Ruler, ui.desktop.Host, std.sys.Env, std.sys.Fs } {
+    let path = attr_in(u.input, "path")
+    if s.is_covered() { return no(u.id, COVERED) }
+    let after = whole_in(u.input, "after", -1)
+    let at = if after == 0 { 1 } else if after < 0 { s.ed.blocks.len() } else { match s.found_parts(after, after) { .Ok(r) => r.1, .Err(why) => return no(u.id, why) } }
+    // By its id, since the person may do something while the window is open.
+    let near = s.ed.blocks[at - 1].id.clone()
+    let files = if path.is_empty() { ask_files("Choose a picture", PICTURE_KINDS, true) } else { match s.files_at(path, PICTURE_KINDS) { .Ok(l) => l.clone(), .Err(why) => return no(u.id, why) } }
+    if files.is_empty() { return no(u.id, "The person closed the window without choosing a picture.") }
+    let place = s.ed.blocks.len()
+    for i in 0..s.ed.blocks.len() { if s.ed.blocks[i].id == near { place = i + 1 } }
+    let new: Vec<Block> = []
+    for f in files { if read_file(f) is .Some(bytes) { if keep_picture(s.dir, bytes, "") is .Some(b) { new.push(b.clone()) } } }
+    if new.is_empty() { return no(u.id, "That picture couldn't be read.") }
+    let before = s.ed.snap()
+    for i in 0..new.len() { s.ed.add(place + i, new[i].clone()) }
+    s.ed.keep_from(move before)
+    s.ed.tidy()
+    s.laid = 0
+    s.edited(mut cmds)
+    yes(u.id, "${if new.len() == 1 { "The picture is" } else { "${new.len()} pictures are" }} on the page. Call read_page before you change the page.")
+}
+
+priv fn State.run_code(mut s: State, u: Use, mut cmds: ui.Cmds<Msg>) -> Given needs { std.sys.Clock } {
+    let what = attr_in(u.input, "what")
+    if what == "stop" { s.restart_r("R was stopped. Variables are gone, so run the code that makes them again."); return yes(u.id, "R stopped and starts afresh.") }
+    if s.is_covered() { return no(u.id, COVERED) }
+    let ids: Vec<str> = []
+    for i in 0..s.ed.blocks.len() {
+        let b = s.ed.blocks[i]
+        if !(b.kind is .R) || b.text.trim().is_empty() { continue }
+        let done = if b.gave is .Some(g) { g.code == b.text } else { false }
+        if what == "new" && done { continue }
+        ids.push(b.id.clone())
+        s.run_block(i, mut cmds)
+    }
+    if ids.is_empty() { return yes(u.id, if what == "new" { "All R code on the page has run already." } else { "There is no R code on the page." }) }
+    s.wait_runs(u.id, "The code ran.", ids)
+}
+
+priv fn State.look_at(s: State, u: Use) -> Given needs { std.sys.Fs, std.sys.Clock } {
+    let n = whole_in(u.input, "part", 0)
+    let (from, to) = match s.found_parts(n, n) { .Ok(r) => r, .Err(why) => return no(u.id, why) }
+    for i in from..to {
+        let b = s.ed.blocks[i]
+        if shown_file(b).is_empty() && (b.job != 0 || (b.kind is .Diagram || b.kind is .Math) && b.lead.is_empty()) { return Given { id: u.id.clone(), said: "", wait: .Picture { block: b.id.clone() }, since: std.time.wall_ns() / 1_000_000 } }
+        if !shown_file(b).is_empty() || b.kind is .Diagram || b.kind is .Math { return s.picture_of(u.id, b) }
+    }
+    no(u.id, "There is no picture in that part, or its code hasn't run yet.")
+}
+
+/// The file of the picture that a block shows.
+priv fn shown_file(b: Block) -> str {
+    let src = if b.kind is .R { if b.gave is .Some(g) && !g.plots.is_empty() { g.plots[g.plots.len() - 1].src.clone() } else { "" } } else { b.src.clone() }
+    if is_picture_name(src) { src } else { "" }
+}
+
+priv fn State.picture_of(s: State, id: str, b: Block) -> Given needs { std.sys.Fs } {
+    let src = shown_file(b)
+    if src.is_empty() { return no(id, if b.lead.is_empty() { "There is no picture." } else { b.lead.clone() }) }
+    let kind = if src.ends_with(".png") { "png" } else if src.ends_with(".jpg") { "jpeg" } else if src.ends_with(".gif") { "gif" } else if src.ends_with(".webp") { "webp" } else { return no(id, "This kind of picture can't be looked at.") }
+    let .Some(bytes) = read_file("${s.dir}/images/$src") else { return no(id, "The picture isn't on this Mac.") }
+    if bytes.len() > 3_500_000 { return no(id, "The picture is too large to look at.") }
+    Given { id: id.clone(), said: "This is how it looks on the page.", pic: std.enc.base64_str(bytes, .Standard), mime: "image/$kind" }
+}
+
+priv fn State.choose_design(mut s: State, u: Use) -> Given needs { std.sys.Fs } {
+    if s.sync.base is .Some(b) && design_in(b.design) is .Some(_) { return no(u.id, "The open page is a document of Substance, which has its own design. It is chosen in Substance, under Settings or in the document's design panel.") }
+    if yes_in(u.input, "as_in_substance") { s.set_look(""); return yes(u.id, "Done. ${s.design().words()}") }
+    let hue = match attr_in(u.input, "colours") { "teal" => "paper", "terracotta" => "clay", "blue" => "graphite", _ => "" }
+    s.pick_design("colours", hue)
+    s.pick_design("letters", attr_in(u.input, "letters"))
+    s.pick_design("grid", attr_in(u.input, "grid"))
+    s.pick_design("text", attr_in(u.input, "text"))
+    yes(u.id, "Chosen. ${s.design().words()} Diagrams follow at once, and plots when their code runs again.")
+}
+
+priv fn State.ask_substance(mut s: State, u: Use, mut cmds: ui.Cmds<Msg>) -> Given needs { std.sys.Fs, std.sys.Clock } {
+    if !s.desk.connected { return no(u.id, "Blocks isn't connected to Substance. The person connects in the panel that show opens with publish.") }
+    if s.is_covered() { return no(u.id, COVERED) }
+    let now = std.time.wall_ns() / 1_000_000
+    if attr_in(u.input, "do") == "list" {
+        s.sync.docs_say = ASKING
+        s.jobs.push(.Desk { want: .List })
+        return Given { id: u.id.clone(), said: "", wait: .Documents, since: now }
+    }
+    let id = attr_in(u.input, "id")
+    let known = false
+    for d in s.sync.docs { if d.id == id { known = true } }
+    if !known { return no(u.id, "There is no document with that id. Use list first.") }
+    if !s.can_leave() { return no(u.id, STUCK) }
+    s.open_doc(id, mut cmds)
+    Given { id: u.id.clone(), said: "", wait: .Document { id }, since: now }
+}
+
+const ASKING: str = "Looking in Substance…"
+
+priv fn State.show_thing(mut s: State, u: Use, mut cmds: ui.Cmds<Msg>) -> Given {
+    let what = attr_in(u.input, "what")
+    if s.is_covered() && what != "light" && what != "dark" { return no(u.id, COVERED) }
+    let msg: Msg = match what {
+        "preview" => .Front { press: .Look }
+        "publish" => .Desk { press: .Open }
+        "data" => .Data { press: .Open }
+        "documents" => .DocsOpen
+        "find" => .Front { press: .Find }
+        "shortcuts" => .Front { press: .Keys }
+        "settings" => .SettingsOpen
+        "light" => .Front { press: .Shade { to: .Light } }
+        "dark" => .Front { press: .Shade { to: .Dark } }
+        "voice" => .Voice { press: .Open }
+        "side_bar" => .Front { press: .Side }
+        "show_code" => .Code { show: true }
+        "hide_code" => .Code { show: false }
+        "export_web" => .Front { press: .Save { web: true } }
+        "export_markdown" => .Front { press: .Save { web: false } }
+        "print" => .Front { press: .Print }
+        _ => return no(u.id, "There is no such thing to show.")
+    }
+    cmds.send(move msg)
+    yes(u.id, match what { "publish" => "The panel is open. The person takes it from there.", "export_web" | "export_markdown" => "A window opens in which the person chooses where the file goes.", "print" => "The browser opens with its print window.", "voice" => "The panel is open. The person turns it on there.", _ => "Done." })
+}
+
+/// Whether a tool works on the page that is open.
+pub fn on_open_page(name: str) -> bool { is_among(["edit_page", "add_data", "change_data", "add_picture", "run_code", "undo", "look_at"], name) }
+
+/// Whether a tool was to open another page and didn't, or not yet.
+pub fn Given.astray(g: Given, name: str) -> bool { is_among(["make_page", "open_page", "import_documents", "substance"], name) && (!g.ok || g.wait is .Document { .. }) }
+
+/// Does what Claude asked for.
+pub fn State.use_tool(mut s: State, u: Use, mut cmds: ui.Cmds<Msg>) -> Given needs { Ruler, ui.desktop.Host, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    match u.name {
+        "read_guide" => {
+            let page = attr_in(u.input, "page")
+            if !page.ends_with(".md") || !is_picture_name(page) { return no(u.id, "There is no such page.") }
+            let text = std.sys.Fs.read_text("${resources()}/help/$page") catch { _ => return no(u.id, "There is no such page.") }
+            yes(u.id, text)
+        }
+        "read_page" => {
+            let id = attr_in(u.input, "id")
+            if id.is_empty() || s.is_open(id) {
+                if s.ai.phase is .Off { s.ed.tidy() }
+                let (text, parts) = numbered(s.ed.blocks)
+                s.help.parts = move parts
+                s.help.parts_of = s.pages[s.open].file.clone()
+                return yes(u.id, cut_told("${s.brief(s.ed.blocks)}\n\n$text"))
+            }
+            if s.page_at(id) is .None { return no(u.id, "There is no page with that id. Call list_pages.") }
+            let .Some((blocks, _)) = read_page(s.dir, id) else { return no(u.id, "That page couldn't be read.") }
+            yes(u.id, cut_told(to_script(blocks, true)))
+        }
+        "edit_page" => s.edit_page(u, mut cmds)
+        "undo" => {
+            if s.is_covered() { return no(u.id, COVERED) }
+            let redo = yes_in(u.input, "redo")
+            if (if redo { s.ed.redo.is_empty() } else { s.ed.undo.is_empty() }) { return no(u.id, if redo { "There is nothing to do again." } else { "There is nothing to undo on this page since it was opened." }) }
+            if redo { s.ed.do_redo() } else { s.ed.do_undo() }
+            s.laid = 0
+            s.edited(mut cmds)
+            yes(u.id, "Done. Call read_page before you change the page.")
+        }
+        "list_pages" => yes(u.id, s.all_pages(attr_in(u.input, "words")))
+        "open_page" => {
+            let .Some(i) = s.page_at(attr_in(u.input, "id")) else { return no(u.id, "There is no page with that id. Call list_pages.") }
+            if i == s.open { return yes(u.id, "It is open already.") }
+            if s.is_covered() { return no(u.id, COVERED) }
+            if !s.can_leave() { return no(u.id, STUCK) }
+            if !s.show(i) { return no(u.id, "That page couldn't be read.") }
+            s.shelf.tree.reveal(s.shelf.tree.up_of(s.pages[i].file))
+            yes(u.id, "Opened.")
+        }
+        "make_page" => s.make_a_page(u, mut cmds)
+        "change_pages" => s.change_pages(u)
+        "change_folders" => s.change_folders(u)
+        "import_documents" => s.import_all(u)
+        "add_data" => s.add_data(u)
+        "change_data" => s.change_data(u)
+        "add_picture" => s.add_picture(u, mut cmds)
+        "run_code" => s.run_code(u, mut cmds)
+        "look_at" => s.look_at(u)
+        "set_design" => s.choose_design(u)
+        "substance" => s.ask_substance(u, mut cmds)
+        "show" => s.show_thing(u, mut cmds)
+        _ => no(u.id, "There is no such tool.")
+    }
+}
+
+/// The answer that was waited for, once it is there.
+pub fn State.came_back(s: State, g: Given, now: i64) -> Option<Given> needs { std.sys.Fs } {
+    let late = now - g.since > HAND_WAIT
+    match g.wait {
+        .None => .Some(g.clone())
+        .Runs { file, jobs, ids } => {
+            let left = false
+            for r in s.runs { if jobs.contains(r.id) || (r.file == file && !r.asks.is_empty()) { left = true } }
+            if left && !late { return .None }
+            let blocks = if s.is_open(file) { s.ed.blocks.clone() } else if read_page(s.dir, file) is .Some(p) { p.0.clone() } else { [] }
+            let gave = gave_words(blocks, ids)
+            if left { return .Some(yes(g.id, "${g.said} R is still busy. The first time it downloads itself and its packages, which can take minutes. What it gives shows on the page by itself. So far:\n\n$gave")) }
+            if gave.is_empty() { return .Some(yes(g.id, g.said)) }
+            .Some(yes(g.id, "${g.said} This is what R gave:\n\n$gave"))
+        }
+        .Files { file, keys } => {
+            let left = false
+            for k in keys { if s.data.doing.contains("$file $k") { left = true } }
+            if left && !late { return .None }
+            if !s.is_open(file) { return .Some(yes(g.id, "The person went to another page. The data files are on the page they came from.")) }
+            let why = s.data.say.clone()
+            let list = "The data files of the page are now:\n${data_words(s.data.list.shown())}"
+            if left { return .Some(yes(g.id, "It is still coming in, and shows under Data once it is there. $list")) }
+            .Some(Given { id: g.id.clone(), said: if why.is_empty() { list } else { "$why $list" }, ok: why.is_empty() || s.data.list.shown().len() > 0 })
+        }
+        .Picture { block } => {
+            for b in s.ed.blocks {
+                if b.id != block { continue }
+                if shown_file(b).is_empty() && !late && (b.job != 0 || !(b.kind is .R) && b.lead.is_empty()) { return .None }
+                return .Some(s.picture_of(g.id, b))
+            }
+            .Some(no(g.id, "That part isn't on the page any more."))
+        }
+        .Document { id } => {
+            if s.pages.len() > s.open && s.pages[s.open].doc == id { return .Some(yes(g.id, "Opened.")) }
+            if s.sync.docs_say == "Opening…" && !late { return .None }
+            .Some(no(g.id, "It couldn't be opened. ${s.sync.docs_say}"))
+        }
+        .Documents => {
+            if s.sync.docs_say == ASKING && !late { return .None }
+            if s.sync.docs.is_empty() { return .Some(no(g.id, if s.sync.docs_say.is_empty() { "There are no documents in Substance." } else { s.sync.docs_say.clone() })) }
+            let out = ""
+            for i in 0..std.num.min(s.sync.docs.len(), 300) { let d = s.sync.docs[i]; out.push("- ${d.id}: ${std.json.encode(d.title)}${if d.folder.is_empty() { "" } else { ", in ${std.json.encode(d.folder)}" }}${if d.may_edit { "" } else { ", read only" }}\n") }
+            .Some(yes(g.id, out))
+        }
+    }
+}
+
+/// What goes back to Claude for a tool.
+pub fn Given.json(g: Given) -> str {
+    let content = if g.pic.is_empty() { std.json.encode(g.said) } else { "[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"${g.mime}\",\"data\":\"${g.pic}\"}},{\"type\":\"text\",\"text\":${std.json.encode(g.said)}}]" }
+    "{\"type\":\"tool_result\",\"tool_use_id\":${std.json.encode(g.id)},\"content\":$content${if g.ok { "" } else { ",\"is_error\":true" }}}"
+}

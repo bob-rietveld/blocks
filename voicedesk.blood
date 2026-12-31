@@ -216,7 +216,7 @@ priv fn State.flush_held(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Ruler } {
     s.put_words(words, mut cmds)
 }
 
-pub fn State.take_voice(mut s: State, move n: VoiceNews, mut cmds: ui.Cmds<Msg>) needs { Ruler, std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn State.take_voice(mut s: State, move n: VoiceNews, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, Ruler, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let now = s.voice.run
     match n {
         .Got { bytes } => { s.voice.bytes = bytes; s.voice.checking = false }

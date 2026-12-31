@@ -421,7 +421,7 @@ pub fn State.take_folders(mut s: State, far: Option<Vec<FarFolder>>) needs { std
 }
 
 /// Does what was chosen in the menu of a row.
-pub fn State.on_side(mut s: State, act: SideAct, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+pub fn State.on_side(mut s: State, act: SideAct, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let menu = std.mem.replace(mut s.shelf.menu, .None)
     let .Some(found) = move menu else { return }
     s.unstick()
