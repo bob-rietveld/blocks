@@ -548,7 +548,7 @@ pub fn State.open_ai(mut s: State) {
     s.ai = Ai { phase: .Asking, base: .Some(s.ed.snap()), run: s.ai.run }
 }
 
-pub fn prompt_id() -> ui.Id { ui.key("root").child("main").child("ai").child("top").child("prompt") }
+pub fn prompt_id() -> ui.Id { ui.key("root").child("main").child("ai").child("top").child("say").child("prompt") }
 pub fn secret_id() -> ui.Id { ui.key("root").child("keys").child("panel").child("secret") }
 
 priv fn State.ai_shown(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Ruler } {
