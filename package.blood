@@ -1,6 +1,6 @@
 Package {
     name: "blocks"
-    version: "1.0.0"
+    version: "1.1.0"
     entry: "blocks.main"
     ffi: Ffi {
         // For the hidden web view that runs R; see engine.blood.
@@ -12,8 +12,19 @@ Package {
             "NSWindow", "initWithContentRect:styleMask:backing:defer:", "setTitle:", "setContentView:", "setReleasedWhenClosed:", "center"
             "makeKeyAndOrderFront:", "orderFrontRegardless", "activateIgnoringOtherApps:", "isVisible", "isMiniaturized"
             "NSDate", "NSAutoreleasePool", "dateWithTimeIntervalSinceNow:", "finishLaunching", "nextEventMatchingMask:untilDate:inMode:dequeue:", "sendEvent:", "drain"
+            // For the helper that listens; see voice.blood.
+            "blocks_voice_run"
         ]
-        macos: Link { frameworks: ["AppKit", "WebKit"] }
+        macos: Link {
+            frameworks: ["AppKit", "WebKit", "Accelerate", "AudioToolbox"]
+            c_sources: [
+                "native/voice.c", "vendor/qwen-asr/qwen_asr.c", "vendor/qwen-asr/qwen_asr_audio.c", "vendor/qwen-asr/qwen_asr_decoder.c", "vendor/qwen-asr/qwen_asr_encoder.c"
+                "vendor/qwen-asr/qwen_asr_kernels.c", "vendor/qwen-asr/qwen_asr_kernels_generic.c", "vendor/qwen-asr/qwen_asr_kernels_neon.c"
+                "vendor/qwen-asr/qwen_asr_safetensors.c", "vendor/qwen-asr/qwen_asr_tokenizer.c"
+            ]
+            include_dirs: ["vendor/qwen-asr"]
+            c_flags: ["-O3", "-DUSE_BLAS", "-DACCELERATE_NEW_LAPACK"]
+        }
     }
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }

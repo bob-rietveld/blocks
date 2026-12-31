@@ -37,7 +37,7 @@ const HELP_TOOLS: str = r##"[
 {"name":"list_pages","description":"Lists the pages in Blocks, with their ids and titles.","input_schema":{"type":"object","properties":{}},"eager_input_streaming":true},
 {"name":"open_page","description":"Opens a page on the person's screen.","input_schema":{"type":"object","properties":{"id":{"type":"string","description":"An id that list_pages gave"}},"required":["id"]},"eager_input_streaming":true},
 {"name":"make_page","description":"Makes a new page from Markdown and opens it. The first line is '# ' and the title. R code that runs goes in a fence that opens with ```{r}. The other pages don't change.","input_schema":{"type":"object","properties":{"markdown":{"type":"string"}},"required":["markdown"]},"eager_input_streaming":true},
-{"name":"show","description":"Shows or changes something in the app. preview: the window with the page as readers get it. publish: the panel to send the page to Substance and publish it, where the person presses the button. data: the data files of the page. documents: the list of documents in Substance. import: the window to choose a document on the Mac. find: find words on the page. shortcuts: the keyboard shortcuts. settings: the settings. light and dark: how the app looks. side_bar: hides or shows the side bar.","input_schema":{"type":"object","properties":{"what":{"type":"string","enum":["preview","publish","data","documents","import","find","shortcuts","settings","light","dark","side_bar"]}},"required":["what"]},"eager_input_streaming":true}
+{"name":"show","description":"Shows or changes something in the app. preview: the window with the page as readers get it. publish: the panel to send the page to Substance and publish it, where the person presses the button. data: the data files of the page. documents: the list of documents in Substance. import: the window to choose a document on the Mac. find: find words on the page. shortcuts: the keyboard shortcuts. settings: the settings. light and dark: how the app looks. side_bar: hides or shows the side bar. voice: the panel to turn on dictating and asking out loud.","input_schema":{"type":"object","properties":{"what":{"type":"string","enum":["preview","publish","data","documents","import","find","shortcuts","settings","light","dark","side_bar","voice"]}},"required":["what"]},"eager_input_streaming":true}
 ]"##
 
 pub const HELP_IDEAS: [str; 4] = ["How do I publish this page?", "How do I add a chart from my own data?", "What does Substance do that Blocks can't?", "Make a page with an outline for a report"]
@@ -260,11 +260,14 @@ priv fn State.now_text(s: State) -> str {
 pub fn State.on_help(mut s: State, press: HelpPress, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Process } {
     match press {
         .Open => { s.help.open = true; s.front.over = .None; s.laid = 0; cmds.focus(help_id()) }
-        .Close => { s.help.open = false; s.laid = 0; cmds.focus(page_id()) }
+        .Close => {
+            if s.voice.to is .Help { s.drop_talk() }
+            s.end_reading()
+            s.help.open = false; s.laid = 0; cmds.focus(page_id()) }
         .New => { s.hush_help(); s.help = Help { open: true, run: s.help.run, stops: s.help.stops.clone(), text: s.help.text.clone() }; cmds.focus(help_id()) }
         .Stop => { s.hush_help(); s.help.past.truncate(s.help.sure); cmds.focus(help_id()) }
         .Idea(at) => { s.help.text = HELP_IDEAS[std.num.min(at, HELP_IDEAS.len - 1)].clone(); s.ask_for_help(mut cmds) }
-        .Send => s.ask_for_help(mut cmds)
+        .Send => { if s.voice.active() && s.voice.to is .Help { cmds.send(.Voice { press: .Stop }); return }; s.ask_for_help(mut cmds) }
         .Roll(by) => { s.help.up = std.num.max(std.num.min(s.help.up - by, s.talk_height()), 0.0) }
         .Follow(url) => s.open_address(url)
     }
@@ -347,6 +350,8 @@ pub fn State.take_help(mut s: State, move n: HelpNews, mut cmds: ui.Cmds<Msg>) n
                 s.help.busy = false
                 s.help.doing = ""
                 if s.help.turns[s.help.turns.len() - 1].text.is_empty() { s.help.turns[s.help.turns.len() - 1].text = "Done." }
+                let said = s.help.turns[s.help.turns.len() - 1].text.clone()
+                s.read_answer(run, said)
                 return
             }
             s.help.rounds += 1
@@ -416,6 +421,7 @@ priv fn State.use_tool(mut s: State, u: Use, mut cmds: ui.Cmds<Msg>) -> (str, bo
                 "settings" => .SettingsOpen
                 "light" => .Front { press: .Shade { to: .Light } }
                 "dark" => .Front { press: .Shade { to: .Dark } }
+                "voice" => .Voice { press: .Open }
                 "side_bar" => .Front { press: .Side }
                 _ => return ("There is no such thing to show.", false)
             }

@@ -1,0 +1,407 @@
+/// Speaking to Blocks, away from the window: fetching the speech model, the helper that listens, and
+/// reading an answer aloud. `voicedesk.blood` has what the person sees.
+///
+/// The model is Rumble-2-Flash of Reson8 (Apache 2.0). It isn't part of the app: a person who wants to speak
+/// has it downloaded. `native/voice.c` records and runs it, in a process of its own. What is said never
+/// leaves this Mac and is never written to disk.
+namespace blocks
+
+/// The helper, started as `blocks --voice-engine FOLDER`.
+extern service Ear { fn listen(dir: std.ffi.CStr, sound: std.ffi.CStr) -> i32 = "blocks_voice_run" }
+
+/// Listens until its input ends. A test gives a sound file in `BLOCKS_TEST_SOUND` for the microphone.
+pub fn run_ear(dir: str) -> u8 needs { Ear, std.mem.Arena, std.sys.Env } {
+    let sound = std.os.env("BLOCKS_TEST_SOUND") catch { _ => "" }
+    let a = std.ffi.CStr.from_str(dir) catch { _ => return 1 }
+    let b = std.ffi.CStr.from_str(sound) catch { _ => return 1 }
+    if Ear.listen(a, b) == 0 { 0 } else { 1 }
+}
+
+// --- The model ----------------------------------------------------------------
+
+/// Always this version, and only when each file is the one that was tried with this app.
+const VOICE_FROM: str = "https://huggingface.co/Reson8/Rumble-2-Flash/resolve/95bd5f9133a2398e5e48a98c089fe48e122bde97"
+
+pub struct VoiceFile { pub name: str, pub size: u64, pub sha: str }
+
+pub const VOICE_FILES: [VoiceFile; 3] = [
+    VoiceFile { name: "LICENSE", size: 11_358, sha: "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }
+    VoiceFile { name: "vocab.json", size: 1_961_918, sha: "c5e356c0638515539c196bca5da724fcf35a91fceaf1a2204c2a7193adc21059" }
+    VoiceFile { name: "model.safetensors", size: 1_017_318_776, sha: "6dc35af40ad150e50767382a9d401eb9af9c3a1ad4e915c61fe05aecfa79a3e1" }
+]
+
+pub fn voice_size() -> u64 { let n: u64 = 0; for f in VOICE_FILES { n += f.size }; n }
+
+/// Where the model is kept: with the pages, as a clean-up of the Mac empties its caches.
+pub fn voice_folder() -> str needs { std.sys.Env } {
+    let other = std.os.env("BLOCKS_VOICE_FOLDER") catch { _ => "" }
+    if !other.is_empty() { return other }
+    let home = std.os.env("HOME") catch { _ => "/tmp" }
+    "$home/Library/Application Support/Blocks/Voice/rumble-2-flash"
+}
+
+/// Whether the whole model is on this Mac. A file only gets its name after it was checked.
+pub fn has_voice(dir: str) -> bool needs { std.sys.Fs } {
+    for f in VOICE_FILES {
+        let st = std.sys.Fs.stat("$dir/${f.name}") catch { _ => return false }
+        if st.len != f.size { return false }
+    }
+    true
+}
+
+pub enum LoadAsk { Fetch { dir: str }, Halt, Drop { dir: str } }
+
+pub enum EarAsk {
+    /// Records until `Stop`, or for a question until the person is silent.
+    Start { run: u64, ask: bool }
+    Stop
+    Cancel { run: u64 }
+    /// Ends the helper, which frees the memory of the model.
+    Quit
+}
+
+pub enum SayAsk { Say { text: str, code: str }, Hush }
+
+pub enum VoiceNews {
+    /// How much of the model is here, in bytes.
+    Got { bytes: u64 }
+    Checking
+    Fetched
+    Missed { why: str }
+    Dropped { ok: bool }
+    /// macOS asks the person whether Blocks may use the microphone.
+    Asking { run: u64 }
+    Hearing { run: u64 }
+    /// How loud it is, from 0 to 100.
+    Level { run: u64, level: u64 }
+    /// The microphone is closed. Words may still come.
+    Closed { run: u64 }
+    Words { run: u64, language: str, text: str }
+    Heard { run: u64 }
+    Deaf { run: u64, why: Deafness }
+    /// The answer was read, or that was stopped.
+    Said
+}
+
+@derive(Copy, Eq, Show)
+pub enum Deafness { Refused, NoMicrophone, NoModel, Broken }
+
+// --- Fetching it --------------------------------------------------------------
+
+/// Settings for curl. The bytes come over its standard output, so that it ends when Blocks does.
+pub fn voice_config(url: str, from: u64, trial: bool) -> str {
+    let at = if from > 0 { "continue-at = $from\n" } else { "" }
+    "url = ${curl_quote(url)}\n${at}location\nmax-redirs = 5\nproto = \"${if trial { "=http" } else { "=https" }}\"\nproto-redir = \"${if trial { "=http" } else { "=https" }}\"\nuser-agent = \"Blocks (Mac app)\"\nfail\nsilent\nconnect-timeout = 20\nspeed-limit = 1000\nspeed-time = 30\n"
+}
+
+priv fn here_of(path: str) -> u64 needs { std.sys.Fs } { let st = std.sys.Fs.stat(path) catch { _ => return 0 }; st.len }
+
+@derive(Copy, Eq)
+priv enum Pull { More, Full, Halted, NoRoom }
+
+/// Goes on with a file where it stopped. Answers when the connection ends.
+priv fn pull(url: str, part: str, size: u64, before: u64, trial: bool, asks: std.sync.Channel<LoadAsk>, news: std.sync.Channel<VoiceNews>) -> Pull needs { std.sys.Process, std.sys.Fs } {
+    let have = here_of(part)
+    if have > size { std.sys.Fs.remove(part) catch { _ => {} }; have = 0 }
+    if have == size { return .Full }
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.args = ["-q", "-K", "-"]
+    let how = std.sys.SpawnOptions.piped()
+    how.stderr = .Null
+    let child = std.sys.spawn_io(cmd, how) catch { _ => return .More }
+    let sent = true
+    child.write_all(voice_config(url, have, trial)) catch { _ => { sent = false } }
+    child.close_stdin()
+    let end: Pull = .More
+    let chunk = std.bytes.Bytes.new()
+    let shown = have
+    if sent {
+        let out = std.sys.Fs.open(part, .Append) catch { _ => { child.abort(); return .NoRoom } }
+        while true {
+            if asks.try_recv().ok() is .Some(a) { if !(a is .Fetch { .. }) { end = .Halted; break } }
+            chunk.clear()
+            let ended = false
+            let late = false
+            let n = child.read_stdout_within(mut chunk, 100_000_000) catch { e => { late = e.kind is .TimedOut; ended = !late; 0 } }
+            if late { continue }
+            if n == 0 || ended { break }
+            have += chunk.len()
+            // More than there should be is something else than the model.
+            if have > size { break }
+            let ok = true
+            std.sys.Fs.write_all(out, chunk.view_of()) catch { _ => { ok = false } }
+            if !ok { end = .NoRoom; break }
+            if have - shown > 2_000_000 { shown = have; let _ = news.send(.Got { bytes: before + have }) }
+        }
+        std.sys.Fs.close(move out) catch { _ => {} }
+    }
+    child.abort()
+    if end is .More && have == size { .Full } else { end }
+}
+
+priv fn sha_of(path: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/shasum")
+    cmd.args = ["-a", "256", path.clone()]
+    let out = std.sys.Process.run(cmd) catch { _ => return "" }
+    if out.stdout.len() >= 64 && out.stdout.is_char_boundary(64) { out.stdout[0..64].clone() } else { "" }
+}
+
+/// Fetches what isn't here yet. Answers what went wrong; none when it was stopped.
+priv fn fetch_voice(dir: str, from: str, trial: bool, asks: std.sync.Channel<LoadAsk>, news: std.sync.Channel<VoiceNews>) -> Option<VoiceNews> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    std.sys.Fs.make_dir_all(dir) catch { _ => return .Some(.Missed { why: "The folder for the model couldn't be made." }) }
+    let before: u64 = 0
+    for f in VOICE_FILES {
+        let (path, part) = ("$dir/${f.name}", "$dir/${f.name}.part")
+        if here_of(path) == f.size { before += f.size; continue }
+        let still: u64 = 0
+        let again = false
+        while true {
+            let was = here_of(part)
+            let got = pull("$from/${f.name}", part, f.size, before, trial, asks, news)
+            match got {
+                .Halted => return .None
+                .NoRoom => return .Some(.Missed { why: "The model couldn't be written to the disk. It needs 1 GB of room." })
+                .Full => {
+                    let _ = news.send(.Checking)
+                    if sha_of(part) == f.sha {
+                        std.sys.Fs.rename(part, path) catch { _ => return .Some(.Missed { why: "The model couldn't be written to the disk." }) }
+                        break
+                    }
+                    std.sys.Fs.remove(part) catch { _ => {} }
+                    let _ = news.send(.Got { bytes: 0 })
+                    if again { return .Some(.Missed { why: "What came isn't the model that belongs here, so it was thrown away. Try again later." }) }
+                    again = true
+                }
+                .More => {
+                    // The connection was lost. What came stays, and it goes on from there.
+                    still = if here_of(part) > was { 0 } else { still + 1 }
+                    if still >= 4 { return .Some(.Missed { why: "The download stopped. Check the internet connection. It goes on where it was." }) }
+                    std.time.sleep(std.time.millis(if trial { 50 } else { 1500 }))
+                }
+            }
+        }
+        before += f.size
+        let _ = news.send(.Got { bytes: before })
+    }
+    .Some(.Fetched)
+}
+
+priv fn load_worker(asks: std.sync.Channel<LoadAsk>, news: std.sync.Channel<VoiceNews>, from: str, trial: bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    while true {
+        let a = asks.recv() catch { _ => return }
+        match a {
+            .Halt => {}
+            .Fetch { dir } => { if fetch_voice(dir, from, trial, asks, news) is .Some(n) { let _ = news.send(if n is .Missed { why } { .Missed { why: why.clone() } } else { .Fetched }) } }
+            .Drop { dir } => {
+                let ok = true
+                for f in VOICE_FILES { for name in [f.name.clone(), "${f.name}.part"] { if std.sys.Fs.exists("$dir/$name") catch { _ => false } { std.sys.Fs.remove("$dir/$name") catch { _ => { ok = false } } } } }
+                let _ = news.send(.Dropped { ok })
+            }
+        }
+    }
+}
+
+// --- Listening ----------------------------------------------------------------
+
+/// News in a line from the helper, or none when it isn't one.
+pub fn ear_news(line: str) -> Option<VoiceNews> {
+    let p = line.split("\t")
+    if p.len() < 2 { return .None }
+    let run = std.num.parse_u64(p[1]) catch { _ => return .None }
+    match p[0] {
+        "ask" => .Some(.Asking { run })
+        "hear" => .Some(.Hearing { run })
+        "level" => { if p.len() < 3 { return .None }; let level = std.num.parse_u64(p[2]) catch { _ => return .None }; .Some(.Level { run, level }) }
+        "off" => .Some(.Closed { run })
+        "text" => { if p.len() < 4 { return .None }; .Some(.Words { run, language: p[2].clone(), text: p[3].clone() }) }
+        "done" => .Some(.Heard { run })
+        "fail" => .Some(.Deaf { run, why: if p.len() < 3 { .Broken } else { match p[2] { "mic" => .Refused, "none" => .NoMicrophone, "model" => .NoModel, _ => .Broken } } })
+        _ => .None
+    }
+}
+
+pub fn ear_line(a: EarAsk) -> str {
+    match a {
+        .Start { run, ask } => "start $run ${if ask { "ask" } else { "talk" }}\n"
+        .Stop => "stop\n"
+        .Cancel { run } => "cancel $run\n"
+        .Quit => ""
+    }
+}
+
+/// Starts the helper for a first recording and serves it. Answers what the next one starts with.
+priv fn serve_ear(first: EarAsk, me: str, dir: str, asks: std.sync.Channel<EarAsk>, news: std.sync.Channel<VoiceNews>) -> Option<EarAsk> needs { std.sys.Process } {
+    let last: u64 = if first is .Start { run, .. } { run } else { return .None }
+    let busy = true
+    let cmd = std.sys.command(me)
+    cmd.args = ["--voice-engine", dir.clone()]
+    let how = std.sys.SpawnOptions.piped()
+    how.stderr = .Null
+    let child = std.sys.spawn_io(cmd, how) catch { _ => { let _ = news.send(.Deaf { run: last, why: .Broken }); return .None } }
+    let ok = true
+    child.write_all(ear_line(first)) catch { _ => { ok = false } }
+    let rest: Vec<u8> = []
+    let chunk = std.bytes.Bytes.new()
+    while ok {
+        // Without a recording there is no news, so this waits for the next one.
+        let next: Option<EarAsk> = if busy { asks.try_recv().ok() } else { (try asks.recv()).ok() }
+        if !busy && next is .None { child.abort(); return .None }
+        if move next is .Some(a) {
+            if a is .Quit { child.abort(); if busy { let _ = news.send(.Heard { run: last }) }; return .None }
+            let gone = child.try_wait() catch { _ => .None }
+            if !busy && gone is .Some(_) { child.abort(); return if a is .Start { .. } { .Some(move a) } else { .None } }
+            if a is .Start { run, .. } { last = run; busy = true }
+            child.write_all(ear_line(a)) catch { _ => { ok = false } }
+            // A recording that was dropped gives no more news.
+            if a is .Cancel { run } { if run >= last { busy = false } }
+            continue
+        }
+        chunk.clear()
+        let ended = false
+        let n = child.read_stdout_within(mut chunk, 30_000_000) catch { e => { ended = !(e.kind is .TimedOut); 1 } }
+        if n == 0 || ended { break }
+        for b in chunk.view_of() {
+            if b != '\n' { rest.push(b); continue }
+            let line = std.text.from_utf8_slice(rest) catch { _ => "" }
+            rest.clear()
+            if ear_news(line) is .Some(n) {
+                if n is .Heard { run } { if run == last { busy = false } }
+                if n is .Deaf { run, .. } { if run == last { busy = false } }
+                let _ = news.send(n.clone())
+            }
+        }
+    }
+    child.abort()
+    let _ = news.send(.Deaf { run: last, why: .Broken })
+    .None
+}
+
+priv fn ear_worker(asks: std.sync.Channel<EarAsk>, news: std.sync.Channel<VoiceNews>, me: str, dir: str) needs { std.sys.Process } {
+    while true {
+        let a = asks.recv() catch { _ => return }
+        let next: Option<EarAsk> = .Some(move a)
+        while next is .Some(first) { next = serve_ear(first, me, dir, asks, news) }
+    }
+}
+
+// --- Reading aloud ------------------------------------------------------------
+
+/// The languages the model names, with the code that the voices of macOS have.
+const TONGUES: [(str, str); 36] = [
+    ("English", "en"), ("Dutch", "nl"), ("German", "de"), ("French", "fr"), ("Spanish", "es"), ("Italian", "it"), ("Portuguese", "pt"), ("Polish", "pl"), ("Swedish", "sv")
+    ("Danish", "da"), ("Norwegian", "nb"), ("Finnish", "fi"), ("Czech", "cs"), ("Slovak", "sk"), ("Slovenian", "sl"), ("Croatian", "hr"), ("Hungarian", "hu"), ("Romanian", "ro")
+    ("Bulgarian", "bg"), ("Greek", "el"), ("Lithuanian", "lt"), ("Catalan", "ca"), ("Ukrainian", "uk"), ("Russian", "ru"), ("Turkish", "tr"), ("Arabic", "ar"), ("Hebrew", "he")
+    ("Hindi", "hi"), ("Bengali", "bn"), ("Tamil", "ta"), ("Thai", "th"), ("Vietnamese", "vi"), ("Indonesian", "id"), ("Japanese", "ja"), ("Korean", "ko"), ("Chinese", "zh")
+]
+
+pub fn code_of(language: str) -> str {
+    for t in TONGUES { if t.0 == language { return t.1.clone() } }
+    ""
+}
+
+/// The voices that sound like a person. macOS lists them among bells, robots and jesters.
+const GOOD_VOICES: [str; 4] = ["Samantha", "Xander", "Anna", "Thomas"]
+const ODD_VOICES: [str; 28] = [
+    "Albert", "Bad", "Bahh", "Bells", "Boing", "Bubbles", "Cellos", "Wobble", "Fred", "Good", "Jester", "Junior", "Organ", "Superstar", "Ralph", "Trinoids", "Whisper", "Zarvox", "Kathy"
+    "Eddy", "Flo", "Grandma", "Grandpa", "Reed", "Rocko", "Sandy", "Shelley", "Hysterical"
+]
+
+/// The best voice for a language in what `say -v ?` prints; empty when there is none.
+pub fn voice_for(list: str, code: str) -> str {
+    if code.is_empty() { return "" }
+    let (best, most) = ("", 0u64)
+    for line in list.lines() {
+        // A name can have spaces in it, and is followed by spaces and a code such as nl_NL.
+        let cut = line.find(" #") catch { _ => continue }
+        let left = line[0..cut].trim().clone()
+        let words = left.split(" ")
+        if words.len() < 2 { continue }
+        let place = words[words.len() - 1].clone()
+        if !place.starts_with("${code}_") { continue }
+        let name = left[0..(left.len() - place.len())].trim().clone()
+        let odd = false
+        for o in ODD_VOICES { if words[0] == o { odd = true; break } }
+        let good = false
+        for g in GOOD_VOICES { if words[0] == g { good = true; break } }
+        let worth: u64 = if odd { 1 } else if name.ends_with("(Premium)") { 5 } else if name.ends_with("(Enhanced)") { 4 } else if good { 3 } else { 2 }
+        if worth > most { best = move name; most = worth }
+    }
+    best
+}
+
+/// An answer in Markdown as it is said: without marks, and without code.
+pub fn aloud(text: str) -> str {
+    let out = ""
+    for b in from_md(text) {
+        if b.kind.is_code() || b.kind.is_solid() { continue }
+        let t = b.text.replace(CELL, ", ").replace(ROW_END, ". ").replace(OBJECT, "").replace("[[", "").trim().clone()
+        if t.is_empty() { continue }
+        out.push(t)
+        let end = t.byte(t.len() - 1)
+        out.push(if end == '.' || end == '!' || end == '?' || end == ':' { "\n" } else { ".\n" })
+    }
+    out
+}
+
+/// `trial` is a file that takes what would be said, for a test.
+priv fn say_worker(asks: std.sync.Channel<SayAsk>, news: std.sync.Channel<VoiceNews>, trial: str) needs { std.sys.Process, std.sys.Fs } {
+    let list = ""
+    while true {
+        let a = asks.recv() catch { _ => return }
+        let .Say { text, code } = a else { continue }
+        if list.is_empty() {
+            let cmd = std.sys.command("/usr/bin/say")
+            cmd.args = ["-v", "?"]
+            let got: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+            if got is .Some(o) { list = o.stdout.clone() }
+        }
+        let name = voice_for(list, code)
+        if !trial.is_empty() { std.sys.Fs.write_atomic(trial, "$name\n$text") catch { _ => {} }; let _ = news.send(.Said); continue }
+        let cmd = std.sys.command("/usr/bin/say")
+        if !name.is_empty() { cmd.args = ["-v", move name] }
+        let how = std.sys.SpawnOptions.piped()
+        how.stderr = .Null
+        let child = std.sys.spawn_io(cmd, how) catch { _ => { let _ = news.send(.Said); continue } }
+        child.write_all(text) catch { _ => {} }
+        child.close_stdin()
+        while true {
+            let gone = child.try_wait() catch { _ => break }
+            if gone is .Some(_) { break }
+            if asks.try_recv().ok() is .Some(_) { break }
+            let nothing = std.bytes.Bytes.new()
+            let _ = child.read_stdout_within(mut nothing, 60_000_000) catch { _ => 0 }
+        }
+        child.abort()
+        let _ = news.send(.Said)
+    }
+}
+
+/// Runs `body` with the workers for speaking to Blocks. None of them does anything until it is asked to.
+@inline
+pub fn with_voice(body: |std.sync.Channel<LoadAsk>, std.sync.Channel<EarAsk>, std.sync.Channel<SayAsk>, std.sync.Channel<VoiceNews>| -> ()) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let loads = std.sync.Channel.unbounded<LoadAsk>()
+    let ears = std.sync.Channel.unbounded<EarAsk>()
+    let says = std.sync.Channel.unbounded<SayAsk>()
+    let news = std.sync.Channel.unbounded<VoiceNews>()
+    let me = std.sys.Process.self_path() catch { _ => "" }
+    let dir = voice_folder()
+    let other = std.os.env("BLOCKS_TEST_VOICE_URL") catch { _ => "" }
+    let trial = other.starts_with("http://127.0.0.1:")
+    let from = if trial { move other } else { VOICE_FROM.clone() }
+    let quiet = std.os.env("BLOCKS_TEST_SAY") catch { _ => "" }
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        tasks.push_linear(fork { load_worker(loads, news, from, trial) })
+        tasks.push_linear(fork { ear_worker(ears, news, me, dir) })
+        tasks.push_linear(fork { say_worker(says, news, quiet) })
+        body(loads, ears, says, news)
+        std.sync.Channel.close(loads)
+        std.sync.Channel.close(ears)
+        std.sync.Channel.close(says)
+        tasks.drain_with { move task => task.join_ok() }
+    }
+    std.sync.Channel.release(move loads)
+    std.sync.Channel.release(move ears)
+    std.sync.Channel.release(move says)
+    std.sync.Channel.release(move news)
+}

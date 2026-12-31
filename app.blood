@@ -8,7 +8,7 @@ pub const ROW: f32 = 32.0
 
 /// What a menu row does.
 @derive(Copy, Eq)
-pub enum Act { Be { kind: Kind }, Ask, Do { task: Task }, Copy, Remove, Table, Picture, Wide { part: u64 }, Make { what: Make }, Settings, Run, RunAll, RestartR, DropOutput, FoldCode }
+pub enum Act { Be { kind: Kind }, Ask, Do { task: Task }, Copy, Remove, Table, Picture, Wide { part: u64 }, Make { what: Make }, Settings, Run, RunAll, RestartR, DropOutput, FoldCode, Dictate }
 
 pub struct Item { pub label: str, pub symbol: str, pub hint: str, pub act: Act }
 
@@ -90,6 +90,8 @@ pub enum Msg {
     /// The help chat: see `help.blood`.
     Help { press: HelpPress }
     HelpText { text: str }
+    /// Speaking to Blocks: see `voicedesk.blood`.
+    Voice { press: VoicePress }
 }
 
 pub enum Drag {
@@ -189,6 +191,7 @@ pub struct State {
     pub shelf: Shelf = Shelf {}
     pub front: Front = Front {}
     pub help: Help = Help {}
+    pub voice: Voice = Voice {}
     /// The logo on the graphics card; 0 when it isn't there.
     pub logo: u32 = 0
     /// Pictures of equations and diagrams that have to be made.
@@ -209,6 +212,7 @@ pub fn all_items() -> Vec<Item> {
     [
         Item { label: "Ask Claude", symbol: "sparkles", hint: "⌘J", act: .Ask }
         Item { label: "Continue writing", symbol: "pencil.line", hint: "", act: .Do { task: .Continue } }
+        Item { label: "Dictate", symbol: "mic", hint: "⇧⌘D", act: .Dictate }
         Item { label: "Text", symbol: "text.alignleft", hint: "", act: .Be { kind: .Text } }
         Item { label: "Heading 1", symbol: "H1", hint: "#", act: .Be { kind: .H1 } }
         Item { label: "Heading 2", symbol: "H2", hint: "##", act: .Be { kind: .H2 } }
@@ -522,6 +526,7 @@ priv fn State.act(mut s: State, act: Act, mut cmds: ui.Cmds<Msg>) needs { Ruler 
             s.laid = 0
         }
         .DropOutput => { s.ed.drop_output(s.ed.caret.block); s.laid = 0 }
+        .Dictate => { s.edited(mut cmds); cmds.focus(page_id()); cmds.send(.Voice { press: .Talk { to: .Page } }); return }
     }
     s.edited(mut cmds)
     if s.ai.phase is .Off { cmds.focus(page_id()) } else { s.ai_shown(mut cmds) }
@@ -562,6 +567,9 @@ priv fn State.ask(mut s: State, words: str, below: bool, mut cmds: ui.Cmds<Msg>)
     s.ai.prompt = ""
     s.send_ask(mut cmds)
 }
+
+/// Sends a request in the person's own words.
+pub fn State.ask_words(mut s: State, words: str, mut cmds: ui.Cmds<Msg>) { s.ask(words, !s.ed.selecting(), mut cmds) }
 
 /// The blocks that hold something.
 priv fn filled(blocks: [Block]) -> Vec<Block> { [b.clone() for b in blocks if !b.text.is_empty() || b.kind.is_solid()] }
@@ -937,7 +945,7 @@ priv fn State.chord(mut s: State, ch: u32, mods: ui.Mods, mut cmds: ui.Cmds<Msg>
         'i' => s.ed.toggle_mark(ITALIC)
         'e' => s.ed.toggle_mark(CODE)
         's' => { if mods.shift { s.ed.toggle_mark(STRIKE) } }
-        'd' => s.ed.duplicate()
+        'd' => { if mods.shift { cmds.send(.Voice { press: .Talk { to: .Page } }); return }; s.ed.duplicate() }
         'n' => { cmds.send(.NewPage); return }
         'j' => { s.open_ai(); s.ai_shown(mut cmds); return }
         'p' => { cmds.send(.Front { press: if mods.shift { .Look } else { .Quick } }); return }
@@ -968,7 +976,7 @@ priv fn State.on_key(mut s: State, key: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cm
         .Delete => { s.ed.delete(mods.opt); s.edited(mut cmds) }
         .Space => { s.ed.space(); s.edited(mut cmds) }
         .Tab => { s.ed.indent(!mods.shift); s.edited(mut cmds) }
-        .Escape => { if s.front.over is .Find { cmds.send(.Front { press: .Shut }) } else if s.ed.selecting() { let c = s.ed.caret; s.ed.go(c, false) } }
+        .Escape => { if s.voice.active() || s.voice.reading { cmds.send(.Voice { press: .Stop }) } else if s.front.over is .Find { cmds.send(.Front { press: .Shut }) } else if s.ed.selecting() { let c = s.ed.caret; s.ed.go(c, false) } }
         .Up => { if mods.cmd && mods.shift { s.ed.shift(false); s.edited(mut cmds) } else { s.arrow(key, mods) } }
         .Down => { if mods.cmd && mods.shift { s.ed.shift(true); s.edited(mut cmds) } else { s.arrow(key, mods) } }
         .Left => s.arrow(key, mods)
@@ -1049,7 +1057,7 @@ priv fn State.pointer(s: State, x: f32, y: f32, away: bool) needs { ui.WindowHos
 
 /// Tells macOS where the caret is, so accents and other input methods work.
 priv fn State.place_ime(s: State) needs { Ruler, ui.WindowHost } {
-    if !s.focused || !(s.ai.phase is .Off) || s.key_open || s.desk.open || s.data.open || s.set.open || s.shelf.asking.is_some() || !(s.front.over is .None) { return }
+    if !s.focused || !(s.ai.phase is .Off) || s.key_open || s.desk.open || s.data.open || s.set.open || s.shelf.asking.is_some() || s.voice.open || !(s.front.over is .None) { return }
     let line = s.lay.lines[s.lay.line_of(s.ed.caret)]
     let x = s.lay.x_of(s.ed.blocks, s.ed.caret)
     let one: [ui.ImeCursor; 1] = [ui.ImeCursor.at(ui.Rect { x: s.front.side() + x, y: line.y - s.scroll, w: 2.0, h: line.h }, 0, 0)]
@@ -1080,7 +1088,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler
             cmds.after(std.time.millis(560), .Blink { turn })
         }
         .Listen => {
-            if s.ai.phase is .Writing || s.key_open || s.desk.busy() || s.sync.busy || s.sync.next.is_some() || !s.jobs.is_empty() || !s.runs.is_empty() || !s.asks.is_empty() || s.set.turn_to.is_some() || !s.data.jobs.is_empty() || s.data.doing.len() > 0 || s.help.busy { cmds.after(std.time.millis(40), .Listen) }
+            if s.ai.phase is .Writing || s.key_open || s.desk.busy() || s.sync.busy || s.sync.next.is_some() || !s.jobs.is_empty() || !s.runs.is_empty() || !s.asks.is_empty() || s.set.turn_to.is_some() || !s.data.jobs.is_empty() || s.data.doing.len() > 0 || s.help.busy || s.voice.busy() { cmds.after(std.time.millis(40), .Listen) }
         }
         .Save(rev) => { if rev == s.ed.rev { s.save(); s.warm_r(true) } }
         .Pick(at) => {
@@ -1096,19 +1104,22 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler
             if n > 0 { s.ai.pick = (s.ai.pick + n + (if step < 0 { n - 1 } else { 1 })) % n }
         }
         .Send => {
+            if s.voice.active() && s.voice.to is .Ask { cmds.send(.Voice { press: .Stop }); return }
             let offers = s.offered()
             let words = s.ai.prompt.trim().clone()
             if s.ai.phase is .Ready && words.is_empty() { s.close_ai(true, mut cmds); return }
             if s.ai.phase is .Failed && words.is_empty() { s.send_ask(mut cmds); return }
             if s.ai.phase is .Writing { return }
             if !offers.is_empty() { let o = offers[std.num.min(s.ai.pick, offers.len() - 1)]; s.ask(o.words, o.below, mut cmds) }
-            else if !words.is_empty() { s.ask(words, !s.ed.selecting(), mut cmds) }
+            else if !words.is_empty() { s.ask_words(words, mut cmds) }
         }
         .Offered(task) => { for o in offers() { if o.task == task { s.ask(o.words, o.below, mut cmds) } } }
         .Stop => s.stop_ai(mut cmds)
         .Accept => s.close_ai(true, mut cmds)
         .Retry => s.send_ask(mut cmds)
         .Close => {
+            // The first escape only ends the speaking.
+            if s.voice.active() && s.voice.to is .Ask && !s.key_open { s.drop_talk(); return }
             if s.key_open { s.key_open = false; s.key_text = ""; s.key_note = "" }
             if s.ai.phase is .Off { cmds.focus(page_id()) } else { s.close_ai(false, mut cmds) }
         }
@@ -1181,6 +1192,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler
         .FrontText(text) => s.front_text(move text)
         .Help(press) => s.on_help(press, mut cmds)
         .HelpText(text) => { s.help.text = move text }
+        .Voice(press) => s.on_voice(press, mut cmds)
         .Code(show) => { s.front.over = .None; s.show_code(show); cmds.focus(page_id()) }
         .FoldFolder(id) => {
             if s.shelf.tree.find(id) is .Some(i) { s.shelf.tree.folders[i].folded = !s.shelf.tree.folders[i].folded; s.save_tree() }
@@ -1232,6 +1244,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler
     }
     s.layout()
     s.find_again()
+    s.check_talk()
 }
 
 /// Closes the panel for a link, with the caret after the words.
