@@ -31,6 +31,9 @@ cat > "$app/Contents/Info.plist" <<'P'
 <key>NSMicrophoneUsageDescription</key><string>Blocks writes down what you say, on this Mac. Your voice is not kept and goes nowhere.</string>
 </dict></plist>
 P
-codesign --force --sign - "$app"
+# With the certificate from tools/certificate.sh, macOS sees every build as the same app and lets it read its own secrets
+# in the keychain. Without it, macOS asks for the password again after each build.
+signer="$(security find-identity -p codesigning | awk '/"Blocks signing on this Mac"/ { print $2; exit }')"
+codesign --force --sign "${signer:--}" "$app"
 if [ -e "$final" ]; then mv "$final" "$work/old.app"; fi
 mv "$app" "$final"

@@ -126,6 +126,8 @@ You need a Mac with Apple silicon, macOS 15 or later, Apple's command line tools
 open Blocks.app
 ```
 
+Run `tools/certificate.sh` once to make a certificate in your keychain that the build is signed with. Without it, macOS asks for your password again after every build, before Blocks can read your Claude key.
+
 ### Releases
 
 `tools/release.sh` makes `Blocks-VERSION.zip`, about 4 MB, and `latest.json`, which tells the Blocks of other people that there is a new version. Both go in a release of [bob-rietveld/blocks-releases](https://github.com/bob-rietveld/blocks-releases), a public repository without the code, since this one is private; the script prints the command. The release has to be the latest one there, and not a draft or a pre-release.
