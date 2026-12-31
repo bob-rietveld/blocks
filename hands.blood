@@ -245,7 +245,9 @@ pub fn is_named(text: str, words: str) -> bool {
         let end = at + words.len()
         if end < text.len() && text.byte(end) == '/' && !words.ends_with("/") { end += 1 }
         if end < text.len() && text.byte(end) == '.' { end += 1 }
-        let before = at == 0 || !(is_alnum(text.byte(at - 1)) || text.byte(at - 1) == '/' || text.byte(at - 1) == '.' || text.byte(at - 1) == '~')
+        let quoted = false
+        for mark in ["“", "‘", "«"] { if at >= mark.len() && text.is_char_boundary(at - mark.len()) && text[(at - mark.len())..at] == mark { quoted = true } }
+        let before = at == 0 || quoted || !(is_alnum(text.byte(at - 1)) || text.byte(at - 1) == '/' || text.byte(at - 1) == '.' || text.byte(at - 1) == '~')
         if before && ends_there(text, end) { return true }
         from = at + 1
         while from < text.len() && !text.is_char_boundary(from) { from += 1 }
