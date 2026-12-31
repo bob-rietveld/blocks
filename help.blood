@@ -322,7 +322,7 @@ priv fn help_rules(from: str) -> str needs { std.sys.Fs } {
 pub fn State.send_help(mut s: State, helps: std.sync.Channel<HelpCall>, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, ui.desktop.CredentialHost } {
     s.help.wants = false
     let run = s.help.run
-    if access() is .Some(found) {
+    if access(mut s.held_key) is .Some(found) {
         let (url, key) = found
         let _ = helps.send(HelpCall { run, body: help_body(help_rules(resources()), s.help.past), url: url.clone(), key: key.clone() })
         cmds.send(.Listen)
@@ -334,6 +334,7 @@ priv fn State.fail_help(mut s: State, why: str, key: bool) {
     s.help.doing = ""
     s.help.why = why.clone()
     s.help.needs_key = key
+    if key { s.held_key = "" }
     s.help.past.truncate(s.help.sure)
     // The question goes back where it was typed.
     let n = s.help.turns.len()

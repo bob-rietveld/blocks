@@ -34,7 +34,7 @@ priv fn turn(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, calls: std.syn
     for job in jobs {
         match job {
             .Ask { run, text, deep } => {
-                if access() is .Some(found) {
+                if access(mut s.held_key) is .Some(found) {
                     let (url, key) = found
                     let _ = calls.send(Call { run, text: text.clone(), url: url.clone(), key: key.clone(), skills: load_skills(resources(), WRITER_SKILLS), deep })
                 } else { s.hear(.NeedKey { run, why: "" }, mut cmds) }
@@ -44,7 +44,7 @@ priv fn turn(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, calls: std.syn
             .PickPicture => s.pick_picture(mut cmds)
             .PickDocs => s.pick_docs(mut cmds)
             .Desk { want } => s.do_want(want, todo)
-            .SaveKey { key } => { let ok = save_key(key); s.hear(.KeySaved { ok }, mut cmds); cmds.send(.Listen) }
+            .SaveKey { key } => { let ok = save_key(key, mut s.held_key); s.hear(.KeySaved { ok }, mut cmds); cmds.send(.Listen) }
         }
     }
     while shut.try_recv().ok() is .Some(_) { s.front.peeking = false }
