@@ -4,20 +4,23 @@ namespace blocks.importer
 /// Pieces that belong together on one line.
 priv struct Seg { x: f64, end: f64, size: f64, line: blocks.Block }
 
-/// One line of a page. `shot` is a picture instead of text, counted from 1.
+/// One line of a page. `shot` is a picture instead of text, counted from 1, and a `cut` one is a part of the page; `code` draws
+/// it again.
 /// `loose` is the same line, parted at smaller gaps.
-priv struct Row { page: u64, y: f64, segs: Vec<Seg> = [], loose: Vec<Seg> = [], shot: u64 = 0, col: u64 = 0, left: f64 = 0.0, right: f64 = 0.0 }
+priv struct Row { page: u64, y: f64, segs: Vec<Seg> = [], loose: Vec<Seg> = [], shot: u64 = 0, cut: bool = false, code: str = "", col: u64 = 0, left: f64 = 0.0, right: f64 = 0.0 }
 
 priv fn off(a: f64, b: f64) -> f64 { if a > b { a - b } else { b - a } }
 
 pub fn read_pdf(bytes: [u8]) -> Doc fails { Error } {
     let p = open_pdf(bytes)?
     if p.good == 0 || p.bad > p.good { fail .NeedsOcr }
+    p.find_figures()
     let rows: Vec<Row> = []
     for i in 0..p.sheets.len() { for r in lines_of(p.sheets[i], i) { rows.push(r.clone()) } }
     let all = drop_margins(rows, p.sheets)
     let d = build(all)
     d.pictures = std.mem.replace(mut p.pictures, [])
+    d.cuts = std.mem.replace(mut p.cuts, [])
     d
 }
 
@@ -41,7 +44,13 @@ priv fn close_up(mut segs: Vec<Seg>, one: Piece, most: f64) {
 
 /// The lines of a page in the order they are read.
 priv fn lines_of(s: Sheet, page: u64) -> Vec<Row> {
-    let pieces = s.pieces.clone()
+    let pieces: Vec<Piece> = []
+    for one in s.pieces {
+        if !one.text.contains(HOLE) { pieces.push(one.clone()); continue }
+        let rest = one.clone()
+        rest.text = one.text.replace(HOLE, "")
+        if !rest.text.trim().is_empty() { pieces.push(move rest) }
+    }
     // From the top down, and pieces that were drawn first stay first.
     pieces.sort_by { a, b => std.Ord.cmp((b.y * 4.0).to_i64(), (a.y * 4.0).to_i64()) }
     let groups: Vec<Vec<Piece>> = []
@@ -72,8 +81,8 @@ priv fn lines_of(s: Sheet, page: u64) -> Vec<Row> {
         }
         rows.push(move row)
     }
-    for x in s.shots { rows.push(Row { page, y: x.y, shot: x.at + 1, left: x.x, right: x.x + x.w }) }
-    rows.sort_by { a, b => std.Ord.cmp((b.y * 4.0).to_i64(), (a.y * 4.0).to_i64()) }
+    for x in s.shots { rows.push(Row { page, y: x.y, shot: x.at + 1, cut: x.cut, code: x.code.clone(), left: x.x, right: x.x + x.w }) }
+    rows.sort_by { a, b => std.Ord.cmp(((b.y * 4.0).to_i64(), (a.left * 4.0).to_i64()), ((a.y * 4.0).to_i64(), (b.left * 4.0).to_i64())) }
     let out = in_columns(rows, s.w)
     let left: f64 = 100000.0
     let right: f64 = 0.0
@@ -313,7 +322,8 @@ priv fn build(rows: [Row]) -> Doc {
         let r = rows[i].clone()
         if r.shot != 0 {
             if open { d.blocks.push(std.mem.replace(mut now, blocks.Block {})); open = false }
-            d.blocks.push(blocks.Block { kind: .Image, src: "#${r.shot - 1}" })
+            d.blocks.push(blocks.Block { kind: .Image, src: "${if r.cut { "@" } else { "#" }}${r.shot - 1}" })
+            if !r.code.is_empty() { let c = blocks.Block { kind: .R }; c.add(r.code, 0, ""); d.blocks.push(move c) }
             i += 1
             continue
         }

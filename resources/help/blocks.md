@@ -30,6 +30,7 @@ Blocks is the companion of Substance on the Mac: write in blocks, run R, and pub
 - **New folder** in the side bar. Point at a page or a folder there and press its dots to move, rename or delete it. Folders are the same as those in Substance.
 - A deleted page goes to the Mac's Trash. **Undo** at the bottom of the window puts it back during the first ten seconds. The document in Substance stays.
 - **Import**, or Cmd+O: Word, Excel, PowerPoint, OpenDocument, RTF, EPUB, PDF, web pages, CSV and Markdown.
+- The figures of a PDF come over as pictures, drawn ones too. Under a chart that was drawn with lines, such as one from R or Python, is R code with its numbers, which draws it again with ggplot2. The numbers are read from the drawing. Look at both side by side before you use them: names of colors and lines can be missing. There is no code for maps of colors, box plots, diagrams and charts that are a photo or a scan. For those, ask this chat to redraw the picture in R: it estimates the numbers by eye.
 - Export: Markdown, a web page in one file, or PDF by way of the browser's print window. There is no export to Word.
 
 ## R

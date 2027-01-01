@@ -28,12 +28,19 @@ pub fn Error.words(e: Error) -> str {
     }
 }
 
+/// A part of a page, counted from 0, in points from the left and from the bottom of a page that is `wide` and `tall`.
+@derive(Copy, Eq, Show)
+pub struct Cut { pub page: u64, pub x: f64, pub y: f64, pub w: f64, pub h: f64, pub wide: f64, pub tall: f64 }
+
 /// A document. Picture blocks have `#` and a place in `pictures` as their `src`, or a path beside the
 /// document when the document only names it.
 pub struct Doc {
     pub title: str = ""
     pub blocks: Vec<blocks.Block> = []
     pub pictures: Vec<Vec<u8>> = []
+    /// Parts of the pages of a PDF that are pictures: what is drawn there can't be read here, so whoever asked has to have the
+    /// page drawn. Their blocks have `@` and a place in this as their `src`.
+    pub cuts: Vec<Cut> = []
     /// Notes at the foot, in the order they are asked for.
     pub notes: Vec<blocks.Block> = []
 }

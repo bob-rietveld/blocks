@@ -19,6 +19,10 @@ read_page, then run_code with "new" for code that hasn't run. Go through the err
 
 ## Bring in a document
 import_documents, then read_page. Look for what didn't come over well: a title that is also the first heading, tables in pieces, pictures without words, numbers of figures typed by hand. Mend that when they asked for a clean page; otherwise say what you saw.
+Under a chart of a PDF can be R code with the numbers read from its drawing. Keep those numbers as they are. Compare the plot with the picture above it with look_at, and mend names, colors and titles.
+
+## Redraw a picture of a chart in R
+Look at the picture with look_at. Read the axes first, with whether they go in steps or in powers, then each series. Write the numbers in a data frame, draw it, and compare with look_at. Say in the text that the numbers are estimated by eye from the picture, and never more exact than that.
 
 ## Get a page ready to publish
 read_page and check: every fence ran without errors, nothing is outdated, each plot and table has words, references and citations have what they point at, the data files are there, and the title says what the page is about. Mend what is plainly wrong, and name what is for the person to decide. Then open the panel with show; they press the button.

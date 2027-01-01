@@ -1,0 +1,1005 @@
+/// Reads the numbers of a chart from how it is drawn in a PDF, and writes the R code that draws it again.
+///
+/// The numbers beside the axes say what a place on the page stands for. Then the lines, dots and bars are turned into the
+/// numbers they stand for. Without two axes that make sense there is no code: a wrong number is worse than none.
+namespace blocks.importer
+
+/// More rows than this are not written into a page.
+const MOST_POINTS: u64 = 2000
+
+/// What a letter after a number stands for.
+const ENDS: [(str, f64); 5] = [("K", 1000.0), ("k", 1000.0), ("M", 1000000.0), ("B", 1000000000.0), ("T", 1000000000000.0)]
+
+/// Words of a figure: a whole name, or one number.
+struct Label { box: Box, mid: f64, size: f64, text: str, color: u32, stands: bool = false }
+
+/// Turns a place along the page into a number: `a * at + b`, or ten to the power of that.
+@derive(Copy)
+struct Scale { a: f64, b: f64, log: bool, from: f64, to: f64, step: f64, edge: f64 }
+
+priv fn Scale.of(s: Scale, at: f64) -> f64 { let v = s.a * at + s.b; if s.log { std.f64.pow(10.0, v) } else { v } }
+
+struct Dots { name: str, color: u32, x: Vec<f64> = [], y: Vec<f64> = [] }
+struct Bar { label: str, name: str, color: u32, mid: f64, wide: f64, low: f64, high: f64 }
+
+/// One pair of axes with what is between them.
+struct Panel {
+    name: str = "", xname: str = "", yname: str = "", xlog: bool = false, ylog: bool = false
+    dots: Vec<Dots> = [], lines: Vec<Dots> = [], areas: Vec<Dots> = [], bars: Vec<Bar> = [], lying: bool = false
+    /// Whether an axis runs the other way, and whether the names under the bars stand on their side.
+    xback: bool = false, yback: bool = false, stands: bool = false
+    /// Whether something between the axes was left out.
+    partly: bool = false
+    /// Whether it is a map of colors, which has no numbers to read.
+    map: bool = false
+}
+
+// --- Words and numbers --------------------------------------------------------------
+
+/// The number that the words are, such as `−1,000`, `5%`, `$20` or `10K`.
+pub fn number_of(text: str) -> Option<f64> {
+    let t = text.trim().replace("−", "-").replace("–", "-").replace("$", "").replace("€", "").replace("£", "").replace(" ", "").replace("\u{a0}", "")
+    if t.ends_with("%") { t = t[0..(t.len() - 1)].clone() }
+    let times: f64 = 1.0
+    for (end, by) in ENDS { if t.len() > 1 && t.ends_with(end) { t = t[0..(t.len() - 1)].clone(); times = by; break } }
+    if t.is_empty() || t.len() > 16 { return .None }
+    let digits: u64 = 0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c >= '0' && c <= '9' { digits += 1; continue }
+        if c == '.' || c == ',' || (c == '-' || c == '+') && (i == 0 || t.byte(i - 1) == 'e' || t.byte(i - 1) == 'E' || t.byte(i - 1) == '^') || ((c == 'e' || c == 'E') && i > 0) || (c == '^' && i > 0) { continue }
+        return .None
+    }
+    if digits == 0 { return .None }
+    // A comma parts thousands, or is the point of a fraction as in `0,5`.
+    if t.contains(",") {
+        let parts = t.split(",")
+        let whole = true
+        for i in 1..parts.len() { if parts[i].split(".")[0].len() != 3 { whole = false } }
+        t = if whole && parts[0] != "0" { t.replace(",", "") } else if parts.len() == 2 && !t.contains(".") { t.replace(",", ".") } else { return .None }
+    }
+    if t.contains("^") {
+        let parts = t.split("^")
+        if parts.len() != 2 { return .None }
+        let a = std.num.parse_f64(parts[0]) catch { _ => return .None }
+        let b = std.num.parse_f64(parts[1]) catch { _ => return .None }
+        if b > 30.0 || b < -30.0 { return .None }
+        return .Some(std.f64.pow(a, b) * times)
+    }
+    if t.starts_with("-.") { t = "-0${t[1..t.len()]}" } else if t.starts_with(".") { t = "0$t" }
+    let v = std.num.parse_f64(t) catch { _ => return .None }
+    .Some(v * times)
+}
+
+/// `dashes` are short flat marks: some programs draw a minus instead of writing it.
+priv fn words_in(pieces: [Piece], up: bool, dashes: [Box]) -> Vec<Label> {
+    // Text that runs up is turned, so that it reads like the other.
+    let list: Vec<Piece> = []
+    for p in pieces { let one = p.clone(); if up { one.x = p.y; one.y = -p.x }; list.push(move one) }
+    list.sort_by { a, b => std.Ord.cmp(((b.y * 2.0).to_i64(), (a.x * 8.0).to_i64()), ((a.y * 2.0).to_i64(), (b.x * 8.0).to_i64())) }
+    let out: Vec<Label> = []
+    let feet: Vec<f64> = []
+    for p in list {
+        if p.text.trim().is_empty() { continue }
+        let hit: Option<u64> = .None
+        let i = out.len()
+        while i > 0 && out.len() - i < 60 {
+            i -= 1
+            let w = out[i].box
+            let gap = p.x - w.x1
+            if gap < -0.5 || gap > std.num.max(out[i].size, p.size) * 0.55 { continue }
+            if off(feet[i], p.y) < p.size * 0.25 { hit = .Some(i); break }
+        }
+        if hit is .Some(k) {
+            if p.x - out[k].box.x1 > p.size * 0.11 && !out[k].text.ends_with(" ") { out[k].text.push(" ") }
+            out[k].text.push(p.text)
+            out[k].box = out[k].box.with(p.box())
+            out[k].mid = (out[k].box.x0 + out[k].box.x1) / 2.0
+            continue
+        }
+        feet.push(p.y)
+        out.push(Label { box: p.box(), mid: (p.x + p.end) / 2.0, size: p.size, text: p.text.clone(), color: p.color })
+    }
+    for i in 0..out.len() {
+        let w = out[i].box
+        if number_of(out[i].text) is .None { continue }
+        for d in dashes {
+            let high = (d.y0 + d.y1) / 2.0 - feet[i]
+            if d.x1 > w.x0 + 0.5 || d.x1 < w.x0 - out[i].size * 0.35 || d.wide() < out[i].size * 0.35 || d.wide() > out[i].size * 0.95 || d.tall() > out[i].size * 0.16 || high < out[i].size * 0.15 || high > out[i].size * 0.5 { continue }
+            out[i].text = "-${out[i].text.trim()}"
+            out[i].box.x0 = d.x0
+            out[i].mid = (d.x0 + w.x1) / 2.0
+            break
+        }
+    }
+    // `10` with a small number raised beside it is a power.
+    let gone: Vec<bool> = [false for _ in out]
+    for i in 0..out.len() {
+        if out[i].text.trim() != "10" { continue }
+        for j in 0..out.len() {
+            let (a, b) = (out[i].box, out[j].box)
+            if j == i || gone[j] || out[j].size > out[i].size * 0.85 || b.x0 < a.x1 - out[i].size * 0.35 || b.x0 > a.x1 + out[i].size * 1.1 || feet[j] <= feet[i] + out[i].size * 0.1 || feet[j] > feet[i] + out[i].size { continue }
+            // A power that can't be read whole makes the number useless.
+            if number_of(out[j].text) is .None { if out[j].text.contains(HOLE) { gone[i] = true; gone[j] = true; break }; continue }
+            // Nor one with something between that isn't known.
+            if b.x0 > a.x1 + out[i].size * 0.35 { gone[i] = true; gone[j] = true; break }
+            out[i].text = "10^${out[j].text.trim()}"
+            out[i].box.x1 = b.x1
+            out[i].mid = (a.x0 + b.x1) / 2.0
+            gone[j] = true
+            break
+        }
+    }
+    let kept: Vec<Label> = []
+    for i in 0..out.len() { if !gone[i] { out[i].text = out[i].text.trim().clone(); kept.push(out[i].clone()) } }
+    kept
+}
+
+// --- Axes ---------------------------------------------------------------------------
+
+/// How far the last digit of a written number reaches: 0.05 for `1.2`.
+priv fn grain(text: str) -> f64 {
+    let times: f64 = 1.0
+    for (end, by) in ENDS { if text.ends_with(end) { times = by } }
+    let n: u64 = 0
+    let at = text.find(".") catch { _ => text.len() }
+    if at < text.len() { for i in (at + 1)..text.len() { let c = text.byte(i); if c >= '0' && c <= '9' { n += 1 } else { break } } }
+    0.5 * std.f64.pow(10.0, -n.to_f64()) * times
+}
+
+/// The straight line through places and numbers, when they are on one.
+priv fn fit(at: [f64], v: [f64], texts: [str], log: bool) -> Option<Scale> {
+    let n = at.len
+    if n < 2 { return .None }
+    let y: Vec<f64> = []
+    for x in v { if log { if x <= 0.0 { return .None }; y.push(std.f64.log10(x)) } else { y.push(x) } }
+    let (sx, sy, sxx, sxy): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+    let n1 = n.to_f64()
+    for i in 0..n { sx = sx + at[i]; sy = sy + y[i] }
+    for i in 0..n { let d = at[i] - sx / n1; sxx = sxx + d * d; sxy = sxy + d * (y[i] - sy / n1) }
+    if sxx < 1.0 { return .None }
+    let a = sxy / sxx
+    if a == 0.0 { return .None }
+    let b = sy / n1 - a * sx / n1
+    let step = off(at[n - 1], at[0]) / (n1 - 1.0)
+    for i in 0..n {
+        let wrong = off(a * at[i] + b, y[i]) / (if a < 0.0 { -a } else { a })
+        // A number that was rounded may be a bit beside its place.
+        let room = if log { 0.0 } else { std.num.min(grain(texts[i]) * 1.1 / (if a < 0.0 { -a } else { a }), step * 0.2) }
+        if wrong > std.num.max(0.9, step * 0.02) + room { return .None }
+    }
+    .Some(Scale { a, b, log, from: std.num.min(at[0], at[n - 1]), to: std.num.max(at[0], at[n - 1]), step, edge: 0.0 })
+}
+
+priv fn best_fit(at: [f64], v: [f64], texts: [str]) -> Option<Scale> {
+    for i in 1..at.len { if (v[i] > v[i - 1]) != (v[1] > v[0]) || v[i] == v[i - 1] { return .None } }
+    let powers = true
+    for t in texts { if !t.contains("^") { powers = false } }
+    if powers { return fit(at, v, texts, true) }
+    if fit(at, v, texts, false) is .Some(s) { return .Some(s) }
+    fit(at, v, texts, true)
+}
+
+/// The axes that the numbers in `list` make, which stand in one row. A row can have the axes of more charts beside each other.
+priv fn axes_in(list: [(f64, f64, str)]) -> Vec<Scale> {
+    let out: Vec<Scale> = []
+    let from: u64 = 0
+    while from + 2 <= list.len {
+        let good: Option<Scale> = .None
+        // Two are enough when they are powers of ten.
+        let least: u64 = if list[from].2.contains("^") && list[from + 1].2.contains("^") { 2 } else { 3 }
+        let to = from + least
+        while to <= list.len {
+            let part = list[from..to]
+            let .Some(s) = best_fit([p.0 for p in part], [p.1 for p in part], [p.2.clone() for p in part]) else { break }
+            good = .Some(s)
+            to += 1
+        }
+        if good is .Some(s) { out.push(s); from = to - 1 } else { from += 1 }
+    }
+    out
+}
+
+/// How high up the middle of the digits is.
+priv fn Label.height(w: Label) -> f64 { if w.stands { (w.box.y0 + w.box.y1) / 2.0 } else { w.box.y0 + w.size * (0.22 + 0.355) } }
+
+priv fn side_of(w: Label, up: bool, way: u64) -> f64 { if !up { if way == 0 { w.box.y0 + w.size * 0.22 } else { w.box.y1 } } else if way == 0 { w.box.x1 } else if way == 1 { w.mid } else { w.box.x0 } }
+
+/// The axes along x, or with `up` those along y. `edge` is where the numbers end on the side of the chart.
+priv fn axes_of(words: [Label], up: bool) -> Vec<Scale> {
+    let out: Vec<Scale> = []
+    let nums: Vec<(Label, f64)> = []
+    for w in words { if number_of(w.text) is .Some(v) { nums.push((w.clone(), v)) } }
+    let used: Vec<bool> = [false for _ in nums]
+    for i in 0..nums.len() {
+        if used[i] { continue }
+        // Numbers of an upright axis line up on the right, on the left or in the middle.
+        let ways: u64 = if up { 3 } else { 2 }
+        // The way that lines up most of them is how they were set.
+        let (best, mine, all): (Vec<Scale>, Vec<u64>, f64) = ([], [], 0.0)
+        for way in 0..ways {
+            let row: Vec<(f64, f64, str)> = []
+            let who: Vec<u64> = []
+            let edge = -1000000.0
+            for j in 0..nums.len() {
+                let w = nums[j].0
+                if used[j] || w.stands != nums[i].0.stands || off(w.size, nums[i].0.size) > 0.6 || off(side_of(w, up, way), side_of(nums[i].0, up, way)) > 1.2 { continue }
+                row.push((if up { w.height() } else { w.mid }, nums[j].1, w.text.clone()))
+                who.push(j)
+                edge = std.num.max(edge, if up { w.box.x1 } else { w.box.y1 })
+            }
+            if row.len() < 2 || row.len() <= mine.len() { continue }
+            let order: Vec<(f64, f64, str)> = [r.clone() for r in row]
+            order.sort_by { x, y => std.Ord.cmp((x.0 * 16.0).to_i64(), (y.0 * 16.0).to_i64()) }
+            let got = axes_in(order)
+            if got.is_empty() { continue }
+            best = move got
+            mine = move who
+            all = edge
+        }
+        for j in mine { used[j] = true }
+        for s in best { let one = s; one.edge = all; out.push(one) }
+    }
+    out
+}
+
+/// Puts an axis on its ticks or on the lines of its grid, which are drawn at the exact place, while words are only near it.
+priv fn Scale.settle(mut s: Scale, inks: [Ink], words: [(f64, f64)], up: bool) {
+    let at: Vec<f64> = []
+    let v: Vec<f64> = []
+    for w in words {
+        if w.0 < s.from - 0.5 || w.0 > s.to + 0.5 { continue }
+        let best: f64 = 2.5
+        let place: Option<f64> = .None
+        for k in inks {
+            if k.at.len() != 4 { continue }
+            let (along, side) = if up { (k.y1 - k.y0, k.x1 - k.x0) } else { (k.x1 - k.x0, k.y1 - k.y0) }
+            if along > 0.1 || side < 1.0 { continue }
+            let here = if up { k.y0 } else { k.x0 }
+            // It has to start near the words: a tick, or a line across the chart.
+            let (a, b) = if up { (k.x0, k.x1) } else { (k.y0, k.y1) }
+            if b < s.edge - 1.0 || a > s.edge + 24.0 { continue }
+            if off(here, w.0) < best { best = off(here, w.0); place = .Some(here) }
+        }
+        if place is .Some(x) { at.push(x); v.push(w.1) }
+    }
+    if at.len() < 3 { return }
+    if fit(at, v, ["$x" for x in v], s.log) is .Some(t) { s.a = t.a; s.b = t.b }
+}
+
+/// A power at the end of an axis, such as `1e7`, goes for all its numbers.
+priv fn Scale.widen(mut s: Scale, words: [Label], b: Box, up: bool) {
+    if s.log { return }
+    for w in words {
+        let t = w.text.replace("×", "").replace("−", "-").trim().clone()
+        if !(t.starts_with("1e") || t.starts_with("10^") && w.text.contains("×")) { continue }
+        let here = if up { w.box.y0 > b.y1 - 2.0 && w.box.y0 < b.y1 + 16.0 && w.box.x0 < b.x0 + 12.0 && w.box.x1 > b.x0 - 30.0 } else { w.box.y1 < b.y0 - 4.0 && w.box.y1 > b.y0 - 34.0 && off(w.box.x1, b.x1) < 12.0 }
+        if !here { continue }
+        // At the end of a name, as in `Steps × 10^7`, it is part of the name.
+        let follows = false
+        for o in words { if o.text != w.text && off(o.box.y0, w.box.y0) < w.size * 0.5 && o.box.x1 < w.box.x0 + 1.0 && o.box.x1 > w.box.x0 - w.size * 1.2 { follows = true } }
+        if follows { continue }
+        if number_of(t) is .Some(v) { if v > 0.0 { s.a = s.a * v; s.b = s.b * v; return } }
+    }
+}
+
+// --- What is drawn ------------------------------------------------------------------
+
+priv fn Ink.color(k: Ink) -> u32 { if k.fill is .Some(c) { if !is_pale(c) { return c } }; k.edge ?? (k.fill ?? 0) }
+
+/// The words with what follows them on the line, and where that ends.
+priv fn rest_of(w: Label, words: [Label]) -> (str, f64) {
+    let out = w.text.clone()
+    let end = w.box.x1
+    loop {
+        let more = false
+        for o in words {
+            if o.stands || o.box.x0 < end - 0.5 || o.box.x0 > end + w.size * 0.9 || off(o.box.y0, w.box.y0) > w.size * 0.6 || o.box.x1 <= end { continue }
+            if o.box.x0 > end + w.size * 0.11 && out.len() > 0 { out.push(" ") }
+            out.push(o.text)
+            end = o.box.x1
+            more = true
+            break
+        }
+        if !more { break }
+    }
+    (out.replace(HOLE, "").trim().clone(), end)
+}
+
+/// Whether it is the flat stroke of a plus.
+priv fn is_plus(inks: [Ink], i: u64) -> bool {
+    let k = inks[i]
+    let long = k.x1 - k.x0
+    if k.at.len() != 4 || k.y1 - k.y0 > 0.05 || long < 1.5 || long > 14.0 { return false }
+    for j in (if i < 3 { 0 } else { i - 3 })..std.num.min(i + 4, inks.len) {
+        let o = inks[j]
+        if o.at.len() == 4 && o.x1 - o.x0 < 0.05 && off(o.y1 - o.y0, long) < 0.3 && off(o.x0, (k.x0 + k.x1) / 2.0) < 0.1 && off((o.y0 + o.y1) / 2.0, k.y0) < 0.1 { return true }
+    }
+    false
+}
+
+/// The names in the legend with their colors: words right beside a small mark.
+priv fn legend_of(words: [Label], inks: [Ink], mut marks: Vec<bool>, pieces: [Label]) -> Vec<(u32, str, f64)> {
+    let found: Vec<(u64, u32, str, Box, f64, bool, Box)> = []
+    for i in 0..inks.len {
+        let k = inks[i]
+        if k.dots || k.x1 - k.x0 > 45.0 || k.y1 - k.y0 > 22.0 || k.x1 - k.x0 < 1.5 { continue }
+        // A box round the mark, as ggplot draws, says nothing.
+        let c = k.color()
+        if is_pale(c) { continue }
+        for w in words {
+            if number_of(w.text) is .Some(_) && w.text.contains(".") { continue }
+            let gap = w.box.x0 - k.x1
+            let mid = w.box.y0 + w.size * 0.55
+            if gap < 0.0 || gap > std.num.max(w.size * 2.2, 12.0) || off((k.y0 + k.y1) / 2.0, mid) > w.size * 0.5 { continue }
+            // Numbers of an axis have a tick beside them, and so can a name on an axis.
+            if k.y1 - k.y0 < 0.1 && k.x1 - k.x0 < 7.0 && !is_plus(inks, i) { continue }
+            let (said, end) = rest_of(w, words)
+            found.push((i, c, said, k.box(), w.box.x0, k.at.len() == 4 && k.y1 - k.y0 < 0.1, Box { x0: w.box.x0, y0: w.box.y0, x1: end, y1: w.box.y1 }))
+            break
+        }
+    }
+    for g in pieces {
+        for w in words {
+            let gap = w.box.x0 - g.box.x1
+            if gap > 0.0 && gap < w.size * 1.8 && off((g.box.y0 + g.box.y1) / 2.0, w.box.y0 + w.size * 0.5) < w.size * 0.5 { found.push((inks.len, g.color, rest_of(w, words).0, g.box, w.box.x0, false, w.box)); break }
+        }
+    }
+    // Words beside a dot of the chart look the same, but those of a legend stand under each other.
+    let out: Vec<(u32, str, f64)> = []
+    let swatches: Vec<Box> = []
+    for a in found {
+        let good = a.5
+        for o in found { if !good && o.2 != a.2 && off((o.3.x0 + o.3.x1) / 2.0, (a.3.x0 + a.3.x1) / 2.0) < 1.0 && off(o.4, a.4) < 1.5 { good = true } }
+        if !good { continue }
+        if a.0 < inks.len { marks[a.0] = true }
+        swatches.push(a.3)
+        // So do signs that are drawn between the words.
+        swatches.push(a.6)
+        out.push((a.1, a.2.clone(), a.4))
+    }
+    // The mark on a piece of line in the legend belongs to it.
+    for i in 0..inks.len {
+        let c = inks[i].box()
+        if marks[i] || c.wide() > 16.0 || c.tall() > 16.0 { continue }
+        for s in swatches { if s.grown(0.5).has((c.x0 + c.x1) / 2.0, (c.y0 + c.y1) / 2.0) { marks[i] = true; break } }
+    }
+    out
+}
+
+priv fn named(list: [(u32, str, f64)], c: u32) -> str {
+    // A ground behind the marks is grey, and has the same name for all.
+    for l in list { if l.0 == c {
+        let all: Vec<str> = [l.1.clone()]
+        for o in list { if o.0 == c && !all.contains(o.1) { all.push(o.1.clone()) } }
+        if all.len() <= 3 { return std.text.join(all, " / ") }
+    } }
+    ""
+}
+
+priv fn series(mut list: Vec<Dots>, c: u32, names: [(u32, str, f64)]) -> u64 {
+    for i in 0..list.len() { if list[i].color == c { return i } }
+    list.push(Dots { name: named(names, c), color: c })
+    list.len() - 1
+}
+
+/// Leaves out the corners of a long line that lie on it without them, and keeps at most `most`.
+priv fn slim(x: [f64], y: [f64], most: u64) -> Vec<u64> {
+    let n = x.len
+    if n <= 60 { return [i for i in 0..n] }
+    let close: f64 = 0.02
+    loop {
+        let keep: Vec<bool> = Vec.filled(n, false)
+        keep[0] = true
+        keep[n - 1] = true
+        let todo: Vec<(u64, u64)> = [(0, n - 1)]
+        while !todo.is_empty() {
+            let (a, b) = todo[todo.len() - 1]
+            let _ = try todo.pop()
+            if b < a + 2 { continue }
+            let (dx, dy) = (x[b] - x[a], y[b] - y[a])
+            let long = size_of_two(dx, dy)
+            let (far, which): (f64, u64) = (-1.0, a)
+            for i in (a + 1)..b {
+                let d = if long < 0.001 { size_of_two(x[i] - x[a], y[i] - y[a]) } else { off(dx * (y[i] - y[a]), dy * (x[i] - x[a])) / long }
+                if d > far { far = d; which = i }
+            }
+            if far > close { keep[which] = true; todo.push((a, which)); todo.push((which, b)) }
+        }
+        let out: Vec<u64> = []
+        for i in 0..n { if keep[i] { out.push(i) } }
+        if out.len() <= most { return out }
+        close = close * 1.6
+    }
+}
+
+/// The parts of a line that are in the box, cut at its sides.
+priv fn inside(line: [(f64, f64)], b: Box) -> Vec<Vec<(f64, f64)>> {
+    let out: Vec<Vec<(f64, f64)>> = []
+    let now: Vec<(f64, f64)> = []
+    for i in 1..line.len {
+        let (x, y) = line[i - 1]
+        let (dx, dy) = (line[i].0 - x, line[i].1 - y)
+        let (from, to): (f64, f64) = (0.0, 1.0)
+        for (d, room) in [(-dx, x - b.x0), (dx, b.x1 - x), (-dy, y - b.y0), (dy, b.y1 - y)] {
+            if d == 0.0 { if room < 0.0 { to = -1.0 }; continue }
+            if d < 0.0 { from = std.num.max(from, room / d) } else { to = std.num.min(to, room / d) }
+        }
+        if from > to { if now.len() > 1 { out.push(std.mem.replace(mut now, [])) } else { now = [] }; continue }
+        if from > 0.0 && now.len() > 1 { out.push(std.mem.replace(mut now, [])) }
+        if from > 0.0 || now.is_empty() { now = [(x + dx * from, y + dy * from)] }
+        now.push((x + dx * to, y + dy * to))
+        if to < 1.0 { out.push(std.mem.replace(mut now, [])) }
+    }
+    if now.len() > 1 { out.push(move now) }
+    out
+}
+
+/// Joins lines that go on where another ends, as some programs draw a line piece by piece.
+priv fn strands(list: [Ink]) -> Vec<Ink> {
+    let out: Vec<Ink> = []
+    for k in list {
+        let n = out.len()
+        if n > 0 {
+            let m = out[n - 1].at.len()
+            if out[n - 1].edge == k.edge && !k.closed && off(out[n - 1].at[m - 2], k.at[0]) < 0.02 && off(out[n - 1].at[m - 1], k.at[1]) < 0.02 {
+                for i in 2..k.at.len() { out[n - 1].at.push(k.at[i]) }
+                let b = out[n - 1].box().with(k.box())
+                out[n - 1].x0 = b.x0
+                out[n - 1].y0 = b.y0
+                out[n - 1].x1 = b.x1
+                out[n - 1].y1 = b.y1
+                continue
+            }
+        }
+        out.push(k.clone())
+    }
+    out
+}
+
+/// Where the chart of two axes is: the frame or the longest lines along both, or else a bit past the first and last number.
+priv fn frame_of(x: Scale, y: Scale, inks: [Ink]) -> Box {
+    let b = Box { x0: std.num.max(y.edge, x.from - x.step), y0: std.num.max(x.edge, y.from - y.step), x1: x.to + x.step * 0.9, y1: y.to + y.step * 0.9 }
+    let (wide, tall): (f64, f64) = (0.0, 0.0)
+    for k in inks {
+        let c = k.box()
+        // The line of an axis can stop at its first and last tick, with more of the chart past them.
+        let stops = k.at.len() == 4 && (off(c.x0, x.from) < 1.0 && off(c.x1, x.to) < 1.0 || off(c.y0, y.from) < 1.0 && off(c.y1, y.to) < 1.0)
+        if stops { continue }
+        if c.x0 <= x.from + 1.0 && c.x1 >= x.to - 1.0 && c.x0 > x.from - x.step * 1.2 && c.x1 < x.to + x.step * 1.2 && c.wide() > wide && c.y0 >= x.edge - 1.0 && c.y1 < y.to + y.step * 1.2 { wide = c.wide(); b.x0 = c.x0; b.x1 = c.x1 }
+        if c.y0 <= y.from + 1.0 && c.y1 >= y.to - 1.0 && c.y0 > y.from - y.step * 1.2 && c.y1 < y.to + y.step * 1.2 && c.tall() > tall && c.x0 >= y.edge - 1.0 && c.x1 < x.to + x.step * 1.2 { tall = c.tall(); b.y0 = c.y0; b.y1 = c.y1 }
+    }
+    b
+}
+
+priv fn is_bright(c: u32) -> bool { let (r, g, b) = (c / 65536, c / 256 % 256, c % 256); std.num.max(r, std.num.max(g, b)) - std.num.min(r, std.num.min(g, b)) > 60 }
+
+/// Reads what is between two axes. A line has at most `most` corners. `x` or `y` is missing when names instead of numbers are along it.
+priv fn read_panel(b: Box, x: Option<Scale>, y: Option<Scale>, inks: [Ink], marks: [bool], names: [(u32, str, f64)], words: [Label], glyphs: [Label], most: u64) -> Panel {
+    let p = Panel {}
+    if x is .Some(s) { p.xlog = s.log; p.xback = s.a < 0.0 }
+    if y is .Some(s) { p.ylog = s.log; p.yback = s.a < 0.0 }
+    let small: Vec<Ink> = []
+    let long: Vec<Ink> = []
+    let boxes: Vec<Ink> = []
+    let near = b.grown(0.6)
+    for i in 0..inks.len {
+        let k = inks[i]
+        let c = k.box()
+        if marks[i] || k.dots || !near.has((c.x0 + c.x1) / 2.0, (c.y0 + c.y1) / 2.0) || c.x1 > b.x1 + 15.0 || c.x0 < b.x0 - 15.0 { continue }
+        if c.wide() > b.wide() * 0.97 && c.tall() > b.tall() * 0.97 { if k.is_rect() { continue } }
+        if k.is_rect() { if !is_pale(k.color()) && (c.wide() > 0.3 || c.tall() > 0.3) { boxes.push(k.clone()) }; continue }
+        let n = k.at.len() / 2
+        // Straight along the page are the frame, the grid and the ticks.
+        if n == 2 && (c.wide() < 0.05 || c.tall() < 0.05) {
+            // A bright one is a mark of its own, such as a limit.
+            if is_plus(inks, i) { small.push(k.clone()); continue }
+            if is_bright(k.color()) && c.wide() + c.tall() > 20.0 { long.push(k.clone()) }
+            continue
+        }
+        if c.wide() < 14.0 && c.tall() < 14.0 && (k.closed || k.fill is .Some(_)) { small.push(k.clone()) } else { long.push(k.clone()) }
+    }
+    // Bars stand side by side on one line.
+    let bars: Vec<Ink> = []
+    for lying in [false, true] {
+        if !bars.is_empty() || (if lying { x } else { y }) is .None { continue }
+        for k in boxes {
+            let c = k.box()
+            let (foot, thick) = if lying { (c.x0, c.tall()) } else { (c.y0, c.wide()) }
+            let alike: u64 = 0
+            for o in boxes { let d = o.box(); if off(if lying { d.tall() } else { d.wide() }, thick) < 0.6 && off(if lying { d.x0 } else { d.y0 }, foot) < 0.6 { alike += 1 } }
+            // They start at zero or at the edge of the chart.
+            let zero = if (if lying { x } else { y }) is .Some(s) { !s.log && off(-s.b / s.a, foot) < 2.0 } else { false }
+            if alike >= 2 && thick > 1.0 && (zero || off(foot, if lying { b.x0 } else { b.y0 }) < 2.0) { bars.push(k.clone()) }
+        }
+        // And those that stand on top of others, or hang from the line.
+        if !bars.is_empty() {
+            let thick = if lying { bars[0].box().tall() } else { bars[0].box().wide() }
+            bars = []
+            for k in boxes { if off(if lying { k.box().tall() } else { k.box().wide() }, thick) < 0.6 { bars.push(k.clone()) } }
+            p.lying = lying
+        }
+    }
+    // Squares of many colors are a map of numbers, which the colors don't tell exactly.
+    let shades: Vec<u32> = []
+    for k in boxes { if !shades.contains(k.color()) && named(names, k.color()).is_empty() { shades.push(k.color()) } }
+    if shades.len() > (if bars.is_empty() { 8 } else { 16 }) { return Panel { map: true } }
+    let scale: Option<Scale> = if p.lying { x } else { y }
+    let other: Option<Scale> = if p.lying { y } else { x }
+    if bars.len() >= 2 { if scale is .Some(s) {
+        for k in bars {
+            let c = k.box()
+            let (lo, hi, at, thick) = if p.lying { (c.x0, c.x1, (c.y0 + c.y1) / 2.0, c.tall()) } else { (c.y0, c.y1, (c.x0 + c.x1) / 2.0, c.wide()) }
+            let one = Bar { label: "", name: named(names, k.color()), color: k.color(), mid: at, wide: thick, low: s.of(lo), high: s.of(hi) }
+            if other is .Some(o) { one.mid = o.of(at); one.wide = off(o.of(at + thick / 2.0), o.of(at - thick / 2.0)) } else {
+                let best: f64 = 1000000.0
+                for w in words {
+                    let (far, side) = if p.lying { (b.x0 - w.box.x1, off(w.height(), at)) } else { (b.y0 - w.box.y1, off(w.mid, at)) }
+                    if far < -2.0 || far > 30.0 || side > thick * 1.5 + 4.0 { continue }
+                    let d = side + far
+                    if d < best { best = d; one.label = w.text.clone(); p.stands = w.stands && !p.lying }
+                }
+                if one.label.is_empty() { p.bars = []; return p }
+            }
+            // Two that say the same are the grounds of two charts.
+            for o in p.bars { if !one.label.is_empty() && o.label == one.label && o.color == one.color && o.low == one.low && o.high == one.high { return Panel { map: true } } }
+            p.bars.push(move one)
+        }
+    } }
+    let .Some(sx) = x else { return p }
+    let .Some(sy) = y else { return p }
+    if p.bars.is_empty() { for k in boxes { if k.box().wide() < 14.0 && k.box().tall() < 14.0 && k.box().wide() > 1.0 { small.push(k.clone()) } } }
+    // Short pieces of lines: joined they are a line, crossed they are a mark.
+    let whole: Vec<Ink> = []
+    for k in strands(long) {
+        let c = k.box()
+        if k.at.len() == 4 && c.wide() < 14.0 && c.tall() < 14.0 { small.push(k.clone()) } else { whole.push(k.clone()) }
+    }
+    // Marks of one kind have one size and one color.
+    let taken: Vec<bool> = [false for _ in small]
+    for i in 0..small.len() {
+        if taken[i] { continue }
+        let (w, h) = (small[i].box().wide(), small[i].box().tall())
+        let group: Vec<u64> = []
+        for j in i..small.len() { let c = small[j].box(); if !taken[j] && small[j].color() == small[i].color() && off(c.wide(), w) < 0.4 && off(c.tall(), h) < 0.4 { group.push(j); taken[j] = true } }
+        if group.len() < 3 && named(names, small[i].color()).is_empty() { p.partly = true; continue }
+        let k = series(mut p.dots, small[i].color(), names)
+        for j in group {
+            let c = small[j].box()
+            let (mx, my) = ((c.x0 + c.x1) / 2.0, (c.y0 + c.y1) / 2.0)
+            // Two strokes of one cross.
+            let twice = false
+            if small[j].at.len() == 4 { for o in group { if o < j { let d = small[o].box(); if off((d.x0 + d.x1) / 2.0, mx) < 0.05 && off((d.y0 + d.y1) / 2.0, my) < 0.05 { twice = true; break } } } }
+            if twice { continue }
+            p.dots[k].x.push(sx.of(mx))
+            p.dots[k].y.push(sy.of(my))
+        }
+    }
+    // Dots can be letters of a font with signs.
+    for g in glyphs {
+        let (mx, my) = (g.mid, g.box.y0 + g.size * (0.22 + 0.35))
+        if !b.has(mx, my) { continue }
+        let k = series(mut p.dots, g.color, names)
+        p.dots[k].x.push(sx.of(mx))
+        p.dots[k].y.push(sy.of(my))
+    }
+    for k in whole {
+        let filled = if k.fill is .Some(_) { k.edge is .None || k.closed } else { false }
+        if k.closed && k.fill is .Some(c) { if is_pale(c) { continue } }
+        if k.at.len() < (if filled { 6 } else { 4 }) { continue }
+        let x1: Vec<f64> = []
+        let y1: Vec<f64> = []
+        for i in 0..(k.at.len() / 2) { x1.push(k.at[i * 2]); y1.push(k.at[i * 2 + 1]) }
+        // What lies outside the frame doesn't show.
+        let name = named(names, k.color())
+        let keep = slim(x1, y1, most)
+        if filled {
+            // The ground of the chart.
+            let ground = true
+            let c = k.box()
+            for i in keep { if off(x1[i], c.x0) > 0.5 && off(x1[i], c.x1) > 0.5 || off(y1[i], c.y0) > 0.5 && off(y1[i], c.y1) > 0.5 { ground = false; break } }
+            if c.wide() < b.wide() * 0.8 || c.tall() < b.tall() * 0.8 { ground = false }
+            // So is the ground of the legend.
+            for i in 0..inks.len { if marks[i] && c.holds(inks[i].box()) { ground = true; break } }
+            if ground { continue }
+            let one = Dots { name, color: k.color() }
+            for i in keep { one.x.push(sx.of(std.num.clamp(x1[i], b.x0, b.x1))); one.y.push(sy.of(std.num.clamp(y1[i], b.y0, b.y1))) }
+            p.areas.push(move one)
+            continue
+        }
+        for part in inside([(x1[i], y1[i]) for i in keep], b.grown(0.5)) {
+            let one = Dots { name: name.clone(), color: k.color() }
+            for (px, py) in part { one.x.push(sx.of(px)); one.y.push(sy.of(py)) }
+            p.lines.push(move one)
+        }
+    }
+    p
+}
+
+// --- R ------------------------------------------------------------------------------
+
+priv fn hex(c: u32) -> str {
+    let out = "#"
+    for i in 0..6 { let d = ((c >> ((5 - i) * 4).to_u32()) & 15).to_u64(); out.push("0123456789abcdef"[d..(d + 1)]) }
+    out
+}
+
+/// Text in R's quotes.
+priv fn quoted(s: str) -> str { "\"${blocks.clean(s).replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ")}\"" }
+
+/// A number with as many digits as its place on the page can tell.
+pub fn short_number(v: f64, grain: f64) -> str {
+    if !(grain > 0.0) { return "$v" }
+    if off(v, 0.0) < grain * 0.5 { return "0" }
+    // Very large and very small ones have a power.
+    let size = if v < 0.0 { -v } else { v }
+    let top = std.f64.floor(std.f64.log10(size))
+    let low = std.f64.floor(std.f64.log10(grain))
+    if low >= 7.0 || top <= -5.0 {
+        let by = std.f64.pow(10.0, top)
+        let r = short_number(v / by, grain / by)
+        return "${r}e${top.to_i64()}"
+    }
+    let digits = if low >= 0.0 { 0 } else { std.num.min((-low).to_u64(), 12) }
+    let round = if low > 0.0 { let t = std.f64.pow(10.0, low); std.f64.round(v / t) * t } else { v }
+    let s = fixed(round, digits, false)
+    if s.contains(".") {
+        let n = s.len()
+        while s.byte(n - 1) == '0' { n -= 1 }
+        if s.byte(n - 1) == '.' { n -= 1 }
+        s = s[0..n].clone()
+    }
+    if s == "-0" { "0" } else { s }
+}
+
+/// `c(1, 2, 3)` in lines that are not too long.
+priv fn joined(items: [str]) -> str {
+    let out = "c("
+    let line: u64 = 0
+    for i in 0..items.len {
+        if i > 0 { out.push(",") }
+        if line + items[i].len() > 90 { out.push("\n    "); line = 0 } else if i > 0 { out.push(" ") }
+        out.push(items[i])
+        line += items[i].len() + 2
+    }
+    out.push(")")
+    out
+}
+
+priv fn grain_of(v: [f64]) -> f64 {
+    if v.len == 0 { return 0.0 }
+    let (lo, hi): (f64, f64) = (v[0], v[0])
+    for x in v { lo = std.num.min(lo, x); hi = std.num.max(hi, x) }
+    if hi > lo { (hi - lo) / 700.0 } else { (if hi < 0.0 { -hi } else { hi }) / 1000.0 }
+}
+
+/// The numbers of each part, which is one chart, as exact as its own size asks for.
+priv fn numbers(parts: [Vec<f64>], log: bool) -> str {
+    let out: Vec<str> = []
+    for v in parts {
+        let g = grain_of(v)
+        for x in v { out.push(short_number(x, if log { (if x < 0.0 { -x } else { x }) / 1000.0 } else { g })) }
+    }
+    joined(out)
+}
+
+/// Names in a column, each as many times as it has rows.
+priv fn repeated(names: [(str, u64)]) -> str {
+    let (list, times): (Vec<str>, Vec<str>) = ([], [])
+    for n in names {
+        if !list.is_empty() && list[list.len() - 1] == quoted(n.0) { let i = times.len() - 1; times[i] = "${(std.num.parse_u64(times[i]) catch { _ => 0 }) + n.1}"; continue }
+        list.push(quoted(n.0))
+        times.push("${n.1}")
+    }
+    if list.len() == 1 { return list[0].clone() }
+    "rep(${joined(list)}, ${joined(times)})"
+}
+
+/// The names and colors of what is in the chart, each once.
+struct Hues { names: Vec<str> = [], colors: Vec<u32> = [] }
+
+priv fn Hues.name(mut h: Hues, name: str, color: u32) -> str {
+    for i in 0..h.names.len() { if h.colors[i] == color && (name.is_empty() || h.names[i] == name) { return h.names[i].clone() } }
+    let said = if name.is_empty() { "series ${h.names.len() + 1}" } else { name.clone() }
+    for n in h.names { if n == said { said = "$said (${h.names.len() + 1})"; break } }
+    h.names.push(said.clone())
+    h.colors.push(color)
+    said
+}
+
+priv fn frame(name: str, list: [(u64, str, Dots)], panels: [Panel], many: bool, colored: bool, strands: bool) -> str {
+    let x: Vec<Vec<f64>> = [[] for _ in panels]
+    let y: Vec<Vec<f64>> = [[] for _ in panels]
+    let (who, where, which): (Vec<(str, u64)>, Vec<(str, u64)>, Vec<(str, u64)>) = ([], [], [])
+    let i: u64 = 0
+    for (p, said, d) in list {
+        i += 1
+        for v in d.x { x[p].push(v) }
+        for v in d.y { y[p].push(v) }
+        who.push((said.clone(), d.x.len()))
+        where.push((panels[p].name.clone(), d.x.len()))
+        which.push(("$i", d.x.len()))
+    }
+    let out = "$name <- data.frame(\n"
+    if many { out.push("  panel = ${repeated(where)},\n") }
+    if colored { out.push("  series = ${repeated(who)},\n") }
+    if strands { out.push("  line = ${repeated(which)},\n") }
+    out.push("  x = ${numbers(x, panels[0].xlog)},\n  y = ${numbers(y, panels[0].ylog)}\n)\n")
+    out
+}
+
+/// R code that draws the chart again, or nothing when its numbers can't be told.
+pub fn chart_code(pieces: [Piece], ups: [Piece], inks: [Ink]) -> str {
+    let plain: Vec<Piece> = []
+    let signs: Vec<Piece> = []
+    for p in pieces { if p.text == "•" || p.text == "●" { signs.push(p.clone()) } else { plain.push(p.clone()) } }
+    let dashes = [k.box() for k in inks if !(k.fill is .None) && k.is_rect() && k.y1 - k.y0 < 2.5 && k.x1 - k.x0 < 16.0 && k.x1 - k.x0 > 1.5]
+    let words = words_in(plain, false, dashes)
+    let sides = words_in([u.clone() for u in ups if !u.leans], true, [])
+    // Words of an axis can stand on their side, or lean.
+    for w in sides { let b = Box { x0: -w.box.y1, y0: w.box.x0, x1: -w.box.y0, y1: w.box.x1 }; words.push(Label { box: b, mid: (b.x0 + b.x1) / 2.0, size: w.size, text: w.text.clone(), color: w.color, stands: true }) }
+    for u in ups { if u.leans { words.push(Label { box: Box { x0: u.x - 1.0, y0: u.y, x1: u.x + 1.0, y1: u.end }, mid: u.x, size: u.size, text: u.text.trim().clone(), color: u.color, stands: true }) } }
+    let glyphs: Vec<Label> = [Label { box: g.box(), mid: (g.x + g.end) / 2.0, size: g.size, text: "", color: g.color } for g in signs]
+    let xs = axes_of(words, false)
+    let ys = axes_of(words, true)
+    if xs.is_empty() && ys.is_empty() { return "" }
+    let along: Vec<(f64, f64)> = []
+    let upright: Vec<(f64, f64)> = []
+    for w in words { if number_of(w.text) is .Some(v) { along.push((w.mid, v)); upright.push((w.height(), v)) } }
+    let marks: Vec<bool> = [false for _ in inks]
+    let names = legend_of(words, inks, mut marks, glyphs)
+    let many: u64 = 1
+    for k in inks { if k.at.len() > 60 && !k.closed { many += 1 } }
+    let most = std.num.clamp(1500 / many, 30, 250)
+    let panels: Vec<Panel> = []
+    let places: Vec<Box> = []
+    for x in xs { for y in ys {
+        // The numbers of x are under the chart and those of y are left of it, with no other axis between.
+        if y.edge > x.from + x.step * 0.3 || x.edge > y.from + y.step * 0.3 || y.edge < x.from - (x.to - x.from) * 6.0 { continue }
+        let hid = false
+        for o in ys { if o.edge > y.edge + 1.0 && o.edge < x.from + x.step * 0.3 && o.from < y.to && o.to > y.from { hid = true } }
+        for o in xs { if o.edge > x.edge + 1.0 && o.edge < y.from + y.step * 0.3 && o.from < x.to && o.to > x.from { hid = true } }
+        if hid { continue }
+        // A chart that shares its axis with the one beside or under it has the numbers further away.
+        let b = frame_of(x, y, inks)
+        let (nx, ny) = (x, y)
+        nx.settle(inks, [w for w in along], false)
+        ny.settle(inks, [w for w in upright], true)
+        nx.widen(words, b, false)
+        ny.widen(words, b, true)
+        let p = read_panel(b, .Some(nx), .Some(ny), inks, marks, names, words, glyphs, most)
+        if p.map { return "" }
+        if p.dots.is_empty() && p.lines.is_empty() && p.areas.is_empty() && p.bars.is_empty() { continue }
+        panels.push(move p)
+        places.push(b)
+    } }
+    // Bars with names instead of numbers along one side.
+    if panels.is_empty() {
+        for up in [true, false] {
+            for s0 in if up { ys } else { xs } {
+                let s = s0
+                s.settle(inks, if up { upright } else { along }, up)
+                // As wide as the widest line or box that is beside the numbers.
+                let b = NOTHING
+                for k in inks {
+                    let c = k.box()
+                    if up && c.x0 >= s.edge - 1.0 && c.y0 >= s.from - s.step * 1.2 && c.y1 <= s.to + s.step * 1.2 { b = b.with(c) }
+                    if !up && c.y0 >= s.edge - 1.0 && c.x0 >= s.from - s.step * 1.2 && c.x1 <= s.to + s.step * 1.2 { b = b.with(c) }
+                }
+                if b.wide() < 10.0 { continue }
+                s.widen(words, b, up)
+                let p = if up { read_panel(b, .None, .Some(s), inks, marks, names, words, glyphs, most) } else { read_panel(b, .Some(s), .None, inks, marks, names, words, glyphs, most) }
+                if p.map { return "" }
+                if p.bars.is_empty() { continue }
+                panels.push(move p)
+                places.push(b)
+            }
+            if !panels.is_empty() { break }
+        }
+    }
+    if panels.is_empty() { return "" }
+    // Areas of many colors are a map of numbers too.
+    let shades: Vec<u32> = []
+    for p in panels { for a in p.areas { if !shades.contains(a.color) { shades.push(a.color) } } }
+    if shades.len() > 12 { return "" }
+    // The words round each chart.
+    for i in 0..panels.len() {
+        let b = places[i]
+        let (low, high, side): (f64, f64, f64) = (1000.0, 30.0, 60.0)
+        let floor = b.y0
+        for w in words { if number_of(w.text) is .Some(_) && w.box.y1 < b.y0 + 1.0 && w.box.y1 > b.y0 - 32.0 { floor = std.num.min(floor, w.box.y0) } }
+        for w in words {
+            if w.stands || number_of(w.text) is .Some(_) && panels.len() == 1 { continue }
+            let mid = off(w.mid, (b.x0 + b.x1) / 2.0)
+            let under = floor - w.box.y1
+            if mid < b.wide() * 0.3 && under > -6.0 && under < 30.0 && under < low && number_of(w.text) is .None && is_name(w.text) {
+                let label = false
+                for c in panels[i].bars { if c.label == w.text { label = true } }
+                if !label { low = under; panels[i].xname = w.text.clone() }
+            }
+            let over = w.box.y0 - b.y1
+            if (mid < b.wide() * 0.3 || off(w.box.x0, b.x0) < 6.0) && over > -2.0 && over < high && (number_of(w.text) is .None || mid < 3.0) { high = over; panels[i].name = with_line_above(w, words) }
+        }
+        for w in sides {
+            let at = -w.box.y0
+            let far = b.x0 - at
+            if far > -2.0 && far < side && w.mid > b.y0 && w.mid < b.y1 && number_of(w.text) is .None && is_name(w.text) { side = far; panels[i].yname = with_line_above(w, sides) }
+        }
+    }
+    // What is over a chart can belong to the one above it.
+    for i in 0..panels.len() { for j in 0..panels.len() { if i != j && panels[i].name == panels[j].xname { panels[i].name = "" } } }
+    name_grid(mut panels, places, sides)
+    write_r(move panels)
+}
+
+/// A name of two lines, of which `w` is the last.
+priv fn with_line_above(w: Label, words: [Label]) -> str {
+    for o in words {
+        let up = o.box.y0 - w.box.y0
+        if o.stands == w.stands && up > w.size * 0.8 && up < w.size * 1.6 && off(o.size, w.size) < 0.2 && o.color == w.color && (off(o.mid, w.mid) < 2.0 || off(o.box.x0, w.box.x0) < 1.0) && number_of(o.text) is .None { return "${o.text} ${w.text}" }
+    }
+    w.text.clone()
+}
+
+/// Whether it can be the name of an axis, and not a piece of a formula.
+priv fn is_name(t: str) -> bool { let n: u64 = 0; for c in t.chars() { if c >= 65 && !(c >= 91 && c <= 96) && c < 0xfff0 { n += 1 } }; n >= 2 || t.len() == 1 && n == 1 }
+
+/// In a grid of charts only those at the top have their name above them, and the last of a row can have one on its right.
+priv fn name_grid(mut panels: Vec<Panel>, places: [Box], sides: [Label]) {
+    if panels.len() < 2 { return }
+    // What is beside the last one can be the name of an axis of the next.
+    let others = [p.yname.clone() for p in panels]
+    let tops: Vec<str> = []
+    for i in 0..panels.len() {
+        let top = i
+        for j in 0..panels.len() { if off(places[j].x0, places[i].x0) < 2.0 && places[j].y1 > places[top].y1 { top = j } }
+        tops.push(if panels[i].name.is_empty() { panels[top].name.clone() } else { panels[i].name.clone() })
+    }
+    for i in 0..panels.len() {
+        let last = i
+        for j in 0..panels.len() { if off(places[j].y0, places[i].y0) < 2.0 && places[j].x1 > places[last].x1 { last = j } }
+        let b = places[last]
+        let side = ""
+        for w in sides { let far = -w.box.y0 - b.x1; if far > -2.0 && far < 16.0 && w.mid > b.y0 && w.mid < b.y1 && !others.contains(w.text) { side = w.text.clone() } }
+        panels[i].name = if side.is_empty() { tops[i].clone() } else if tops[i].is_empty() { side } else { "${tops[i]}, $side" }
+    }
+}
+
+priv fn one_hue(names: [str]) -> bool { for n in names { if n != names[0] { return false } }; true }
+
+/// The code for all charts of a figure. Those with the same kind of axes are drawn as one.
+priv fn write_r(move panels: Vec<Panel>) -> str {
+    let many = panels.len() > 1
+    let total: u64 = 0
+    let partly = false
+    for i in 0..panels.len() {
+        let p = panels[i]
+        for d in p.areas { total += d.x.len() }
+        for d in p.lines { total += d.x.len() }
+        for d in p.dots { total += d.x.len() }
+        total += p.bars.len()
+        if p.partly { partly = true }
+        let again = p.name.is_empty()
+        for j in 0..i { if panels[j].name == p.name { again = true } }
+        if many && again { panels[i].name = if panels[i].name.is_empty() { "panel ${i + 1}" } else { "${panels[i].name} (${i + 1})" } }
+    }
+    if total > MOST_POINTS || total < 2 { return "" }
+    let out = "library(ggplot2)\n\n# These numbers were read from the drawing in the PDF, so they are as exact as the drawing is.\n"
+    if partly { out.push("# Some marks could not be read and are left out.\n") }
+    let done: Vec<bool> = [false for _ in panels]
+    for i in 0..panels.len() {
+        if done[i] { continue }
+        let alike: Vec<Panel> = []
+        for j in i..panels.len() { if !done[j] && panels[j].fits(panels[i]) { done[j] = true; alike.push(panels[j].clone()) } }
+        if i > 0 { out.push("\n\n") }
+        out.push(draw_r(move alike, many))
+    }
+    out
+}
+
+priv fn Panel.fits(a: Panel, b: Panel) -> bool {
+    a.xlog == b.xlog && a.ylog == b.ylog && a.xback == b.xback && a.yback == b.yback && a.lying == b.lying && a.bars.is_empty() == b.bars.is_empty()
+        && one_name(a.xname, b.xname, a.span(false), b.span(false)) && one_name(a.yname, b.yname, a.span(true), b.span(true))
+}
+
+/// In a grid of charts one name can go for all, and then they are about as wide.
+priv fn one_name(a: str, b: str, wide: f64, other: f64) -> bool { a == b || (a.is_empty() || b.is_empty()) && wide < other * 20.0 && other < wide * 20.0 }
+
+priv fn Panel.span(p: Panel, up: bool) -> f64 {
+    let v: Vec<f64> = []
+    for d in p.dots { for n in if up { d.y } else { d.x } { v.push(n) } }
+    for d in p.lines { for n in if up { d.y } else { d.x } { v.push(n) } }
+    for d in p.areas { for n in if up { d.y } else { d.x } { v.push(n) } }
+    for b in p.bars { if up != p.lying { v.push(b.low); v.push(b.high) } else { v.push(b.mid) } }
+    grain_of(v)
+}
+
+priv fn draw_r(move panels: Vec<Panel>, several: bool) -> str {
+    let many = panels.len() > 1
+    let title = if many || several && panels[0].name.starts_with("panel ") { "" } else { panels[0].name.clone() }
+    let hues = Hues {}
+    let (dots, lines, areas): (Vec<(u64, str, Dots)>, Vec<(u64, str, Dots)>, Vec<(u64, str, Dots)>) = ([], [], [])
+    let bars: Vec<(u64, str, Bar)> = []
+    for i in 0..panels.len() {
+        for d in panels[i].areas { areas.push((i, hues.name(d.name, d.color), d.clone())) }
+        for d in panels[i].lines { lines.push((i, hues.name(d.name, d.color), d.clone())) }
+        for d in panels[i].dots { dots.push((i, hues.name(d.name, d.color), d.clone())) }
+        for b in panels[i].bars { bars.push((i, hues.name(b.name, b.color), b.clone())) }
+    }
+    // One color for all dots and one for all lines needs no legend.
+    let single = one_hue([d.1.clone() for d in dots]) && one_hue([d.1.clone() for d in lines]) && one_hue([d.1.clone() for d in areas]) && one_hue([b.1.clone() for b in bars])
+    for n in hues.names { if !n.starts_with("series ") { single = false } }
+    let colored = hues.names.len() > 1 && !single
+    let (dye, paint) = (if single && hues.names.len() > 1 { ", colour = " } else { "" }, if single && hues.names.len() > 1 { ", fill = " } else { "" })
+    let out = ""
+    let layers: Vec<str> = []
+    if !areas.is_empty() {
+        out.push(frame("areas", areas, panels, many, colored, areas.len() > 1))
+        layers.push("geom_polygon(data = areas, aes(x, y${if colored { ", fill = series" } else { "" }}${if areas.len() > 1 { ", group = line" } else { "" }})${if paint.is_empty() { "" } else { "$paint${quoted(hex(areas[0].2.color))}" }}, alpha = 0.4)")
+    }
+    let (wide, dodge, stack): (f64, bool, bool) = (0.9, false, false)
+    if !bars.is_empty() {
+        let named = !bars[0].2.label.is_empty()
+        // The line they stand on or hang from is where most of them have an end.
+        let (base, most, top): (f64, u64, f64) = (bars[0].2.low, 0, 0.0)
+        for b in bars { top = std.num.max(top, off(b.2.high, b.2.low)) }
+        for b in bars { for v in [b.2.low, b.2.high] { let n: u64 = 0; for o in bars { if off(o.2.low, v) < top * 0.01 || off(o.2.high, v) < top * 0.01 { n += 1 } }; if n > most { most = n; base = v } } }
+        for b in bars { if off(b.2.low, base) > top * 0.01 && off(b.2.high, base) > top * 0.01 { stack = true } }
+        // Those at the bottom first, in the order of the chart.
+        let order = [b.clone() for b in bars]
+        if stack { order.sort_by { a, b => std.Ord.cmp((a.0, (a.2.low * 1000.0).to_i64()), (b.0, (b.2.low * 1000.0).to_i64())) } }
+        for i in 0..order.len() { for j in 0..i { if order[i].0 == order[j].0 && named && order[i].2.label == order[j].2.label && !stack { dodge = true } } }
+        let values: Vec<f64> = []
+        for b in order { values.push(if off(b.2.high, base) < off(b.2.low, base) && b.2.high <= base + top * 0.01 { if stack { b.2.low - b.2.high } else { b.2.low } } else if stack { b.2.high - b.2.low } else { b.2.high }) }
+        out.push("bars <- data.frame(\n")
+        if many { out.push("  panel = ${repeated([(panels[b.0].name.clone(), 1) for b in order])},\n") }
+        if colored { out.push("  series = ${joined([quoted(b.1) for b in order])},\n") }
+        out.push(if named { "  label = ${joined([quoted(b.2.label) for b in order])},\n" } else { "  at = ${numbers([[b.2.mid for b in order]], false)},\n" })
+        out.push("  value = ${numbers([values], false)}\n)\n")
+        let line = if panels[0].lying { "geom_col(data = bars, aes(value, ${if named { "label" } else { "at" }}" } else { "geom_col(data = bars, aes(${if named { "label" } else { "at" }}, value" }
+        if colored { line.push(", fill = series") }
+        line.push(")")
+        if dodge { line.push(", position = \"dodge\"") } else if stack { line.push(", position = position_stack(reverse = TRUE)") } else if !named { line.push(", position = \"identity\"") }
+        if !named { wide = bars[0].2.wide; line.push(", width = ${short_number(wide, wide / 1000.0)}") }
+        if panels[0].lying && !named { line.push(", orientation = \"y\"") }
+        line.push(")")
+        layers.push(move line)
+        if named {
+            // The order of the chart, not of the alphabet.
+            let seen: Vec<(f64, str)> = []
+            for b in bars { let there = false; for s in seen { if s.1 == b.2.label { there = true } }; if !there { seen.push((b.2.mid, b.2.label.clone())) } }
+            seen.sort_by { a, b => std.Ord.cmp((a.0 * 8.0).to_i64(), (b.0 * 8.0).to_i64()) }
+            out.push("bars$$label <- factor(bars$$label, levels = ${joined([quoted(s.1) for s in seen])})\n")
+        }
+        if colored { out.push("bars$$series <- factor(bars$$series, levels = unique(bars$$series))\n") }
+    }
+    if !lines.is_empty() {
+        let strands = false
+        for i in 0..lines.len() { for j in 0..i { if lines[i].0 == lines[j].0 && (lines[i].1 == lines[j].1 || !colored) { strands = true } } }
+        out.push(frame("lines", lines, panels, many, colored, strands))
+        layers.push("geom_path(data = lines, aes(x, y${if colored { ", colour = series" } else { "" }}${if strands { ", group = line" } else { "" }})${if dye.is_empty() { "" } else { "$dye${quoted(hex(lines[0].2.color))}" }})")
+    }
+    if !dots.is_empty() {
+        out.push(frame("points", dots, panels, many, colored, false))
+        layers.push("geom_point(data = points, aes(x, y${if colored { ", colour = series" } else { "" }})${if dye.is_empty() { "" } else { "$dye${quoted(hex(dots[0].2.color))}" }})")
+    }
+    if colored {
+        out.push("colours <- c(${std.text.join(["${quoted(hues.names[i])} = \"${hex(hues.colors[i])}\"" for i in 0..hues.names.len()], ", ")})\n")
+        if !lines.is_empty() || !dots.is_empty() { layers.push("scale_colour_manual(values = colours)") }
+        if !areas.is_empty() || !bars.is_empty() { layers.push("scale_fill_manual(values = colours)") }
+    }
+    for (axis, log, back) in [("x", panels[0].xlog, panels[0].xback), ("y", panels[0].ylog, panels[0].yback)] {
+        if log && back { layers.push("scale_${axis}_continuous(transform = c(\"log10\", \"reverse\"))") } else if log { layers.push("scale_${axis}_log10()") } else if back { layers.push("scale_${axis}_reverse()") }
+    }
+    if panels[0].stands { layers.push("theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5))") }
+    if many { layers.push("facet_wrap(~panel, scales = \"free\")") }
+    let said: Vec<str> = []
+    if !title.is_empty() { said.push("title = ${quoted(title)}") }
+    let (xname, yname) = ("", "")
+    for p in panels { if xname.is_empty() { xname = p.xname.clone() }; if yname.is_empty() { yname = p.yname.clone() } }
+    for (k, v) in [("x", move xname), ("y", move yname)] { said.push("$k = ${if v.is_empty() { "NULL" } else { quoted(v) }}") }
+    if colored { if !lines.is_empty() || !dots.is_empty() { said.push("colour = NULL") }; if !areas.is_empty() || !bars.is_empty() { said.push("fill = NULL") } }
+    layers.push("labs(${std.text.join(said, ", ")})")
+    out.push("\nggplot() +\n  ${std.text.join(layers, " +\n  ")}")
+    out
+}

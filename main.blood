@@ -88,6 +88,7 @@ pub fn main() -> u8 {
         if words.len() >= 3 && words[0] == "--r-pack" { provide { WebKit } { std.os.exit(run_engine(words[1], "", [words[i].clone() for i in 2..words.len()], false)) } }
         if words.len() >= 2 && words[0] == "--draw-engine" { provide { WebKit } { std.os.exit(run_engine(words[1], "", [], true)) } }
         if words.len() >= 2 && words[0] == "--voice-engine" { provide { Ear, std.mem.Arena } { std.os.exit(run_ear(words[1])) } }
+        if words.len() == 4 && words[0] == "--cut-pdf" { provide { Scissors, std.mem.Arena } { std.os.exit(run_scissors(words[1], words[2], words[3])) } }
         if words.len() >= 3 && words[0] == "--preview" { provide { WebKit } { std.os.exit(run_preview(words[1], words[2], words.len() == 3)) } }
         if words.len() >= 2 && words[0] == "--to-html" { std.os.exit(show_web(words[1])) }
         if words.len() >= 2 && words[0] == "--to-markdown" { std.os.exit(convert(words)) }

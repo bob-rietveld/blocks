@@ -115,6 +115,57 @@ test "PDF" {
     assert read(sheet(PAGE, ""), "a.pdf") == "Title: This line of the text goes on and is broken off here.\n\n- One\n- Two\n\n| Name | Score |\n| --- | --- |\n| Ana | 12 |\n| Tom | 9 |"
 }
 
+/// A chart with its numbers: 0 to 30 along x from 100 on, 10 points each, and `ups` along y from 300 on, 50 points apart.
+priv fn chart(ups: [str], more: str) -> str {
+    let out = "BT /F 10 Tf 50 750 Td (Words before the chart.) Tj ET 0 G 1 w 100 300 300 150 re S "
+    for i in 0..4 { out.push("${100 + i * 100} 300 m ${100 + i * 100} 296 l S BT /F 8 Tf ${98 + i * 100} 285 Td (${i * 10}) Tj ET ") }
+    for i in 0..ups.len { out.push("100 ${300 + i * 50} m 96 ${300 + i * 50} l S BT /F 8 Tf 80 ${297 + i * 50} Td ${ups[i]} ET ") }
+    out.push("BT /F 8 Tf 230 268 Td (Weeks) Tj ET 1 0 0 RG 100 300 m 200 350 l 300 325 l 400 450 l S ")
+    let spots: [(i64, i64); 4] = [(100, 300), (200, 350), (300, 325), (400, 450)]
+    for p in spots { out.push("1 0 0 rg ${p.0 - 2} ${p.1} m ${p.0} ${p.1 + 2} l ${p.0 + 2} ${p.1} l ${p.0} ${p.1 - 2} l h f ") }
+    out.push(more)
+    out.push(" BT /F 10 Tf 0 g 50 200 Td (Words after the chart.) Tj ET")
+    out
+}
+
+test "a chart in a PDF is a picture and R code" {
+    let d = blocks.importer.read(std.bytes.of_str(sheet(chart(["(0) Tj", "(2) Tj", "(4) Tj", "(6) Tj"], ""), "")), "a.pdf") catch { _ => { assert false; return } }
+    let got = blocks.to_md(d.blocks)
+    // Its numbers are no words of the text.
+    assert got.starts_with("Words before the chart.\n\n![](images/@0)\n\n```{r}\nlibrary(ggplot2)")
+    assert got.ends_with("```\n\nWords after the chart.")
+    assert got.contains("x = c(0, 10, 20, 30)")
+    assert got.contains("y = c(0, 2, 1, 6)")
+    assert got.contains("geom_path") && got.contains("geom_point") && got.contains("x = \"Weeks\"")
+    assert d.cuts.len() == 1
+    let c = d.cuts[0]
+    assert c.page == 0 && c.wide == 600.0 && c.tall == 800.0
+    assert c.x <= 80.0 && c.y <= 268.0 && c.x + c.w >= 400.0 && c.y + c.h >= 450.0 && c.y > 210.0 && c.y + c.h < 750.0
+    assert blocks.figure_list(d).starts_with("0 1 ")
+}
+
+test "powers of ten along a chart" {
+    let d = read(sheet(chart([
+        "(10) Tj /F 5 Tf 9 4 Td (-2) Tj", "(10) Tj /F 5 Tf 9 4 Td (-1) Tj", "(10) Tj /F 5 Tf 9 4 Td (0) Tj", "(10) Tj /F 5 Tf 9 4 Td (1) Tj"
+    ], ""), ""), "a.pdf")
+    assert d.contains("scale_y_log10()") && d.contains("y = c(0.01, 0.1, 0.03162, 10)")
+}
+
+test "a chart without numbers that make sense has no code" {
+    for ups in [["(0) Tj", "(2) Tj", "(9) Tj", "(10) Tj"], ["(a) Tj", "(b) Tj", "(c) Tj", "(d) Tj"]] {
+        let d = read(sheet(chart(ups, ""), ""), "a.pdf")
+        assert d.contains("![](images/@0)") && !d.contains("ggplot")
+    }
+}
+
+test "numbers beside an axis" {
+    let good: [(str, f64); 9] = [("1,000", 1000.0), ("0,5", 0.5), ("−3", -3.0), ("$$20", 20.0), ("10%", 10.0), ("1.5M", 1500000.0), ("10^−2", 0.01), ("1e3", 1000.0), (".5", 0.5)]
+    for (said, v) in good { assert blocks.importer.number_of(said) == .Some(v) }
+    for said in ["", "A", "3 m", "1,00,0", "1-2", "K"] { assert blocks.importer.number_of(said) is .None }
+    assert blocks.importer.short_number(0.30000000004, 0.001) == "0.3"
+    assert blocks.importer.short_number(1234567.0, 1000.0) == "1235000"
+}
+
 test "what can't be read is said" {
     assert read(sheet("0 0 10 10 re f", ""), "a.pdf").contains("only has pictures of text")
     assert read("%PDF-1.4 nothing much in here at all", "a.pdf").contains("damaged")
@@ -132,7 +183,7 @@ test "numbers as cells show them" {
 }
 
 test "importing makes a page and keeps the pictures beside it" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.SystemProcess } {
         std.sys.Fs.make_dir_all("/docs/img") catch { _ => {} }
         let pic = image.png_encode(image.Image { w: 1, h: 1, pixels: [255, 0, 0, 255] }) catch { _ => [] }
         std.sys.Fs.write("/docs/img/a.png", pic) catch { _ => {} }
