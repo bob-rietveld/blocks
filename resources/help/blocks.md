@@ -2,6 +2,13 @@
 
 Blocks is the companion of Substance on the Mac: write in blocks, run R, and publish the page as an article. It works without an account and without internet. The pages are on this Mac, in `~/Library/Application Support/Blocks`.
 
+## Home
+
+- Click the logo or **Home** at the top of the side bar, or press Cmd+Shift+H. The page that was open stays open under it. Blocks itself opens on the newest page.
+- At the top are buttons to start with: **New page**, **Import a document**, **Open from Substance**, **Search** and **Ask for help**.
+- **Latest pages** are the five that were changed last, with when that was, and "Published" or "In Substance" for a page that is there. Click one to open it, or use the arrow keys and Return.
+- **New in Blocks** says what the version in use brought. Click an older version to read about it in the browser. When an update is waiting, what it brings is above that, with **Restart to update**.
+
 ## Writing
 
 - **New page** in the side bar, or Cmd+N. The first line is the title.
@@ -27,7 +34,7 @@ Blocks is the companion of Substance on the Mac: write in blocks, run R, and pub
 
 ## Pages and folders
 
-- **New folder** in the side bar. Point at a page or a folder there and press its dots to move, rename or delete it. Folders are the same as those in Substance.
+- The button with a folder beside **Pages** in the side bar makes a new folder. Point at a page or a folder there and press its dots to move, rename or delete it. Folders are the same as those in Substance.
 - A deleted page goes to the Mac's Trash. **Undo** at the bottom of the window puts it back during the first ten seconds. The document in Substance stays.
 - **Import**, or Cmd+O: Word, Excel, PowerPoint, OpenDocument, RTF, EPUB, PDF, web pages, CSV and Markdown.
 - The figures of a PDF come over as pictures, drawn ones too. Under a chart that was drawn with lines, such as one from R or Python, is R code with its numbers, which draws it again with ggplot2. The numbers are read from the drawing. Look at both side by side before you use them: names of colors and lines can be missing. Import the original PDF: one that Preview or another program saved again can have its words drawn as shapes, and then there is no code. There is also none for maps of colors, box plots, diagrams and charts that are a photo or a scan. For those, ask this chat to redraw the picture in R: it estimates the numbers by eye.
@@ -77,7 +84,7 @@ At the bottom left, or Cmd+,: the Claude key, speaking, the connection with Subs
 
 ## Updates
 
-- Blocks looks for a new version when it starts and every six hours, downloads it, and puts it in place when the person quits. **Restart to update** at the bottom left, or in **Settings**, does that at once. Pages stay as they are.
+- Blocks looks for a new version when it starts and every six hours, downloads it, and puts it in place when the person quits. **Restart to update** at the bottom left, on **Home**, or in **Settings**, does that at once. Pages stay as they are.
 - **Settings**, "Update by itself" turns that off. "Check for updates" there looks now, and then "Restart to update" puts it in place.
 - "New version" at the bottom left means that Blocks can't change itself where it is. Move it to Applications, or press it to download the new version.
 - "Built on this Mac" in the settings means a copy without a certificate, which doesn't update.

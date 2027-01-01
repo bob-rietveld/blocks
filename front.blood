@@ -54,6 +54,12 @@ pub struct Front {
     pub gone: Option<Gone> = .None
     /// For how many seconds that has been offered.
     pub gone_for: u64 = 0
+    /// Whether Home shows instead of the page, the row that was picked there, and what time it is.
+    pub home: bool = false
+    pub home_pick: Option<u64> = .None
+    pub now: i64 = 0
+    /// What the latest versions of Blocks brought.
+    pub news: Vec<Story> = []
     /// Whether the window of the preview is open, and which page it has.
     pub peeking: bool = false
     pub peeked: str = ""
@@ -142,11 +148,11 @@ priv fn State.show_place(mut s: State) needs { Ruler } {
 }
 
 /// The things that the search can do besides opening a page.
-const DEEDS: [(str, str, str); 15] = [
+const DEEDS: [(str, str, str); 16] = [
     ("New page", "square.and.pencil", "⌘N"), ("New folder", "folder.badge.plus", ""), ("Import a document", "square.and.arrow.down", "⌘O"), ("Open from Substance", "icloud", "")
     ("Preview this page", "eye", "⇧⌘P"), ("Publish this page", "paperplane", ""), ("Data files of this page", "tablecells", ""), ("Find in this page", "magnifyingglass", "⌘F")
     ("Help", "questionmark.circle", "⌘/"), ("Keyboard shortcuts", "keyboard", ""), ("Settings", "gearshape", "⌘,"), ("Light or dark", "circle.lefthalf.filled", ""), ("Hide or show the side bar", "sidebar.left", "⌘\\")
-    ("Dictate", "mic", "⇧⌘D"), ("Speaking to Blocks", "waveform", "")
+    ("Dictate", "mic", "⇧⌘D"), ("Speaking to Blocks", "waveform", ""), ("Home", "house", "⇧⌘H")
 ]
 
 priv fn deed(what: u64, dark: bool) -> Msg {
@@ -165,7 +171,8 @@ priv fn deed(what: u64, dark: bool) -> Msg {
         11 => .Front { press: .Shade { to: if dark { .Light } else { .Dark } } }
         12 => .Front { press: .Side }
         13 => .Voice { press: .Talk { to: .Page } }
-        _ => .Voice { press: .Open }
+        14 => .Voice { press: .Open }
+        _ => .Home { press: .Go }
     }
 }
 
@@ -186,16 +193,18 @@ pub fn State.look_up(mut s: State) {
         if out.len() >= 8 { break }
         let p = s.pages[i]
         if words.is_empty() {
-            if i != s.open && out.len() < 5 { out.push(QuickRow { symbol: "doc.text", label: p.title.clone(), hint: "", goal: .Page { file: p.file.clone() } }) }
+            if (i != s.open || s.front.home) && out.len() < 5 { out.push(QuickRow { symbol: "doc.text", label: p.title.clone(), hint: "", goal: .Page { file: p.file.clone() } }) }
             continue
         }
-        if lower(p.title).contains(words) { out.push(QuickRow { symbol: "doc.text", label: p.title.clone(), hint: if i == s.open { "Open now" } else { "" }, goal: .Page { file: p.file.clone() } }) }
+        if lower(p.title).contains(words) { out.push(QuickRow { symbol: "doc.text", label: p.title.clone(), hint: if i == s.open && !s.front.home { "Open now" } else { "" }, goal: .Page { file: p.file.clone() } }) }
         else if inside.len() < 6 {
             let at = lower(p.text).find(words) catch { _ => continue }
             inside.push(QuickRow { symbol: "text.magnifyingglass", label: p.title.clone(), hint: around(p.text, at), goal: .Page { file: p.file.clone() } })
         }
     }
     for k in 0..DEEDS.len {
+        // On Home there is no page to do things with.
+        if s.front.home && (k >= 4 && k <= 7 || k == 13 || k == 15) { continue }
         if words.is_empty() && (k == 7 || k == 11) || !lower(DEEDS[k].0).contains(words) { continue }
         inside.push(QuickRow { symbol: DEEDS[k].1.clone(), label: DEEDS[k].0.clone(), hint: DEEDS[k].2.clone(), goal: .Do { what: k } })
     }
@@ -215,6 +224,7 @@ priv fn State.choose_row(mut s: State, at: u64, mut cmds: ui.Cmds<Msg>) needs { 
             for i in 0..s.pages.len() {
                 if s.pages[i].file != file { continue }
                 if i != s.open && !(s.can_leave() && s.show(i)) { return }
+                s.leave_home()
                 let by_title = lower(s.pages[i].title).contains(lower(words))
                 if !words.is_empty() && !by_title { let all = places_of(s.ed.blocks, words); if !all.is_empty() { s.front.found = move all; s.front.pick = 0; s.show_place(); s.front.found = [] } }
                 break

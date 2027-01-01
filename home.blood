@@ -1,0 +1,322 @@
+/// Home: the pages that were changed last, the things people start with, and what is new in Blocks.
+/// It is drawn where the page is, which stays open under it.
+namespace blocks
+
+pub enum HomePress {
+    Go
+    /// Another page of the list, and opening the one that was picked.
+    Pick { by: i64 }
+    Choose
+    /// What a version brought, in the browser.
+    Story { version: str }
+}
+
+/// What a version of Blocks brought.
+@derive(std.Json)
+pub struct Story { pub version: str = "", pub date: str = "", pub title: str = "", pub points: Vec<str> = [] }
+
+@derive(std.Json)
+priv struct NewsList { news: Vec<Story> = [] }
+
+/// How many pages Home lists.
+const LATEST: u64 = 5
+const HOME_W: f32 = 680.0
+const INSET: f32 = 8.0
+
+// --- What it shows ------------------------------------------------------------
+
+/// Text from a file or from a server, on one line and not too long.
+pub fn tame(text: str, most: u64) -> str {
+    let out = ""
+    for c in text.chars() {
+        if out.len() >= most { out.push("…"); break }
+        if c >= 32 && c != 127 { out.push_char(c) } else if !out.ends_with(" ") { out.push(" ") }
+    }
+    out.trim().clone()
+}
+
+pub fn Story.tamed(n: Story) -> Story {
+    let points: Vec<str> = []
+    for p in n.points { if points.len() < 6 && !p.trim().is_empty() { points.push(tame(p, 160)) } }
+    Story { version: tame(n.version, 20), date: tame(n.date, 30), title: tame(n.title, 90), points }
+}
+
+/// The versions in `resources/news.json`, newest first.
+pub fn news_in(text: str) -> Vec<Story> {
+    let list = std.json.decode<NewsList>(text) catch { _ => return [] }
+    [n.tamed() for n in list.news if version_of(n.version).is_some()]
+}
+
+pub fn load_news(from: str) -> Vec<Story> needs { std.sys.Fs } { news_in(std.sys.Fs.read_text("$from/news.json") catch { _ => return [] }) }
+
+/// The first words on a page below its title, on one line.
+pub fn lead_of(blocks: [Block]) -> str {
+    for i in 1..blocks.len {
+        let b = blocks[i]
+        if !(b.kind is .Text || b.kind is .Bullet || b.kind is .Number || b.kind is .Todo || b.kind is .Quote || b.kind is .H1 || b.kind is .H2 || b.kind is .H3) { continue }
+        let words = tame(b.text.replace(OBJECT, ""), 160)
+        if !words.is_empty() { return words }
+    }
+    ""
+}
+
+/// When a page was last written, in milliseconds.
+pub fn changed_at(dir: str, file: str) -> i64 needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat("$dir/$file") catch { _ => return 0 }
+    st.modified.ns / 1_000_000
+}
+
+/// Which pages were changed last, newest first.
+pub fn latest(pages: [Page], most: u64) -> Vec<u64> {
+    let out = [i for i in 0..pages.len]
+    out.sort_by { a, b => pages[b].changed.cmp(pages[a].changed) }
+    out.truncate(most)
+    out
+}
+
+/// How long ago that was, and the day when it is more than a week.
+pub fn ago(now: i64, then: i64) -> str {
+    if then <= 0 { return "" }
+    let min = (now - then) / 60_000
+    if min < 1 { return "Just now" }
+    if min < 60 { return if min == 1 { "1 minute ago" } else { "$min minutes ago" } }
+    let hours = min / 60
+    if hours < 24 { return if hours == 1 { "1 hour ago" } else { "$hours hours ago" } }
+    let days = hours / 24
+    if days < 8 { return if days == 1 { "1 day ago" } else { "$days days ago" } }
+    day_text(then / 86_400_000)
+}
+
+/// What the list says about a page besides when it was changed.
+priv fn State.standing_of(s: State, at: u64) -> str {
+    let p = s.pages[at]
+    if at == s.open { return if !s.sent.article.is_empty() { "Published" } else if !p.doc.is_empty() { "In Substance" } else { "" } }
+    if p.article { "Published" } else if !p.doc.is_empty() { "In Substance" } else { "" }
+}
+
+// --- Going there --------------------------------------------------------------
+
+/// Whether a message is about the page, so that the page has to show for it.
+pub fn Msg.needs_page(m: Msg) -> bool {
+    match m {
+        .CopyAll | .OpenAi | .Mark(_) | .Turn(_) | .Code(_) | .LinkOpen => true
+        .Desk(press) => press is .Open
+        .Data(press) => press is .Open
+        .Front(press) => press is .More || press is .Find || press is .Look || press is .Save { .. } || press is .Print || press is .Move
+        _ => false
+    }
+}
+
+pub fn State.leave_home(mut s: State) { s.front.home = false; s.front.home_pick = .None }
+
+priv fn State.go_home(mut s: State) needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    // An answer of Claude that waits on the page has to be kept or not first.
+    if s.is_covered() || s.front.home { return }
+    if s.voice.active() && s.voice.to is .Page { s.stop_talk() }
+    if !s.can_leave() { return }
+    s.front.home = true
+    s.front.home_pick = .None
+    s.front.now = std.time.wall_ns() / 1_000_000
+    s.front.over = .None
+    s.front.found = []
+    s.menu = .None
+    s.link_open = false
+    s.form = .None
+    s.shelf.menu = .None
+    s.set.open = false
+    s.hover = .None
+    s.drag = .None
+    s.composing = ""
+    let _ = ui.WindowHost.set_cursor(s.window, ui.PointerCursor.Default.raw())
+}
+
+pub fn State.on_home(mut s: State, press: HomePress, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    match press {
+        .Go => { s.go_home(); if !s.is_covered() { cmds.focus(page_id()) } }
+        .Pick(by) => {
+            if !s.front.home { return }
+            let n = std.num.min(s.pages.len(), LATEST)
+            if n == 0 { return }
+            s.front.home_pick = .Some(if s.front.home_pick is .Some(at) { if by < 0 { at - std.num.min(at, 1) } else { std.num.min(at + 1, n - 1) } } else { 0 })
+        }
+        .Choose => {
+            let .Some(pick) = s.front.home_pick else { return }
+            let list = latest(s.pages, LATEST)
+            if s.front.home && pick < list.len() { cmds.send(.Open { at: list[pick] }) }
+        }
+        .Story(version) => {
+            if version_of(version) is .None { return }
+            let cmd = std.sys.command("/usr/bin/open")
+            cmd.args = ["$RELEASES/tag/v$version"]
+            let _done = std.sys.Process.run(cmd) catch { _ => { s.note = "Couldn't open the browser"; return } }
+        }
+    }
+}
+
+// --- Drawing it ---------------------------------------------------------------
+
+/// Keys and clicks on Home that no button took. None of them reach the page under it.
+pub fn home_reply(move e: ui.InputEvent) -> ui.Reply<Msg> {
+    if e.kind is .Focus || e.kind is .Blur { return .Send(.Ev { ev: move e }) }
+    if e.kind is .Key { key } {
+        if e.mods.cmd {
+            if is_char(key, 'n') { return .Send(.NewPage) }
+            if is_char(key, 'o') { return .Send(.Import) }
+            if is_char(key, ',') { return .Send(.SettingsOpen) }
+            return .Pass
+        }
+        return match key { .Down => .Send(.Home { press: .Pick { by: 1 } }), .Up => .Send(.Home { press: .Pick { by: -1 } }), .Enter => .Send(.Home { press: .Choose }), .Tab => .Pass, _ => .Take }
+    }
+    if e.kind is .Text { .. } { .Take } else { .Pass }
+}
+
+/// What is at the top of the window on Home.
+pub fn draw_home_bar(s: State, mut v: ui.View<Msg>, w: f32) needs { Paint } {
+    let back = v.style(ui.Style { bg: .Some(paper()) })
+    v.row("bar", ui.Box { w: .Fixed(w), h: .Fixed(BAR), align: .Center, gap: 8.0, style: back }) { mut v =>
+        v.spacer("lead", .Fixed(if s.front.side() > 0.0 { 6.0 } else { 74.0 }), .Fixed(1.0))
+        dot(mut v, "side", "sidebar.left", if s.front.side() > 0.0 { "Hide the side bar" } else { "Show the side bar" }, false, .Front { press: .Side })
+        let quiet = v.style(ui.Style { font: ui.Font.sized(12.5, SANS), color: .Some(soft()) })
+        if !s.note.is_empty() && s.note != "Saved" { v.text("note", s.note, quiet) }
+        v.space()
+        dot(mut v, "ask", "questionmark.circle", "Help", s.help.open, .Help { press: if s.help.open { .Close } else { .Open } })
+        v.spacer("end", .Fixed(8.0), .Fixed(1.0))
+    }
+}
+
+priv fn heading(mut v: ui.View<Msg>, name: str, text: str) needs { Paint } {
+    let st = v.style(ui.Style { font: ui.Font.sized(17.0, SANS_BOLD), color: .Some(ink()) })
+    v.row(name, ui.Box { h: .Fixed(32.0), align: .Center, pad: ui.Insets.xy(INSET, 0.0) }) { mut v => v.text("t", text, st) }
+}
+
+priv fn hairline(mut v: ui.View<Msg>, name: str, ix: u64) needs { Paint } {
+    let line = v.style(ui.Style { bg: .Some(border()) })
+    v.row_at(name, ix, ui.Box { h: .Fixed(1.0), pad: ui.Insets.xy(INSET, 0.0) }) { mut v => v.stack("l", ui.Box { w: .Fill, h: .Fixed(1.0), style: line }) { mut _v => {} } }
+}
+
+pub fn draw_home(s: State, mut v: ui.View<Msg>, w: f32) needs { Paint } {
+    // What can be clicked is a little wider than its words, so that the words stand under each other.
+    let wide = std.num.min(w - 64.0, HOME_W)
+    let side = (w - wide) / 2.0
+    v.scroll("home", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: side - INSET, right: side - INSET, top: BAR + 12.0, bottom: 40.0 } }) { mut v =>
+        let big = v.style(ui.Style { font: ui.Font.sized(32.0, TITLE_FACE), color: .Some(ink()) })
+        v.row("title", ui.Box { h: .Fixed(44.0), align: .Center, pad: ui.Insets.xy(INSET, 0.0) }) { mut v => v.text("t", "Home", big) }
+        v.spacer("s0", .Fixed(1.0), .Fixed(10.0))
+        draw_starts(mut v, wide)
+        v.spacer("s1", .Fixed(1.0), .Fixed(26.0))
+        heading(mut v, "h1", "Latest pages")
+        let list = latest(s.pages, LATEST)
+        for i in 0..list.len() { hairline(mut v, "line", i); page_row(s, mut v, i, list[i], wide) }
+        v.spacer("s2", .Fixed(1.0), .Fixed(26.0))
+        draw_news(s, mut v, wide)
+    }
+}
+
+/// What people start with. They go on a second line when the window is narrow.
+priv fn draw_starts(mut v: ui.View<Msg>, wide: f32) needs { Paint } {
+    let list: Vec<(str, str, Msg)> = [
+        ("new", "New page", .NewPage)
+        ("import", "Import a document", .Import)
+        ("docs", "Open from Substance", .DocsOpen)
+        ("quick", "Search", .Front { press: .Quick })
+        ("help", "Ask for help", .Help { press: .Open })
+    ]
+    let f = ui.Font.sized(13.0, SANS_MEDIUM)
+    let (i, line): (u64, u64) = (0, 0)
+    while i < list.len() {
+        let (to, x): (u64, f32) = (i, 0.0)
+        while to < list.len() {
+            let more = v.measure_text(list[to].1, f) + 36.0
+            if to > i && x + more > wide + 8.0 { break }
+            x += more
+            to += 1
+        }
+        let from = i
+        v.row_at("starts", line, ui.Box { h: .Fixed(36.0), align: .Start, gap: 8.0, pad: ui.Insets.xy(INSET, 0.0) }) { mut v =>
+            for k in from..to { push(mut v, list[k].0, list[k].1, k == 0, list[k].2.clone()) }
+        }
+        i = to
+        line += 1
+    }
+}
+
+priv fn page_row(s: State, mut v: ui.View<Msg>, i: u64, at: u64, wide: f32) needs { Paint } {
+    let p = s.pages[at]
+    let on = s.front.home_pick == .Some(i)
+    let back = v.style(ui.Style { bg: .Some(if on { surface() } else { paper() }), hover_bg: .Some(surface()), pad: ui.Insets.xy(INSET, 0.0) })
+    let (name, lead, side) = (ui.Font.sized(15.0, SANS_MEDIUM), ui.Font.sized(13.0, SANS), ui.Font.sized(12.5, SANS))
+    let when = ago(s.front.now, p.changed)
+    let standing = s.standing_of(at)
+    let end = if standing.is_empty() || when.is_empty() { "$standing$when" } else { "$standing · $when" }
+    let room = std.num.max(wide - v.measure_text(end, side) - 52.0, 60.0)
+    v.row_at("page", i, ui.Box { h: .Fixed(if p.lead.is_empty() { 42.0 } else { 54.0 }), align: .Center, gap: 24.0, style: back }) { mut v =>
+        v.col("words", ui.Box { w: .Fixed(room), h: .Hug, gap: 2.0 }) { mut v =>
+            let st = v.style(ui.Style { font: name, color: .Some(ink()) })
+            v.text("n", clip(mut v, tame(p.title, 200), name, room), st)
+            if !p.lead.is_empty() { let small = v.style(ui.Style { font: lead, color: .Some(soft()) }); v.text("l", clip(mut v, p.lead, lead, room), small) }
+        }
+        v.space()
+        let quiet = v.style(ui.Style { font: side, color: .Some(soft()) })
+        if !end.is_empty() { v.text("e", end, quiet) }
+    }
+    v.on_click(.Open { at })
+    v.describe_click_label(p.title)
+}
+
+/// The points of a version, each with a dash before it.
+priv fn draw_points(mut v: ui.View<Msg>, points: [str]) needs { Paint } {
+    let st = v.style(ui.Style { font: ui.Font.sized(13.5, SANS), color: .Some(ink()) })
+    let dash = v.style(ui.Style { font: ui.Font.sized(13.5, SANS), color: .Some(soft()) })
+    for i in 0..points.len {
+        v.row_at("point", i, ui.Box { h: .Hug, gap: 8.0, pad: ui.Insets.xy(INSET, 3.0) }) { mut v =>
+            v.text("d", "–", dash)
+            v.col("w", ui.Box { w: .Fill, h: .Hug }) { mut v => v.text("t", points[i], st) }
+        }
+    }
+}
+
+priv fn draw_news(s: State, mut v: ui.View<Msg>, wide: f32) needs { Paint } {
+    let waits = s.update.step is .Ready || s.update.step is .ByHand
+    if waits {
+        heading(mut v, "ready", "Blocks ${s.update.version} is ready")
+        draw_points(mut v, s.update.points)
+        if s.update.step is .ByHand {
+            let st = v.style(ui.Style { font: ui.Font.sized(13.5, SANS), color: .Some(soft()), pad: ui.Insets.xy(INSET, 3.0) })
+            v.text("why", s.update.why, st)
+        }
+        v.spacer("s3", .Fixed(1.0), .Fixed(8.0))
+        v.row("go", ui.Box { h: .Fixed(30.0), pad: ui.Insets.xy(INSET, 0.0) }) { mut v =>
+            if s.update.step is .Ready { push(mut v, "restart", "Restart to update", false, .Update { press: .Restart }) }
+            else { push(mut v, "fetch", "Download it", false, .Update { press: .Page }) }
+        }
+        v.spacer("s4", .Fixed(1.0), .Fixed(26.0))
+    }
+    let all = s.front.news
+    if all.is_empty() { return }
+    heading(mut v, "h2", "New in Blocks")
+    // The version in use is told in full, unless a newer one is waiting.
+    let told: u64 = if waits || all[0].version != VERSION { 0 } else { 1 }
+    if told == 1 {
+        let st = v.style(ui.Style { font: ui.Font.sized(13.5, SANS), color: .Some(soft()) })
+        v.row("about", ui.Box { h: .Fixed(24.0), align: .Center, pad: ui.Insets.xy(INSET, 0.0) }) { mut v => v.text("t", "Version ${all[0].version}, ${all[0].date}", st) }
+        v.col("points", ui.Box { h: .Hug }) { mut v => draw_points(mut v, all[0].points) }
+        v.spacer("s5", .Fixed(1.0), .Fixed(10.0))
+    }
+    for i in told..std.num.min(all.len(), told + 2) {
+        let n = all[i]
+        hairline(mut v, "nline", i)
+        let back = v.style(ui.Style { bg: .Some(paper()), hover_bg: .Some(surface()), pad: ui.Insets.xy(INSET, 0.0) })
+        let (f, small) = (ui.Font.sized(13.5, SANS), ui.Font.sized(12.5, SANS))
+        v.row_at("version", i, ui.Box { h: .Fixed(36.0), align: .Center, gap: 12.0, style: back }) { mut v =>
+            let quiet = v.style(ui.Style { font: f, color: .Some(soft()) })
+            let st = v.style(ui.Style { font: f, color: .Some(ink()) })
+            v.row("v", ui.Box { w: .Fixed(40.0), h: .Hug }) { mut v => v.text("t", n.version, quiet) }
+            v.text("n", clip(mut v, n.title, f, std.num.max(wide - 84.0 - v.measure_text(n.date, small), 40.0)), st)
+            v.space()
+            let day = v.style(ui.Style { font: small, color: .Some(soft()) })
+            v.text("d", n.date, day)
+        }
+        v.on_click(.Home { press: .Story { version: n.version.clone() } })
+        v.describe_click_label("What was new in Blocks ${n.version}")
+    }
+}

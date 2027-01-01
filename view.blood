@@ -843,7 +843,7 @@ priv fn secret_reply(move e: ui.InputEvent) -> ui.Reply<Msg> {
 
 /// Which events the page handles; the rest go on to macOS, such as Cmd+Q.
 priv fn page_reply(move e: ui.InputEvent) -> ui.Reply<Msg> {
-    let system = e.kind is .Key { key } && e.mods.cmd && (is_char(key, 'q') || is_char(key, 'w') || is_char(key, 'h') || is_char(key, 'm'))
+    let system = e.kind is .Key { key } && e.mods.cmd && (is_char(key, 'q') || is_char(key, 'w') || (is_char(key, 'h') && !e.mods.shift) || is_char(key, 'm'))
     if e.kind is .Key { key } && e.mods.cmd && is_char(key, ',') { return .Send(.SettingsOpen) }
     if system || e.kind is .KeyUp || e.kind is .Mods { return .Pass }
     .Send(.Ev { ev: move e })
@@ -854,7 +854,8 @@ priv fn draw_side(s: State, mut v: ui.View<Msg>) needs { Paint } {
     // The window's own buttons are over the top of it.
     v.col("side", ui.Box { w: .Fixed(SIDE), h: .Fill, gap: 1.0, style: back, pad: ui.Insets { left: 8.0, right: 8.0, top: 36.0, bottom: 10.0 } }) { mut v =>
         let plain = v.style(ui.Style { font: ui.Font.sized(13.5, SANS), color: .Some(soft()) })
-        v.row("brand", ui.Box { h: .Fixed(34.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        let brand = v.style(ui.Style { bg: .Some(shade(0.035)), hover_bg: .Some(shade(0.085)), pad: ui.Insets.xy(6.0, 0.0) })
+        v.row("brand", ui.Box { h: .Fixed(34.0), align: .Center, gap: 8.0, style: brand }) { mut v =>
             if s.logo != 0 { v.image("logo", ui.Size { w: LOGO_SIZE, h: LOGO_SIZE }, ui.ImageId { raw: s.logo }) }
             let name = v.style(ui.Style { font: ui.Font.sized(15.5, SANS_BOLD), color: .Some(ink()) })
             v.text("name", "Blocks", name)
@@ -864,12 +865,24 @@ priv fn draw_side(s: State, mut v: ui.View<Msg>) needs { Paint } {
                 v.row("dev", ui.Box { w: .Hug, h: .Fixed(17.0), align: .Center, style: round }) { mut v => v.text("t", "Dev server", tag) }
             }
         }
+        v.on_click(.Home { press: .Go })
+        v.describe_click_label("Blocks, go to Home")
+        v.spacer("under", .Fill, .Fixed(4.0))
+        side_row(mut v, "home", 0, "house", "Home", "⇧⌘H", s.front.home, plain, .Home { press: .Go })
         side_row(mut v, "quick", 0, "magnifyingglass", "Search", "⌘P", false, plain, .Front { press: .Quick })
         side_row(mut v, "new", 0, "square.and.pencil", "New page", "⌘N", false, plain, .NewPage)
-        side_row(mut v, "newfolder", 0, "folder.badge.plus", "New folder", "", false, plain, .AskFolder)
         side_row(mut v, "import", 0, "square.and.arrow.down", "Import", "⌘O", false, plain, .Import)
         side_row(mut v, "docs", 0, "icloud", "Open from Substance", "", false, plain, .DocsOpen)
         v.spacer("gap", .Fill, .Fixed(10.0))
+        v.row("pages", ui.Box { h: .Fixed(28.0), align: .Center, pad: ui.Insets { left: 8.0, right: 4.0 } }) { mut v =>
+            let small = v.style(ui.Style { font: ui.Font.sized(12.5, SANS_MEDIUM), color: .Some(soft()) })
+            v.text("t", "Pages", small)
+            v.space()
+            let back = v.style(ui.Style { bg: .Some(shade(0.035)), hover_bg: .Some(shade(0.085)) })
+            v.row("newfolder", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: back }) { mut v => v.system_symbol("i", "folder.badge.plus", 18.0, 12.5, 0, .Color { color: soft() }) }
+            v.on_click(.AskFolder)
+            v.describe_click_label("New folder")
+        }
         v.scroll("list", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
             for r in s.shelf.tree.rows(s.pages) { tree_row(s, mut v, r) }
         }
@@ -885,10 +898,10 @@ priv fn draw_side(s: State, mut v: ui.View<Msg>) needs { Paint } {
 
 /// A folder or a page in the side bar.
 priv fn tree_row(s: State, mut v: ui.View<Msg>, r: Row) needs { Paint } {
-    let on = r.page && r.at == s.open
+    let on = r.page && r.at == s.open && !s.front.home
     let (name, symbol, thing): (str, str, Held) = if r.page {
         let p = s.pages[r.at]
-        (if on { title_of(s.ed.blocks) } else { p.title.clone() }, if p.away { "icloud.slash" } else if p.doc.is_empty() { "doc.text" } else { "icloud" }, .Page { file: p.file.clone() })
+        (if r.at == s.open { title_of(s.ed.blocks) } else { p.title.clone() }, if p.away { "icloud.slash" } else if p.doc.is_empty() { "doc.text" } else { "icloud" }, .Page { file: p.file.clone() })
     } else {
         let f = s.shelf.tree.folders[r.at]
         (f.name.clone(), if f.book { "book.closed" } else { "folder" }, .Folder { id: f.id.clone() })
@@ -1119,6 +1132,14 @@ priv fn draw_all(s: State, mut v: ui.View<Msg>) needs { Paint, Ruler } {
 
 priv fn draw_main(s: State, l: Layout, mut v: ui.View<Msg>, w: f32, h: f32) needs { Paint, Ruler } {
     let clipped = v.style(ui.Style { clip_children: true })
+    // It has the name of the page, so that what gives the keyboard back to the page gives it to Home.
+    if s.front.home {
+        v.stack("page", ui.Box { w: .Fixed(w), h: .Fixed(h), style: clipped }) { mut v => draw_home(s, mut v, w) }
+        v.on_input { move e => home_reply(move e) }
+        v.describe_label("Home")
+        draw_home_bar(s, mut v, w)
+        return
+    }
     v.stack("page", ui.Box { w: .Fixed(w), h: .Fixed(h), style: clipped }) { mut v => draw_page(s, l, mut v, h) }
     v.on_input { move e => page_reply(move e) }
     v.describe_label("Page")

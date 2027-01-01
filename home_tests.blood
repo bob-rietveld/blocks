@@ -1,0 +1,93 @@
+/// Home, and what is new in Blocks.
+namespace blocks.home_tests
+
+const MIN: i64 = 60_000
+
+test "how long ago a page was changed" {
+    let now: i64 = 1_798_844_400_000
+    let times: Vec<(i64, str)> = [(0, "Just now"), (-5 * MIN, "Just now"), (MIN, "1 minute ago"), (59 * MIN, "59 minutes ago"), (60 * MIN, "1 hour ago"), (23 * 60 * MIN, "23 hours ago"), (24 * 60 * MIN, "1 day ago"), (7 * 24 * 60 * MIN, "7 days ago"), (20 * 24 * 60 * MIN, "12 December 2026")]
+    for (past, want) in times {
+        assert blocks.ago(now, now - past) == want
+    }
+    assert blocks.ago(now, 0) == ""
+}
+
+test "the pages that were changed last come first" {
+    let pages: Vec<blocks.Page> = []
+    let all: Vec<(u64, i64)> = [(1, 5), (2, 9), (3, 0), (4, 7)]
+    for (i, at) in all { pages.push(blocks.Page { file: "$i.json", title: "$i", changed: at }) }
+    assert blocks.latest(pages, 3) == [1, 3, 0]
+    assert blocks.latest(pages, 9).len() == 4
+    assert blocks.latest([], 5).is_empty()
+}
+
+test "the first words of a page, without code or line ends" {
+    let page = [blocks.Block.new(.Title, "T"), blocks.Block.new(.Text, "  "), blocks.Block.new(.Code, "let x"), blocks.Block.new(.Text, "One\ntwo"), blocks.Block.new(.Text, "Three")]
+    assert blocks.lead_of(page) == "One two"
+    assert blocks.lead_of([blocks.Block.new(.Title, "T")]) == ""
+    assert blocks.tame("ééééé", 4) == "éé…"
+}
+
+test "news that makes no sense is left out" {
+    let list = blocks.news_in("{\"more\":1,\"news\":[{\"version\":\"1.6.0\",\"date\":\"2 January 2027\",\"title\":\"Home\\nsweet\",\"points\":[\"a\",\" \",\"b\"],\"other\":2},{\"version\":\"../x\"}]}")
+    assert list.len() == 1 && list[0].title == "Home sweet" && list[0].points == ["a", "b"]
+    assert blocks.news_in("<html>").is_empty()
+}
+
+test "the news that comes with Blocks starts with this version" {
+    provide { std.sys.Host } {
+        let list = blocks.load_news("resources")
+        assert list.len() >= 3 && list[0].version == blocks.VERSION
+        for n in list { assert !n.title.is_empty() && !n.date.is_empty() && !n.points.is_empty(); for p in n.points { assert !p.ends_with("…") } }
+    }
+}
+
+test "an update says what it brings, and one without that is taken too" {
+    let sum = "fad15cf7322937c6603a2268ecbd2d32421a3c1d511c1838374f4bb13beec78b"
+    let old = "{\"version\":\"1.7.0\",\"file\":\"Blocks-1.7.0.zip\",\"sha256\":\"$sum\",\"size\":3629274,\"macos\":\"15.0\"}"
+    assert blocks.release_in(old) is .Some(r) && r.news.points.is_empty()
+    let new = old.replace("\"macos\"", "\"news\":{\"version\":\"1.7.0\",\"date\":\"d\",\"title\":\"t\",\"points\":[\"One\"]},\"macos\"")
+    assert blocks.release_in(new) is .Some(r) && r.news.points == ["One"]
+}
+
+test "a page that is opened or made takes the place of Home" {
+    provide { std.sys.Host, blocks.FlatRuler } {
+        let td = std.r#test.TempDir.with_prefix("blocks")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let s = blocks.State.start(td.join("pages")?, blocks.SUBSTANCE, 0)
+        assert !s.front.home
+        assert s.pages[0].changed > 0 && !s.pages[0].lead.is_empty()
+        s.front.home = true
+        s.add_page()
+        assert !s.front.home
+        s.front.home = true
+        assert !s.show(9) && s.front.home
+        assert s.show(1) && !s.front.home
+    }
+}
+
+test "what is about the page needs the page" {
+    let page: Vec<blocks.Msg> = [.Front { press: .Find }, .Front { press: .Look }, .Desk { press: .Open }, .Data { press: .Open }, .CopyAll]
+    for m in page { assert m.needs_page() }
+    let rest: Vec<blocks.Msg> = [.Front { press: .Quick }, .Front { press: .Side }, .SettingsOpen, .Import, .DocsOpen, .Home { press: .Go }]
+    for m in rest { assert !m.needs_page() }
+}
+
+test "the search on Home has the open page, and nothing that needs it" {
+    let s = blocks.State { ed: blocks.Editor.empty(), pages: [blocks.Page { file: "3.json", title: "Trees" }, blocks.Page { file: "2.json", title: "Water" }] }
+    s.front.over = .Quick
+    s.look_up()
+    assert s.front.rows[0].label == "Water"
+    s.front.home = true
+    s.look_up()
+    assert s.front.rows[0].label == "Trees"
+    s.front.text = "page"
+    s.look_up()
+    for r in s.front.rows { assert !r.label.contains("this page") }
+    s.front.text = "home"
+    s.look_up()
+    assert s.front.rows.is_empty()
+    s.front.home = false
+    s.look_up()
+    assert s.front.rows.len() == 1 && s.front.rows[0].label == "Home"
+}

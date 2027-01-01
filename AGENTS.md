@@ -23,6 +23,8 @@ unless `BLOCKS_TEST_TRASH` names another folder.
   never write one in a view. `tools/fonts.py` makes the files in `resources/fonts`.
 - `front.blood` has what is around the page: search, find, the menu, export, print, and the undo of a deleted page.
   `frontview.blood` draws it, the bar and the help chat.
+- `home.blood` is Home. The page stays open under it, and Home is drawn in the stack named `page`, so that focus that goes back to
+  the page goes to Home. What is about the page leaves Home first: add such a message to `Msg.needs_page`.
 - `web.blood` writes a page as the HTML that Substance gives readers, with its class names. Text goes through `html_text` and
   addresses through `web_address`, always. `blocks --to-html PAGE.json` shows it. When an article looks different in
   Substance, change `WEB_STYLE`.
@@ -76,6 +78,8 @@ earlier, because helpers are started from the app's own program and files are re
 - What may be installed is decided by `rule_of`: the designated requirement that macOS made from the certificate of the app
   that runs. An app signed with `-` has none and never updates, so builds of your own are left alone. **Another certificate or
   another `CFBundleIdentifier` cuts off everybody who has Blocks**: they have to download it by hand.
+- What is new goes at the top of `resources/news.json`, in a few short points for the people who use Blocks. Home shows it, and the
+  script puts it in `latest.json`, so that older versions can say what an update brings.
 - The version is in `settings.blood`, `build.sh` and `package.blood`. `tools/release.sh` stops when they differ.
 - `latest.json` has to stay readable for old versions: add fields, never change or remove one.
 - `BLOCKS_TEST_UPDATE_URL=http://127.0.0.1:PORT/latest.json` replaces the server, and lets a script look for updates too.

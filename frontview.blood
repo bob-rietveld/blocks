@@ -82,9 +82,12 @@ pub fn draw_chords(s: State, mut v: ui.View<Msg>) {
     let cmd = ui.Mods { cmd: true }
     let more = ui.Mods { cmd: true, shift: true }
     v.key(.Char { ch: 'p' }, cmd, .Front { press: .Quick })
-    v.key(.Char { ch: 'p' }, more, .Front { press: .Look })
-    v.key(.Char { ch: 'd' }, more, .Voice { press: .Talk { to: .Page } })
-    v.key(.Char { ch: 'f' }, cmd, .Front { press: .Find })
+    v.key(.Char { ch: 'h' }, more, .Home { press: .Go })
+    if !s.front.home {
+        v.key(.Char { ch: 'p' }, more, .Front { press: .Look })
+        v.key(.Char { ch: 'd' }, more, .Voice { press: .Talk { to: .Page } })
+        v.key(.Char { ch: 'f' }, cmd, .Front { press: .Find })
+    }
     v.key(.Char { ch: '/' }, cmd, .Help { press: if s.help.open { .Close } else { .Open } })
     v.key(.Char { ch: '\\' }, cmd, .Front { press: .Side })
     if s.front.over is .Find { v.key(.Char { ch: 'g' }, cmd, .Front { press: .Step { by: 1 } }); v.key(.Char { ch: 'g' }, more, .Front { press: .Step { by: -1 } }) }
@@ -191,7 +194,7 @@ pub fn draw_find(s: State, mut v: ui.View<Msg>, w: f32) needs { Paint } {
 }
 
 const CHORDS: [(str, str); 28] = [
-    ("Search pages and actions", "⌘P"), ("New page", "⌘N"), ("Import a document", "⌘O"), ("Preview the page", "⇧⌘P"), ("Find on the page", "⌘F"), ("Next, one before", "⌘G  ⇧⌘G")
+    ("Home", "⇧⌘H"), ("Search pages and actions", "⌘P"), ("New page", "⌘N"), ("Import a document", "⌘O"), ("Preview the page", "⇧⌘P"), ("Find, next, one before", "⌘F  ⌘G  ⇧⌘G")
     ("Ask Claude", "⌘J"), ("Dictate", "⇧⌘D"), ("Help", "⌘/"), ("Settings", "⌘,"), ("Side bar", "⌘\\"), ("Undo, redo", "⌘Z  ⇧⌘Z")
     ("Copy the block below", "⌘D"), ("Paste as plain text", "⇧⌘V")
     ("Choose a block", "/"), ("Insert a link", "⌘K"), ("Bold, italic", "⌘B  ⌘I"), ("Code, strikethrough", "⌘E  ⇧⌘S"), ("Heading", "#  ##  ###"), ("List, numbers", "-   1."), ("To-do", "[]"), ("Quote", ">"), ("Code block, R code", "```   ```{r}"), ("Divider", "---")
