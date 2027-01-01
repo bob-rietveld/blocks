@@ -1,6 +1,6 @@
 Package {
     name: "blocks"
-    version: "1.4.0"
+    version: "1.5.0"
     entry: "blocks.main"
     ffi: Ffi {
         // For the hidden web view that runs R; see engine.blood.
@@ -14,11 +14,13 @@ Package {
             "NSDate", "NSAutoreleasePool", "dateWithTimeIntervalSinceNow:", "finishLaunching", "nextEventMatchingMask:untilDate:inMode:dequeue:", "sendEvent:", "drain"
             // For the helper that listens; see voice.blood.
             "blocks_voice_run"
+            // For the figures of a PDF; see intake.blood.
+            "blocks_cut_pdf"
         ]
         macos: Link {
-            frameworks: ["AppKit", "WebKit", "Accelerate", "AudioToolbox"]
+            frameworks: ["AppKit", "WebKit", "Accelerate", "AudioToolbox", "CoreGraphics", "ImageIO"]
             c_sources: [
-                "native/voice.c", "vendor/qwen-asr/qwen_asr.c", "vendor/qwen-asr/qwen_asr_audio.c", "vendor/qwen-asr/qwen_asr_decoder.c", "vendor/qwen-asr/qwen_asr_encoder.c"
+                "native/voice.c", "native/pdf.c", "vendor/qwen-asr/qwen_asr.c", "vendor/qwen-asr/qwen_asr_audio.c", "vendor/qwen-asr/qwen_asr_decoder.c", "vendor/qwen-asr/qwen_asr_encoder.c"
                 "vendor/qwen-asr/qwen_asr_kernels.c", "vendor/qwen-asr/qwen_asr_kernels_generic.c", "vendor/qwen-asr/qwen_asr_kernels_neon.c"
                 "vendor/qwen-asr/qwen_asr_safetensors.c", "vendor/qwen-asr/qwen_asr_tokenizer.c"
             ]

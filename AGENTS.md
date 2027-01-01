@@ -94,6 +94,14 @@ Not read: .doc, .xls and .ppt from before 2007, .xlsb, scanned PDFs, PDFs with a
 the objects in a PDF; `pdftext.blood` reads the text with its places, and `pdf.blood` makes lines, columns, paragraphs and
 tables of it.
 
+Figures: `figures.blood` finds what is drawn on a page (lines, and pictures with their labels), takes its words out of the text
+and makes it a `Cut`, a part of a page. A page that macOS saved again is one form with
+everything in it, which is no figure. Only macOS can draw a cut, so `intake.blood` starts `blocks --cut-pdf` for that, which
+is `native/pdf.c`; on Linux a cut is a picture that can't be shown. `chart.blood` turns the lines, dots and bars of a chart into
+numbers by what stands along its axes, and writes them as ggplot2 code under the picture. It answers nothing when it isn't
+sure: a wrong number is worse than none. After a change there, try it on PDFs made by ggplot2, base R and matplotlib and on
+some papers of arXiv, draw the code with R, and look at both side by side.
+
 A table is one block: its text has `table.CELL` between cells and `table.ROW_END` between rows. Pictures are files in
 `images` beside the pages, named after what is in them.
 

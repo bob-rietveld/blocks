@@ -1,0 +1,320 @@
+/// Finds the figures on the pages of a PDF that are drawn with lines and shapes, such as charts and diagrams. Each becomes
+/// one picture of that part of the page, and its words no longer count as text.
+namespace blocks.importer
+
+/// How near to each other lines are that belong to one figure, and the size of the squares they are sorted into.
+const NEAR: f64 = 6.0
+
+@derive(Copy)
+pub struct Box { pub x0: f64, pub y0: f64, pub x1: f64, pub y1: f64 }
+
+priv const NOTHING: Box = Box { x0: 1000000.0, y0: 1000000.0, x1: -1000000.0, y1: -1000000.0 }
+
+pub fn Box.wide(b: Box) -> f64 { b.x1 - b.x0 }
+pub fn Box.tall(b: Box) -> f64 { b.y1 - b.y0 }
+pub fn Box.has(b: Box, x: f64, y: f64) -> bool { x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1 }
+pub fn Box.with(a: Box, b: Box) -> Box { Box { x0: std.num.min(a.x0, b.x0), y0: std.num.min(a.y0, b.y0), x1: std.num.max(a.x1, b.x1), y1: std.num.max(a.y1, b.y1) } }
+pub fn Box.grown(b: Box, by: f64) -> Box { Box { x0: b.x0 - by, y0: b.y0 - by, x1: b.x1 + by, y1: b.y1 + by } }
+pub fn Box.meets(a: Box, b: Box) -> bool { a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1 }
+
+pub fn Ink.box(k: Ink) -> Box { Box { x0: k.x0, y0: k.y0, x1: k.x1, y1: k.y1 } }
+/// The letters reach a little under their foot line.
+pub fn Piece.box(p: Piece) -> Box { Box { x0: p.x, y0: p.y - p.size * 0.22, x1: p.end, y1: p.y + p.size * 0.75 } }
+priv fn up_box(p: Piece) -> Box { Box { x0: p.x - p.size * 0.75, y0: p.y, x1: p.x + p.size * 0.22, y1: p.end } }
+
+pub fn is_pale(color: u32) -> bool { color / 65536 >= 250 && color / 256 % 256 >= 250 && color % 256 >= 250 }
+
+/// Whether it is a box with sides along the page.
+pub fn Ink.is_rect(k: Ink) -> bool {
+    let n = k.at.len() / 2
+    if k.curvy || n < 4 || n > 5 { return false }
+    if n == 5 && (off(k.at[0], k.at[8]) > 0.05 || off(k.at[1], k.at[9]) > 0.05) { return false }
+    for i in 0..4 {
+        let j = (i + 1) % 4
+        let (dx, dy) = (off(k.at[i * 2], k.at[j * 2]), off(k.at[i * 2 + 1], k.at[j * 2 + 1]))
+        if dx > 0.05 && dy > 0.05 { return false }
+    }
+    true
+}
+
+/// Whether it is a straight line along the page, or so thin that it looks like one.
+pub fn Ink.is_rule(k: Ink) -> bool { !k.dots && (k.x1 - k.x0 < 1.6 || k.y1 - k.y0 < 1.6) }
+
+/// Whether a person can see it on white paper.
+priv fn Ink.shows(k: Ink) -> bool {
+    if k.dots { return true }
+    if k.edge is .Some(c) { if !is_pale(c) { return true } }
+    if k.fill is .Some(c) { return !is_pale(c) }
+    false
+}
+
+/// Whether the words are the start of what is written under or over a figure or a table.
+pub fn is_caption(text: str) -> bool {
+    let t = blocks.lower(text.trim())
+    for w in ["figure", "fig.", "fig", "table", "tab.", "chart", "scheme", "exhibit", "figuur", "tabel", "abbildung", "tabelle", "tableau"] {
+        if !t.starts_with(w) { continue }
+        let rest = t[w.len()..t.len()].trim().clone()
+        if rest.is_empty() { continue }
+        let c = rest.byte(0)
+        if c >= '0' && c <= '9' || (c == 's' && rest.len() > 1 && rest.byte(1) >= '0' && rest.byte(1) <= '9') { return true }
+    }
+    false
+}
+
+/// Words on one line: a run of pieces close together.
+priv struct Phrase { box: Box, size: f64, text: str, face: u64, of: Vec<u64>, used: bool = false }
+
+priv fn runs_of(s: Sheet) -> Vec<Phrase> {
+    let order: Vec<u64> = [i for i in 0..s.pieces.len()]
+    order.sort_by { a, b => std.Ord.cmp(((s.pieces[b].y * 2.0).to_i64(), (s.pieces[a].x * 8.0).to_i64()), ((s.pieces[a].y * 2.0).to_i64(), (s.pieces[b].x * 8.0).to_i64())) }
+    let out: Vec<Phrase> = []
+    for i in order {
+        let p = s.pieces[i]
+        if p.group != 0 { continue }
+        let n = out.len()
+        if n > 0 {
+            let last = out[n - 1].box
+            if off(last.y0 + out[n - 1].size * 0.22, p.y) < p.size * 0.3 && p.x >= last.x0 && p.x - last.x1 < std.num.max(p.size, out[n - 1].size) * 1.2 {
+                if p.x - last.x1 > p.size * 0.11 { out[n - 1].text.push(" ") }
+                out[n - 1].text.push(p.text)
+                out[n - 1].box = last.with(p.box())
+                out[n - 1].of.push(i)
+                continue
+            }
+        }
+        out.push(Phrase { box: p.box(), size: p.size, text: p.text.clone(), face: p.face, of: [i] })
+    }
+    out
+}
+
+/// The size and the font that most letters of the document have.
+priv fn usual_of(sheets: [Sheet]) -> (f64, u64) {
+    let sizes: Map<u64, u64> = Map.new()
+    let faces: Map<u64, u64> = Map.new()
+    for s in sheets { for p in s.pieces {
+        if p.group != 0 { continue }
+        let k = (p.size * 4.0 + 0.5).to_u64()
+        let n = sizes.lookup(k) ?? 0
+        sizes.insert(k, n + p.text.len())
+        let m = faces.lookup(p.face) ?? 0
+        faces.insert(p.face, m + p.text.len())
+    } }
+    let (size, most): (u64, u64) = (40, 0)
+    for k in sizes.keys_view() { let n = sizes.lookup(k) ?? 0; if n > most { most = n; size = k } }
+    let (face, top): (u64, u64) = (0, 0)
+    for k in faces.keys_view() { let n = faces.lookup(k) ?? 0; if n > top { top = n; face = k } }
+    (size.to_f64() / 4.0, face)
+}
+
+pub fn Pdf.find_figures(mut p: Pdf) {
+    let (usual, face) = usual_of(p.sheets)
+    for i in 0..p.sheets.len() {
+        if p.sheets[i].inks.is_empty() { continue }
+        p.sheets[i].free_prose(usual, face)
+        let found = drawings_of(p.sheets[i])
+        for b in loose_of(p.sheets[i], usual, face) { found.push(b) }
+        for b in found { p.take_figure(i, b) }
+        p.sheets[i].inks = []
+    }
+}
+
+pub fn Box.holds(b: Box, c: Box) -> bool { b.has((c.x0 + c.x1) / 2.0, (c.y0 + c.y1) / 2.0) }
+
+/// What is in a part of a page: its words, those that run up, and its lines.
+priv fn Sheet.words(s: Sheet, b: Box) -> Vec<Piece> { let out: Vec<Piece> = []; for t in s.pieces { if b.holds(t.box()) { out.push(t.clone()) } }; out }
+priv fn Sheet.sides(s: Sheet, b: Box) -> Vec<Piece> { let out: Vec<Piece> = []; for t in s.ups { if b.holds(up_box(t)) { out.push(t.clone()) } }; out }
+priv fn Sheet.drawn(s: Sheet, b: Box) -> Vec<Ink> { let out: Vec<Ink> = []; for k in s.inks { if !k.at.is_empty() && k.shows() && b.grown(2.0).holds(k.box()) { out.push(k.clone()) } }; out }
+
+/// Makes one picture of what is in the box, and takes it off the page.
+priv fn Pdf.take_figure(mut p: Pdf, i: u64, at: Box) {
+    let b = at.grown(1.0)
+    let code = chart_code(p.sheets[i].words(b), p.sheets[i].sides(b), p.sheets[i].drawn(b))
+    let rest: Vec<Piece> = []
+    for t in p.sheets[i].pieces { if !b.holds(t.box()) { rest.push(t.clone()) } }
+    let shots: Vec<Shot> = []
+    for x in p.sheets[i].shots { if !b.has(x.x + x.w / 2.0, x.y - x.h / 2.0) { shots.push(x.clone()) } }
+    p.sheets[i].pieces = move rest
+    p.sheets[i].shots = move shots
+    let wide = at.grown(3.0)
+    p.cut(i, std.num.max(wide.x0, 0.0), std.num.max(wide.y0, 0.0), std.num.min(wide.x1, p.sheets[i].w), std.num.min(wide.y1, p.sheets[i].h), code)
+}
+
+/// A form with a lot of text like that of the document is a part of the page, and no figure.
+priv fn Sheet.free_prose(mut s: Sheet, usual: f64, face: u64) {
+    let many: Map<u64, u64> = Map.new()
+    for t in s.pieces { if t.group != 0 && t.face == face && off(t.size, usual) < 0.3 { let n = many.lookup(t.group) ?? 0; many.insert(t.group, n + t.text.len()) } }
+    for t in mut s.pieces { if (many.lookup(t.group) ?? 0) > 800 { t.group = 0 } }
+    for t in mut s.ups { if (many.lookup(t.group) ?? 0) > 800 { t.group = 0 } }
+    for k in mut s.inks { if (many.lookup(k.group) ?? 0) > 800 { k.group = 0 } }
+}
+
+/// The drawings that were put on the page whole.
+priv fn drawings_of(s: Sheet) -> Vec<Box> {
+    let boxes: Map<u64, Box> = Map.new()
+    let lines: Map<u64, u64> = Map.new()
+    for k in s.inks {
+        if k.group == 0 || !k.shows() { continue }
+        let old = boxes.lookup(k.group) ?? NOTHING
+        boxes.insert(k.group, old.with(k.box()))
+        // A picture of dots by itself is read from the file, which is better than a picture of the page.
+        let n = lines.lookup(k.group) ?? 0
+        lines.insert(k.group, n + if k.dots { 1000000 } else { 1 })
+    }
+    for t in s.pieces { if boxes.lookup(t.group) is .Some(b) { boxes.insert(t.group, b.with(t.box())) } }
+    for t in s.ups { if boxes.lookup(t.group) is .Some(b) { boxes.insert(t.group, b.with(up_box(t))) } }
+    let out: Vec<Box> = []
+    for g in boxes.keys_view() {
+        let n = lines.lookup(g) ?? 0
+        let .Some(b) = boxes.lookup(g) else { continue }
+        if n < 3 || n == 1000000 || b.wide() < 40.0 || b.tall() < 30.0 { continue }
+        // Its own box has the right edges, unless most of it is empty.
+        for f in s.forms { if f.0 == g && f.1.wide() * f.1.tall() < b.wide() * b.tall() * 2.0 { b = f.1 } }
+        out.push(b)
+    }
+    out
+}
+
+/// The figures that are drawn right on the page, among its text.
+priv fn loose_of(s: Sheet, usual: f64, face: u64) -> Vec<Box> {
+    let all: Vec<Box> = []
+    let of: Vec<u64> = []
+    for i in 0..s.inks.len() {
+        let k = s.inks[i]
+        if k.group != 0 || !k.shows() { continue }
+        // The ground of a page is no part of a figure.
+        if (k.x1 - k.x0) * (k.y1 - k.y0) > s.w * s.h * 0.8 { continue }
+        all.push(k.box())
+        of.push(i)
+    }
+    if all.len() < 2 { return [] }
+    // Squares of the page that have something in them, and which hang together.
+    let across = (s.w / NEAR).to_u64() + 3
+    let down = (s.h / NEAR).to_u64() + 3
+    if across * down > 4_000_000 { return [] }
+    let grid: Vec<u32> = Vec.filled(across * down, 0)
+    for b in all { for y in cell(b.y0, down)..=cell(b.y1, down) { for x in cell(b.x0, across)..=cell(b.x1, across) { grid[y * across + x] = 1 } } }
+    let next: u32 = 2
+    for from in 0..grid.len() {
+        if grid[from] != 1 { continue }
+        let todo: Vec<u64> = [from]
+        grid[from] = next
+        while !todo.is_empty() {
+            let c = todo[todo.len() - 1]
+            let _ = try todo.pop()
+            let (cx, cy) = (c % across, c / across)
+            for y in (if cy == 0 { 0 } else { cy - 1 })..std.num.min(cy + 2, down) { for x in (if cx == 0 { 0 } else { cx - 1 })..std.num.min(cx + 2, across) {
+                let at = y * across + x
+                if grid[at] == 1 { grid[at] = next; todo.push(at) }
+            } }
+        }
+        next += 1
+    }
+    let runs = runs_of(s)
+    let parts: Map<u32, Vec<u64>> = Map.new()
+    for i in 0..all.len() {
+        let g = grid[cell(all[i].y0, down) * across + cell(all[i].x0, across)]
+        let list = parts.remove(g) ?? []
+        list.push(of[i])
+        parts.insert(g, move list)
+    }
+    let out: Vec<Box> = []
+    let names: Vec<u32> = [k for k in parts.keys_view()]
+    names.sort()
+    let small: Vec<Box> = []
+    let maybe: Vec<Box> = []
+    for g in names {
+        let (b, kind) = look_of(s, parts.lookup(g) ?? [], runs)
+        match kind { .Figure => out.push(b), .Maybe => maybe.push(b), .Small => small.push(b), .Other => {} }
+    }
+    // Words and numbers around it, such as those of the axes.
+    for b in mut out { b = with_words(s, b, small, mut runs, usual, face) }
+    // One line over a grid is a figure too, when it can be read as a chart.
+    for m in maybe {
+        let mine = [r.clone() for r in runs]
+        let b = with_words(s, m, small, mut mine, usual, face)
+        if !chart_code(s.words(b), s.sides(b), s.drawn(b)).is_empty() { runs = move mine; out.push(b) }
+    }
+    // Parts that came to lie over each other are one.
+    let i: u64 = 0
+    while i < out.len() {
+        let joined = false
+        for j in (i + 1)..out.len() { if out[i].grown(-1.0).meets(out[j]) { out[i] = out[i].with(out[j]); let _ = try out.remove(j); joined = true; break } }
+        if !joined { i += 1 }
+    }
+    out
+}
+
+priv fn cell(v: f64, most: u64) -> u64 { std.num.min((std.num.max(v, 0.0) / NEAR).to_u64(), most - 1) }
+
+/// What lines that hang together are: a figure, perhaps one, or something small that can belong to one, such as a legend.
+priv enum Kin { Figure, Maybe, Small, Other }
+
+priv fn look_of(s: Sheet, list: [u64], runs: [Phrase]) -> (Box, Kin) {
+    let b = NOTHING
+    let rich: u64 = 0
+    let dots: u64 = 0
+    let plain: u64 = 0
+    let bars: u64 = 0
+    for i in list {
+        let k = s.inks[i]
+        let c = k.box()
+        b = b.with(c)
+        if k.dots { dots += 1; continue }
+        if k.is_rule() { plain += 1; continue }
+        if k.is_rect() {
+            let words = false
+            for r in runs { if c.grown(1.0).has((r.box.x0 + r.box.x1) / 2.0, (r.box.y0 + r.box.y1) / 2.0) { words = true; break } }
+            if words { plain += 1 } else { bars += 1 }
+            continue
+        }
+        rich += 1
+    }
+    if b.wide() < 50.0 || b.tall() < 36.0 { return (b, if rich + bars > 0 || plain >= 3 && (b.wide() < 12.0 || b.tall() < 12.0) { .Small } else { .Other }) }
+    // How much of it is text, as in a box with an example or a table with lines.
+    let text: f64 = 0.0
+    for r in runs { if b.has((r.box.x0 + r.box.x1) / 2.0, (r.box.y0 + r.box.y1) / 2.0) { text = text + r.box.wide() * r.size } }
+    let share = text / (b.wide() * b.tall())
+    let good = if dots > 0 { dots >= 2 || rich + bars >= 2 || plain >= 6 } else { rich >= 3 || bars >= 3 }
+    if share > (if rich >= 8 || dots > 0 { 0.45 } else { 0.3 }) { return (b, .Other) }
+    (b, if good { .Figure } else if rich + bars > 0 && dots == 0 { .Maybe } else { .Other })
+}
+
+priv fn with_words(s: Sheet, from: Box, small: [Box], mut runs: Vec<Phrase>, usual: f64, face: u64) -> Box {
+    let b = from
+    // Never past the line that says which figure it is.
+    let (floor, roof): (f64, f64) = (0.0, s.h)
+    for r in runs {
+        if r.box.x1 < from.x0 - 30.0 || r.box.x0 > from.x1 + 30.0 || !is_caption(r.text) { continue }
+        if r.box.y1 <= from.y0 + 6.0 { floor = std.num.max(floor, r.box.y1 - 2.0) }
+        if r.box.y0 >= from.y1 - 6.0 { roof = std.num.min(roof, r.box.y0 + 2.0) }
+    }
+    // Short words without a line of text right over or under them, such as the name of an axis.
+    let lone: Vec<bool> = []
+    for r in runs {
+        let alone = r.box.wide() < from.wide() * 0.7
+        if alone && b.grown(60.0).meets(r.box) { for o in runs { if o.box.wide() > from.wide() * 0.7 && o.box.wide() > 120.0 && o.box.x0 < r.box.x1 && o.box.x1 > r.box.x0 && off(o.box.y0, r.box.y0) < r.size * 1.7 && off(o.box.y0, r.box.y0) > 0.1 { alone = false; break } } }
+        lone.push(alone)
+    }
+    for _ in 0..4 {
+        let was = b
+        for i in 0..runs.len() {
+            let r = runs[i]
+            if r.used || r.box.y0 < floor - 1.0 || r.box.y1 > roof + 1.0 || is_caption(r.text) { continue }
+            let c = r.box
+            let mid = b.has((c.x0 + c.x1) / 2.0, (c.y0 + c.y1) / 2.0)
+            // The name of an axis or a title is in the middle, and can be further away.
+            let middle = lone[i] && r.size < usual * 1.5 && off((c.x0 + c.x1) / 2.0, (b.x0 + b.x1) / 2.0) < b.wide() * 0.15
+            let near = b.grown(r.size * (if middle || number_of(r.text) is .Some(_) { 2.2 } else { 1.3 })).meets(c)
+            if !mid && !near { continue }
+            // A line of the text beside or under the figure is longer, and in the letters of the text.
+            let apart = r.size < usual * 0.93 || r.face != face || number_of(r.text) is .Some(_) || lone[i] && (middle || r.size < usual * 1.12)
+            if !mid && (c.wide() > from.wide() * 0.9 || !apart) { continue }
+            runs[i].used = true
+            b = b.with(c)
+        }
+        for c in small { if b.grown(24.0).meets(c) && c.y0 >= floor && c.y1 <= roof { b = b.with(c) } }
+        for t in s.ups { let c = up_box(t); if t.group == 0 && b.grown(t.size * 1.3).meets(c) && c.tall() < from.tall() * 1.3 { b = b.with(c) } }
+        if was.x0 == b.x0 && was.y0 == b.y0 && was.x1 == b.x1 && was.y1 == b.y1 { break }
+    }
+    b
+}

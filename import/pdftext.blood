@@ -1,4 +1,4 @@
-/// What is on the pages of a PDF: pieces of text and pictures, each at its place.
+/// What is on the pages of a PDF: pieces of text, pictures, and what is drawn with lines, each at its place.
 namespace blocks.importer
 
 @derive(Copy)
@@ -10,9 +10,35 @@ priv fn times(m: Matrix, n: Matrix) -> Matrix {
 }
 
 /// A piece of text, with `y` up from the bottom of the page.
-pub struct Piece { pub x: f64, pub y: f64, pub end: f64, pub size: f64, pub mark: u32, pub text: str, pub url: str = "" }
-pub struct Shot { pub x: f64, pub y: f64, pub w: f64, pub h: f64, pub at: u64 }
-pub struct Sheet { pub w: f64 = 612.0, pub h: f64 = 792.0, pub pieces: Vec<Piece> = [], pub shots: Vec<Shot> = [] }
+/// `group` is the drawing inside the page that it is part of, or 0.
+pub struct Piece { pub x: f64, pub y: f64, pub end: f64, pub size: f64, pub mark: u32, pub text: str, pub url: str = "", pub face: u64 = 0, pub color: u32 = 0, pub group: u64 = 0, pub leans: bool = false }
+
+/// A picture, with `y` at its top. `at` is its place in `pictures`; a `cut` one is a part of the page, and `at` is its place
+/// in `cuts`. `code` is R code that draws it again, when it is a chart whose numbers could be read.
+pub struct Shot { pub x: f64, pub y: f64, pub w: f64, pub h: f64, pub at: u64, pub cut: bool = false, pub code: str = "" }
+
+/// One line or shape: its corners as x and y in turn, and the box around it. A curve has its ends and its middle.
+pub struct Ink {
+    pub at: Vec<f64> = []
+    pub x0: f64 = 1000000.0, pub y0: f64 = 1000000.0, pub x1: f64 = -1000000.0, pub y1: f64 = -1000000.0
+    pub curvy: bool = false, pub closed: bool = false
+    /// What it is filled and drawn with.
+    pub fill: Option<u32> = .None, pub edge: Option<u32> = .None
+    /// A picture of dots, of which this is only the place.
+    pub dots: bool = false
+    pub group: u64 = 0
+}
+
+pub struct Sheet {
+    pub w: f64 = 612.0, pub h: f64 = 792.0, pub pieces: Vec<Piece> = [], pub shots: Vec<Shot> = []
+    pub inks: Vec<Ink> = []
+    /// Text that runs up or down the side: `x` is its foot line, and it goes from `y` to `end`.
+    pub ups: Vec<Piece> = []
+    /// How many corners were kept, which has an end.
+    pub weight: u64 = 0
+    /// The boxes of the drawings that were put on the page whole.
+    pub forms: Vec<(u64, Box)> = []
+}
 
 priv struct Face {
     two: bool = false
@@ -30,7 +56,13 @@ pub struct Pdf {
     known: Map<pdf.ObjId, u64> = Map.new()
     pics: Map<pdf.ObjId, u64> = Map.new()
     pub pictures: Vec<Vec<u8>> = []
+    pub cuts: Vec<Cut> = []
     pub sheets: Vec<Sheet> = []
+    /// The drawing that is being read, and how many there were.
+    group: u64 = 0
+    groups: u64 = 0
+    /// Whether the page itself writes words, and not only a form on it.
+    says: bool = false
     /// Letters that were read, and those of which only the shape is known.
     pub good: u64 = 0
     pub bad: u64 = 0
@@ -223,7 +255,8 @@ priv fn Pdf.page(mut p: Pdf, id: pdf.ObjId, res: Option<pdf.ObjId>, box: Option<
     }
     let means = p.get(id, "Resources")
     if means is .None { means = res }
-    p.draw(content, means, m, 0)
+    p.says = false
+    p.draw(content, means, Pen { m, x1: p.sheets[p.sheets.len() - 1].w, y1: p.sheets[p.sheets.len() - 1].h }, 0)
     // Where a click goes.
     if p.get(id, "Annots") is .Some(list) {
         for a in p.items(list) {
@@ -247,12 +280,78 @@ priv fn Pdf.page(mut p: Pdf, id: pdf.ObjId, res: Option<pdf.ObjId>, box: Option<
 }
 
 @derive(Copy)
-priv struct Pen { m: Matrix, face: Option<u64> = .None, size: f64 = 1.0, tc: f64 = 0.0, tw: f64 = 0.0, tz: f64 = 1.0, tl: f64 = 0.0, rise: f64 = 0.0 }
+priv struct Pen { m: Matrix, face: Option<u64> = .None, size: f64 = 1.0, tc: f64 = 0.0, tw: f64 = 0.0, tz: f64 = 1.0, tl: f64 = 0.0, rise: f64 = 0.0
+    fill: u32 = 0, edge: u32 = 0
+    /// Whether colors are how much ink there is, so that 1 is dark.
+    spot_fill: bool = false, spot_edge: bool = false
+    /// What is outside this box doesn't show.
+    x0: f64 = 0.0, y0: f64 = 0.0, x1: f64 = 0.0, y1: f64 = 0.0 }
 
-priv fn Pdf.draw(mut p: Pdf, b: [u8], res: Option<pdf.ObjId>, start: Matrix, deep: u64) {
+/// Stands for a letter that can't be read, so that a number with one in it doesn't pass for another number.
+pub const HOLE: str = "\u{fffd}"
+
+/// The most corners of lines that are kept for one page.
+const MOST_CORNERS: u64 = 400_000
+
+priv fn Ink.to(mut k: Ink, m: Matrix, x: f64, y: f64) {
+    let (a, b) = (x * m.a + y * m.c + m.e, x * m.b + y * m.d + m.f)
+    k.at.push(a)
+    k.at.push(b)
+    k.x0 = std.num.min(k.x0, a)
+    k.y0 = std.num.min(k.y0, b)
+    k.x1 = std.num.max(k.x1, a)
+    k.y1 = std.num.max(k.y1, b)
+}
+
+priv fn shade(v: f64) -> u32 { (std.num.clamp(v, 0.0, 1.0) * 255.0 + 0.5).to_u32() }
+
+/// A color as the last of `nums` say it: one is a shade of grey, three are light and four are printer's ink.
+priv fn color_of(nums: [f64], old: u32) -> u32 {
+    let n = nums.len
+    if n == 1 { return shade(nums[0]) * 65793 }
+    if n == 3 { return shade(nums[0]) * 65536 + shade(nums[1]) * 256 + shade(nums[2]) }
+    if n == 4 { let k = 1.0 - std.num.clamp(nums[3], 0.0, 1.0); return shade((1.0 - nums[0]) * k) * 65536 + shade((1.0 - nums[1]) * k) * 256 + shade((1.0 - nums[2]) * k) }
+    old
+}
+
+priv fn Pdf.is_spot(mut p: Pdf, res: Option<pdf.ObjId>, name: str) -> bool {
+    let .Some(r) = res else { return false }
+    let .Some(all) = p.get(r, "ColorSpace") else { return false }
+    let .Some(one) = p.get(all, name) else { return false }
+    let parts = p.items(one)
+    if parts.is_empty() { return false }
+    if p.at(parts[0]) is .Name(s) { p.text(s) == "Separation" } else { false }
+}
+
+/// Keeps the lines and shapes that were just drawn.
+priv fn Pdf.paint(mut p: Pdf, pen: Pen, mut subs: Vec<Ink>, filled: bool, drawn: bool) {
+    let n = p.sheets.len() - 1
+    for k in mut subs {
+        if k.at.len() < 4 { continue }
+        let m = k.at.len()
+        if m > 4 && off(k.at[0], k.at[m - 2]) < 0.01 && off(k.at[1], k.at[m - 1]) < 0.01 { k.closed = true }
+        k.x0 = std.num.max(k.x0, pen.x0)
+        k.y0 = std.num.max(k.y0, pen.y0)
+        k.x1 = std.num.min(k.x1, pen.x1)
+        k.y1 = std.num.min(k.y1, pen.y1)
+        if k.x1 < k.x0 || k.y1 < k.y0 { continue }
+        if filled { k.fill = .Some(pen.fill) }
+        if drawn { k.edge = .Some(pen.edge) }
+        k.group = p.group
+        p.sheets[n].weight += k.at.len() / 2
+        if p.sheets[n].weight > MOST_CORNERS { k.at.clear() }
+        p.sheets[n].inks.push(std.mem.replace(mut k, Ink {}))
+    }
+}
+
+priv fn Pdf.draw(mut p: Pdf, b: [u8], res: Option<pdf.ObjId>, start: Pen, deep: u64) {
     if deep > 8 { return }
+    if !p.says { for i in 1..b.len { if b[i - 1] == 'T' && (b[i] == 'j' || b[i] == 'J') { p.says = true; break } } }
     let l = Lexer {}
-    let pen = Pen { m: start }
+    let pen = start
+    let subs: Vec<Ink> = []
+    let (px, py): (f64, f64) = (0.0, 0.0)
+    let clips = false
     let stack: Vec<Pen> = []
     let nums: Vec<f64> = []
     let name = ""
@@ -273,6 +372,63 @@ priv fn Pdf.draw(mut p: Pdf, b: [u8], res: Option<pdf.ObjId>, start: Matrix, dee
             .Word { s: op } => {
                 let n = nums.len()
                 match op {
+                    "m" => { if n >= 2 { px = nums[n - 2]; py = nums[n - 1]; let k = Ink {}; k.to(pen.m, px, py); subs.push(move k) } }
+                    "l" => { if n >= 2 && !subs.is_empty() { px = nums[n - 2]; py = nums[n - 1]; let i = subs.len() - 1; subs[i].to(pen.m, px, py) } }
+                    "c" | "v" | "y" => {
+                        if n >= (if op == "c" { 6 } else { 4 }) && !subs.is_empty() {
+                            let (x, y) = (nums[n - 2], nums[n - 1])
+                            let (ax, ay) = if op == "v" { (px, py) } else if op == "y" { (nums[n - 4], nums[n - 3]) } else { (nums[n - 6], nums[n - 5]) }
+                            let (bx, by) = if op == "y" { (x, y) } else { (nums[n - 4], nums[n - 3]) }
+                            let i = subs.len() - 1
+                            subs[i].curvy = true
+                            subs[i].to(pen.m, (px + 3.0 * ax + 3.0 * bx + x) / 8.0, (py + 3.0 * ay + 3.0 * by + y) / 8.0)
+                            subs[i].to(pen.m, x, y)
+                            px = x; py = y
+                        }
+                    }
+                    "h" => { if !subs.is_empty() { let i = subs.len() - 1; subs[i].closed = true } }
+                    "re" => {
+                        if n >= 4 {
+                            let (x, y, w, h) = (nums[n - 4], nums[n - 3], nums[n - 2], nums[n - 1])
+                            let k = Ink { closed: true }
+                            k.to(pen.m, x, y)
+                            k.to(pen.m, x + w, y)
+                            k.to(pen.m, x + w, y + h)
+                            k.to(pen.m, x, y + h)
+                            subs.push(move k)
+                            px = x; py = y
+                        }
+                    }
+                    "W" | "W*" => clips = true
+                    "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "n" => {
+                        let (bx0, by0, bx1, by1): (f64, f64, f64, f64) = (1000000.0, 1000000.0, -1000000.0, -1000000.0)
+                        for k in subs { bx0 = std.num.min(bx0, k.x0); by0 = std.num.min(by0, k.y0); bx1 = std.num.max(bx1, k.x1); by1 = std.num.max(by1, k.y1) }
+                        if op == "s" || op == "b" || op == "b*" { for k in mut subs { k.closed = true } }
+                        if op != "n" { p.paint(pen, mut subs, op != "S" && op != "s", op.byte(0) != 'f' && op != "F") }
+                        if clips && !subs.is_empty() {
+                            pen.x0 = std.num.max(pen.x0, bx0)
+                            pen.y0 = std.num.max(pen.y0, by0)
+                            pen.x1 = std.num.min(pen.x1, bx1)
+                            pen.y1 = std.num.min(pen.y1, by1)
+                        }
+                        clips = false
+                        subs = []
+                    }
+                    "sh" => {
+                        // Colors that run into each other, over all that shows.
+                        let k = Ink { closed: true }
+                        for (x, y) in [(pen.x0, pen.y0), (pen.x1, pen.y0), (pen.x1, pen.y1), (pen.x0, pen.y1)] { k.to(Matrix {}, x, y) }
+                        let one: Vec<Ink> = [move k]
+                        let grey = pen
+                        grey.fill = 0x808080
+                        p.paint(grey, mut one, true, false)
+                    }
+                    "g" | "rg" | "k" => pen.fill = color_of(nums, pen.fill)
+                    "G" | "RG" | "K" => pen.edge = color_of(nums, pen.edge)
+                    "sc" | "scn" => { if pen.spot_fill && n == 1 { nums[0] = 1.0 - nums[0] }; pen.fill = color_of(nums, pen.fill) }
+                    "SC" | "SCN" => { if pen.spot_edge && n == 1 { nums[0] = 1.0 - nums[0] }; pen.edge = color_of(nums, pen.edge) }
+                    "cs" => { pen.fill = 0; pen.spot_fill = p.is_spot(res, name) }
+                    "CS" => { pen.edge = 0; pen.spot_edge = p.is_spot(res, name) }
                     "q" => { if stack.len() < 200 { stack.push(pen) } }
                     "Q" => { if !stack.is_empty() { pen = stack[stack.len() - 1]; let _ = try stack.pop() } }
                     "cm" => { if n >= 6 { pen.m = times(Matrix { a: nums[n - 6], b: nums[n - 5], c: nums[n - 4], d: nums[n - 3], e: nums[n - 2], f: nums[n - 1] }, pen.m) } }
@@ -296,11 +452,12 @@ priv fn Pdf.draw(mut p: Pdf, b: [u8], res: Option<pdf.ObjId>, start: Matrix, dee
                         tm = line
                         p.show(pen, shown, mut tm)
                     }
-                    "Do" => p.thing(res, name, pen.m, deep)
+                    "Do" => p.thing(res, name, pen, deep)
                     "ID" => {
                         // A small picture inside the page: on to its end.
                         while l.at + 3 < b.len && !(gap_byte(b[l.at]) && b[l.at + 1] == 'E' && b[l.at + 2] == 'I' && gap_byte(b[l.at + 3])) { l.at += 1 }
                         l.at = std.num.min(l.at + 3, b.len)
+                        p.dots(pen)
                     }
                     _ => {}
                 }
@@ -311,7 +468,8 @@ priv fn Pdf.draw(mut p: Pdf, b: [u8], res: Option<pdf.ObjId>, start: Matrix, dee
     }
 }
 
-priv fn Pdf.thing(mut p: Pdf, res: Option<pdf.ObjId>, name: str, m: Matrix, deep: u64) {
+priv fn Pdf.thing(mut p: Pdf, res: Option<pdf.ObjId>, name: str, pen: Pen, deep: u64) {
+    let m = pen.m
     let .Some(r) = res else { return }
     let .Some(all) = p.get(r, "XObject") else { return }
     let .Some(x) = p.get(all, name) else { return }
@@ -322,24 +480,67 @@ priv fn Pdf.thing(mut p: Pdf, res: Option<pdf.ObjId>, name: str, m: Matrix, deep
         let inside = p.stream(x, true)
         let means = p.get(x, "Resources")
         if means is .None { means = res }
-        p.draw(inside, means, times(own, m), deep + 1)
+        let next = pen
+        next.m = times(own, m)
+        // A drawing that was put on the page whole, as LaTeX does, has a box of its own. But macOS saves a page as one form
+        // with everything in it: then nothing was written outside it.
+        let (was, said) = (p.group, p.says)
+        if p.get(x, "BBox") is .Some(bx) {
+            let v = [p.num(i) for i in p.items(bx)]
+            if v.len() == 4 {
+                let k = Ink {}
+                for (a, b) in [(v[0], v[1]), (v[2], v[1]), (v[2], v[3]), (v[0], v[3])] { k.to(next.m, a, b) }
+                next.x0 = std.num.max(next.x0, k.x0)
+                next.y0 = std.num.max(next.y0, k.y0)
+                next.x1 = std.num.min(next.x1, k.x1)
+                next.y1 = std.num.min(next.y1, k.y1)
+                let (w, h) = (next.x1 - next.x0, next.y1 - next.y0)
+                let s = p.sheets.len() - 1
+                if w <= 0.0 || h <= 0.0 { return }
+                if was == 0 && said && w > 40.0 && h > 30.0 && w * h < p.sheets[s].w * p.sheets[s].h * 0.85 { p.groups += 1; p.group = p.groups; p.sheets[s].forms.push((p.group, Box { x0: next.x0, y0: next.y0, x1: next.x1, y1: next.y1 })) }
+            }
+        }
+        p.draw(inside, means, next, deep + 1)
+        p.group = was
+        p.says = said
     } else if kind == "Image" {
+        p.dots(pen)
         let (w, h) = (p.num_of(x, "Width", 0.0), p.num_of(x, "Height", 0.0))
         // Lines, dots and icons are not worth a block.
         if w < 48.0 || h < 48.0 || w * h > 60_000_000.0 { return }
-        let (wide, tall) = (std.num.max(size_of_two(m.a, m.b), 1.0), std.num.max(size_of_two(m.c, m.d), 1.0))
+        let of = Ink {}
+        let square: [(f64, f64); 4] = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+        for (a, b) in square { of.to(m, a, b) }
+        let (left, low, wide, tall) = (of.x0, of.y0, of.x1 - of.x0, of.y1 - of.y0)
         if wide < 24.0 || tall < 24.0 { return }
         // The same picture on every page is a logo; it is shown once.
         if p.pics.contains(x) { return }
         p.pics.insert(x, p.pictures.len())
-        let bytes = p.picture_bytes(x, w.to_u64(), h.to_u64())
-        if bytes.is_empty() { return }
-        let left = std.num.min(m.e, std.num.min(m.e + m.a, m.e + m.c))
-        let low = std.num.min(m.f, std.num.min(m.f + m.d, m.f + m.b))
+        // Those in a form that isn't read here, that are see-through, or that lie turned or mirrored, are cut out of the page.
+        let turned = off(m.b, 0.0) + off(m.c, 0.0) > 0.02 * (wide + tall) || m.a < 0.0 || m.d < 0.0
+        let sheer = turned || p.get(x, "SMask") is .Some(_) || p.get(x, "Mask") is .Some(_)
+        let bytes = if sheer { [] } else { p.picture_bytes(x, w.to_u64(), h.to_u64()) }
         let n = p.sheets.len() - 1
+        if bytes.is_empty() { p.cut(n, std.num.max(left, pen.x0), std.num.max(low, pen.y0), std.num.min(left + wide, pen.x1), std.num.min(low + tall, pen.y1), ""); return }
         p.sheets[n].shots.push(Shot { x: left, y: low + tall, w: wide, h: tall, at: p.pictures.len() })
         p.pictures.push(move bytes)
     }
+}
+
+/// Notes where a picture of dots is.
+priv fn Pdf.dots(mut p: Pdf, pen: Pen) {
+    let k = Ink { closed: true, dots: true }
+    let corners: [(f64, f64); 4] = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    for (x, y) in corners { k.to(pen.m, x, y) }
+    let one: Vec<Ink> = [move k]
+    p.paint(pen, mut one, false, false)
+}
+
+/// Makes a picture of a part of a page.
+pub fn Pdf.cut(mut p: Pdf, sheet: u64, x0: f64, y0: f64, x1: f64, y1: f64, code: str) {
+    if x1 - x0 < 8.0 || y1 - y0 < 8.0 { return }
+    p.sheets[sheet].shots.push(Shot { x: x0, y: y1, w: x1 - x0, h: y1 - y0, at: p.cuts.len(), cut: true, code: code.clone() })
+    p.cuts.push(Cut { page: sheet, x: x0, y: y0, w: x1 - x0, h: y1 - y0, wide: p.sheets[sheet].w, tall: p.sheets[sheet].h })
 }
 
 priv fn size_of_two(a: f64, b: f64) -> f64 { std.f64.sqrt(a * a + b * b) }
@@ -388,7 +589,7 @@ priv fn Pdf.show(mut p: Pdf, pen: Pen, shown: [(Vec<u8>, f64)], mut tm: Matrix) 
     let size = size_of_two(base.c, base.d) * pen.size
     if size < 0.0 { size = -size }
     // Text that runs up the side of a page is not part of what is read.
-    let flat = (if base.b < 0.0 { -base.b } else { base.b }) <= (if base.a < 0.0 { -base.a } else { base.a })
+    let flat = off(base.b, 0.0) <= off(base.a, 0.0) * 0.1
     for part in shown {
         if part.0.is_empty() {
             let step = -part.1 / 1000.0 * pen.size * pen.tz
@@ -412,7 +613,7 @@ priv fn Pdf.show(mut p: Pdf, pen: Pen, shown: [(Vec<u8>, f64)], mut tm: Matrix) 
             let step = (wide / 1000.0 * pen.size + pen.tc + if code == 32 && !two { pen.tw } else { 0.0 }) * pen.tz
             tm = times(Matrix { e: step }, tm)
             let said = if p.faces[at].map.lookup(code) is .Some(s) { s.clone() } else if !two && code.to_u64() < p.faces[at].names.len() { p.faces[at].names[code.to_u64()].clone() } else { "" }
-            if said.is_empty() { p.bad += 1 } else { p.good += 1; text.push(said) }
+            if said.is_empty() { p.bad += 1; text.push(HOLE) } else { p.good += 1; text.push(said) }
             // Some programs write a space as room after a letter: `(,t)` with the letters far apart.
             if i == 1 && !two && part.0.len() == 2 && pen.tc > pen.size * 0.2 { text.push(" ") }
         }
@@ -421,12 +622,20 @@ priv fn Pdf.show(mut p: Pdf, pen: Pen, shown: [(Vec<u8>, f64)], mut tm: Matrix) 
 }
 
 priv fn Pdf.put(mut p: Pdf, pen: Pen, from: Matrix, to: Matrix, size: f64, text: str, face: u64, flat: bool) {
-    if text.trim().is_empty() || !flat { return }
+    if text.trim().is_empty() { return }
     let a = times(times(Matrix { f: pen.rise }, from), pen.m)
     let b = times(to, pen.m)
     let n = p.sheets.len() - 1
     if a.e > p.sheets[n].w + 2.0 || b.e < -2.0 || a.f < -2.0 || a.f > p.sheets[n].h + 2.0 { return }
-    p.sheets[n].pieces.push(Piece { x: std.num.min(a.e, b.e), y: a.f, end: std.num.max(a.e, b.e), size, mark: p.faces[face].mark, text: blocks.clean(text).replace("ﬁ", "fi").replace("ﬂ", "fl").replace("ﬀ", "ff").replace("ﬃ", "ffi").replace("ﬄ", "ffl") })
+    let said = blocks.clean(text).replace("ﬁ", "fi").replace("ﬂ", "fl").replace("ﬀ", "ff").replace("ﬃ", "ffi").replace("ﬄ", "ffl")
+    let (mark, group, color) = (p.faces[face].mark, p.group, pen.fill)
+    if !flat {
+        // A word that leans stands for the place of its upper end.
+        let leans = off(a.e, b.e) > off(a.f, b.f) * 0.1
+        if off(a.f, b.f) > 1.0 { p.sheets[n].ups.push(Piece { leans, x: if leans { if b.f > a.f { b.e } else { a.e } } else if b.f > a.f { a.e } else { a.e + size * 0.5 }, y: std.num.min(a.f, b.f), end: std.num.max(a.f, b.f), size, mark, text: said, face, color, group }) }
+        return
+    }
+    p.sheets[n].pieces.push(Piece { x: std.num.min(a.e, b.e), y: a.f, end: std.num.max(a.e, b.e), size, mark, text: said, face, color, group })
 }
 
 priv fn Pdf.face(mut p: Pdf, res: Option<pdf.ObjId>, name: str) -> Option<u64> {

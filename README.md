@@ -17,7 +17,7 @@ A small Mac app for writing in blocks, with Claude built in. It is the companion
 - **Voice:** dictate on the page with Cmd+Shift+D, and ask Claude and the help chat out loud. It is off until you turn it on, and then downloads a speech model that runs on your Mac.
 - **Search:** Cmd+P finds pages by their title and by what is on them, and everything the app can do. Cmd+F finds words on the page.
 - **Export:** Markdown, a web page in one file, or print and PDF.
-- **Import:** Word, Excel, PowerPoint, OpenDocument, RTF, EPUB, PDF, web pages, CSV and Markdown.
+- **Import:** Word, Excel, PowerPoint, OpenDocument, RTF, EPUB, PDF (with its figures, and R code for its charts), web pages, CSV and Markdown.
 - **Folders:** put pages in folders, and folders in folders. They stay the same as the folders in Substance.
 - **More blocks:** equations, diagrams, notes, tabs, columns, sliders and other controls, references, footnotes and dashboards, the way Substance has them.
 - **Substance:** open your documents, change them on your Mac, and publish them as articles. Publishing always asks first.
