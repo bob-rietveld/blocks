@@ -815,7 +815,7 @@ pub fn chart_code(pieces: [Piece], ups: [Piece], inks: [Ink]) -> str {
             if mid < b.wide() * 0.3 && under > -6.0 && under < 30.0 && under < low && number_of(w.text) is .None && is_name(w.text) {
                 let label = false
                 for c in panels[i].bars { if c.label == w.text { label = true } }
-                if !label { low = under; panels[i].xname = w.text.clone() }
+                if !label { low = under; panels[i].xname = rest_of(w, words).0 }
             }
             let over = w.box.y0 - b.y1
             if (mid < b.wide() * 0.3 || off(w.box.x0, b.x0) < 6.0) && over > -2.0 && over < high && (number_of(w.text) is .None || mid < 3.0) { high = over; panels[i].name = with_line_above(w, words) }
