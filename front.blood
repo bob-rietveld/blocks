@@ -142,6 +142,7 @@ pub fn State.find_again(mut s: State) {
 priv fn State.show_place(mut s: State) needs { Ruler } {
     if s.front.pick >= s.front.found.len() { return }
     let p = s.front.found[s.front.pick]
+    let _ = s.reveal_code(p.block)
     s.ed.go(Pos { block: p.block, at: p.from }, false)
     s.ed.go(Pos { block: p.block, at: p.to }, true)
     s.reveal(90.0)

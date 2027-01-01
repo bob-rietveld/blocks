@@ -29,7 +29,7 @@ Blocks is the companion of Substance on the Mac: write in blocks, run R, and pub
 - **Data**: the CSV, TSV and Parquet files that the R code on this page reads, 2 GB each and 30 at most. Read them with `dataset("name")` or `read_csv("name.csv")`. The files themselves aren't uploaded to Substance: only the list goes.
 - **Preview**, or Cmd+Shift+P: a window with the page as readers get it once it is published. It follows what you type. Nothing is sent anywhere. Controls such as sliders show their value but don't move there, equations and diagrams show once Blocks has drawn them, and the name and colours of your publication aren't in it.
 - **Publish**: connect to Substance, send the page there as a private document, and publish it. It always asks before readers can see something.
-- The three dots: find in page, copy as Markdown, export as Markdown or as a web page, print or save as PDF, show or hide the R code, keyboard shortcuts, move the page to a folder, and delete it.
+- The three dots: find in page, copy as Markdown, export as Markdown or as a web page, print or save as PDF, show or hide the code of all R blocks, keyboard shortcuts, move the page to a folder, and delete it.
 - The question mark, or Cmd+/: this chat.
 
 ## Pages and folders
@@ -43,6 +43,9 @@ Blocks is the companion of Substance on the Mac: write in blocks, run R, and pub
 ## R
 
 - Type `/r`, write code, and press Cmd+Return to run the block. Cmd+Shift+Return runs all of them from the top.
+- The arrow at the left of an R block hides its code and keeps what it gave. One line stays, with the start of the code and how many lines are hidden: click it to see the code again. The handle beside the block has **Hide code** and **Show code** too. The choice goes to Substance with the document, and one made there shows here.
+- **Hide R code** under the three dots hides the code of all R blocks on that page, on this Mac only. A block that you open then stays open until you hide it or leave the page.
+- Typing with the caret on a block whose code is hidden starts a new line under it. Backspace there shows the code first.
 - R doesn't have to be installed. The first run downloads it, and packages come when `library()` asks for them; with the tidyverse that is about 100 MB. After that it works without internet.
 - Plots take the fonts and colours of the page, in light and in dark. A colour chosen in the code stays, and `doc_colors()` gives the page's own. In Substance the same plot follows the document's design. A very large plot, over 1 MB, is a picture that keeps its colours.
 - R can't go on the web, and reads only the data files of the page. Interactive charts, maps and Shiny apps don't run in Blocks; they do in Substance.

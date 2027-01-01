@@ -543,8 +543,12 @@ pub fn dress(mut blocks: Vec<Block>, at: u64, made: Map<str, Drawn>, quiet: bool
         }
         let own = i == at
         if blocks[i].is_tab() { blocks[i].shut = !own && !blocks[i].text.is_empty() }
-        // The author can fold one block's code away in the document, and a reader all of it on this Mac.
-        if blocks[i].kind is .R { blocks[i].shut = !own && !blocks[i].text.trim().is_empty() && (quiet || blocks[i].attr("folded") == "true") }
+        // The author can hide one block's code in the document, and a reader all of it on this Mac. The caret
+        // doesn't open it: a page opens with the caret at its end. What is written from nothing stays open.
+        if blocks[i].kind is .R {
+            if blocks[i].text.trim().is_empty() { blocks[i].opened = true }
+            blocks[i].shut = !blocks[i].opened && (quiet || blocks[i].attr("folded") == "true")
+        }
         if blocks[i].kind is .Dash { blocks[i].shut = !own }
         if (blocks[i].kind is .Math || blocks[i].kind is .Diagram) && !blocks[i].text.trim().is_empty() {
             let w = if blocks[i].kind is .Math { Wish { kind: "math", text: drawn_equation(blocks[i].text) } } else { Wish { kind: "mermaid", text: if look.is_empty() { blocks[i].text.clone() } else { "$look\n${blocks[i].text}" } } }

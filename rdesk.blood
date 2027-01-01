@@ -28,8 +28,9 @@ pub fn State.pending(mut s: State, code: str) -> Pending {
 pub fn State.run_at(s: State, x: f32, y: f32) -> Option<u64> {
     for i in 0..std.num.min(s.lay.spots.len(), s.ed.blocks.len()) {
         if !(s.ed.blocks[i].kind is .R) { continue }
-        if s.ed.blocks[i].shut { continue }
-        let r = s.lay.run_box(i)
+        // In something folded it isn't on the page.
+        if s.ed.blocks[i].hid { continue }
+        let r = s.lay.run_box(i, s.ed.blocks[i].shut)
         if x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h { return .Some(i) }
     }
     .None
@@ -229,4 +230,15 @@ pub fn State.drop_old_plots(s: State) needs { std.sys.Fs, std.sys.Clock } {
         let st = std.sys.Fs.stat(path) catch { _ => continue }
         if now - st.modified.ns / 1_000_000_000 > PLOT_DAYS * 86_400 { std.sys.Fs.remove(path) catch { _ => {} } }
     }
+}
+
+/// The first line of R code that says something, and how many lines there are.
+pub fn Block.code_in_short(b: Block) -> (str, str) {
+    let n: u64 = 0
+    let first = ""
+    for line in b.text.split("\n") {
+        n += 1
+        if first.is_empty() && !line.trim().is_empty() && !line.starts_with("#|") { first = line.trim().clone() }
+    }
+    (first, if n == 1 { "1 line hidden" } else { "$n lines hidden" })
 }

@@ -49,7 +49,7 @@ pub const HAND_TOOLS: str = r##"
 {"name":"look_at","description":"Shows you a plot, diagram or picture that is on the open page, to see whether it reads well.","input_schema":{"type":"object","properties":{"part":{"type":"integer","description":"Its part, as read_page numbered them"}},"required":["part"]},"eager_input_streaming":true},
 {"name":"set_design","description":"Chooses the design of plots and diagrams for pages that are only on this Mac. Leave out what stays. Documents of Substance have the design that is chosen there.","input_schema":{"type":"object","properties":{"colours":{"type":"string","enum":["teal","terracotta","blue"]},"letters":{"type":"string","enum":["serif","sans"]},"grid":{"type":"string","enum":["none","faint"]},"text":{"type":"string","enum":["small","medium","large"]},"as_in_substance":{"type":"boolean","description":"Follows the design of the person's publication again"}}},"eager_input_streaming":true},
 {"name":"substance","description":"Lists the person's documents in Substance, or opens one as a page that stays the same as the document.","input_schema":{"type":"object","properties":{"do":{"type":"string","enum":["list","open"]},"id":{"type":"string","description":"With open, an id that list gave"}},"required":["do"]},"eager_input_streaming":true},
-{"name":"show","description":"Shows or changes something in the app. home: Home, with the pages that were changed last, shortcuts, and what is new in Blocks. preview: the window with the page as readers get it. publish: the panel to send the page to Substance and publish it, where the person presses the button. data: the data files of the page. documents: the list of documents in Substance. find: find words on the page. shortcuts: the keyboard shortcuts. settings: the settings. light and dark: how the app looks. side_bar: hides or shows the side bar. voice: the panel to turn on dictating and asking out loud. updates: looks for a new version of Blocks and shows the settings, where the person restarts it. show_code and hide_code: whether the R code of the page shows, or only what it gives. export_web, export_markdown: a window to save the page as a file. print: prints it or saves it as a PDF, from the browser.","input_schema":{"type":"object","properties":{"what":{"type":"string","enum":["home","preview","publish","data","documents","find","shortcuts","settings","light","dark","side_bar","voice","updates","show_code","hide_code","export_web","export_markdown","print"]}},"required":["what"]},"eager_input_streaming":true}"##
+{"name":"show","description":"Shows or changes something in the app. home: Home, with the pages that were changed last, shortcuts, and what is new in Blocks. preview: the window with the page as readers get it. publish: the panel to send the page to Substance and publish it, where the person presses the button. data: the data files of the page. documents: the list of documents in Substance. find: find words on the page. shortcuts: the keyboard shortcuts. settings: the settings. light and dark: how the app looks. side_bar: hides or shows the side bar. voice: the panel to turn on dictating and asking out loud. updates: looks for a new version of Blocks and shows the settings, where the person restarts it. show_code and hide_code: whether the R code of the page shows, or only what it gives; with part only the code of that part, which is a choice that goes to Substance with the document. export_web, export_markdown: a window to save the page as a file. print: prints it or saves it as a PDF, from the browser.","input_schema":{"type":"object","properties":{"what":{"type":"string","enum":["home","preview","publish","data","documents","find","shortcuts","settings","light","dark","side_bar","voice","updates","show_code","hide_code","export_web","export_markdown","print"]},"part":{"type":"integer","description":"For show_code and hide_code: one part with R code, as read_page numbered them. Leave it out for the whole page."}},"required":["what"]},"eager_input_streaming":true}"##
 
 /// What shows while a tool is used.
 pub fn doing_words(name: str) -> str {
@@ -700,8 +700,20 @@ priv fn State.ask_substance(mut s: State, u: Use, mut cmds: ui.Cmds<Msg>) -> Giv
 
 const ASKING: str = "Looking in Substance…"
 
-priv fn State.show_thing(mut s: State, u: Use, mut cmds: ui.Cmds<Msg>) -> Given {
+priv fn State.show_thing(mut s: State, u: Use, mut cmds: ui.Cmds<Msg>) -> Given needs { Ruler } {
     let what = attr_in(u.input, "what")
+    let part = whole_in(u.input, "part", 0)
+    if part > 0 && (what == "show_code" || what == "hide_code") {
+        if s.front.home { s.leave_home() }
+        let (from, to) = match s.found_parts(part, part) { .Ok(r) => r, .Err(why) => return no(u.id, why) }
+        let any = false
+        for i in from..to {
+            if !(s.ed.blocks[i].kind is .R) { continue }
+            any = true
+            if s.ed.blocks[i].shut == (what == "show_code") { s.flip_code(i, mut cmds) }
+        }
+        return if any { yes(u.id, "Done.") } else { no(u.id, "There is no R code in that part.") }
+    }
     if s.is_covered() && what != "light" && what != "dark" { return no(u.id, COVERED) }
     let msg: Msg = match what {
         "home" => .Home { press: .Go }

@@ -177,23 +177,124 @@ test "the pages of the dev server join the others once, and stay whole" {
     }
 }
 
-test "hidden R code shows only what it gave, until the caret is in it" {
+test "hidden R code is one line over what it gave, also with the caret in it" {
     provide { blocks.FlatRuler } {
-        let code = blocks.Block.new(.R, "1 + 1\n2 + 2\n3 + 3")
+        let code = blocks.Block.new(.R, "#| label: fig-a\n1 + 1\n2 + 2\n3 + 3\n4 + 4")
         code.gave = .Some(blocks.Outcome { code: code.text.clone(), text: "[1] 2" })
-        let all: Vec<blocks.Block> = [blocks.Block.new(.Title, "T"), move code, blocks.Block.new(.Text, "x")]
+        let all: Vec<blocks.Block> = [blocks.Block.new(.Title, "T"), move code]
         let _ = blocks.dress(mut all, 0, Map.new(), true)
         assert all[1].shut
         let small = blocks.Layout.of(all, 700.0)
         assert small.under.len() == 1 && small.spots[1].lines == 1
+        assert all[1].code_in_short() == ("1 + 1", "5 lines hidden")
+        // A page opens with the caret at its end, which may be in this code.
+        let _ = blocks.dress(mut all, 1, Map.new(), true)
+        assert all[1].shut
+        all[1].opened = true
         let _ = blocks.dress(mut all, 1, Map.new(), true)
         assert !all[1].shut
-        assert blocks.Layout.of(all, 700.0).h > small.h
+        let open = blocks.Layout.of(all, 700.0)
+        assert open.h > small.h
+        // The buttons stay where they are.
+        assert open.run_box(1, false) == small.run_box(1, true)
+        all[1].opened = false
         let _ = blocks.dress(mut all, 0, Map.new(), false)
         assert !all[1].shut
-        // The author can fold one block's code in the document.
+        // The author can hide one block's code in the document.
         all[1].put_attr("folded", "true")
-        let _ = blocks.dress(mut all, 0, Map.new(), false)
-        assert all[1].shut
+        let _ = blocks.dress(mut all, 1, Map.new(), false)
+        assert all[1].shut && all[1].attrs.contains("\"folded\":true")
+    }
+}
+
+test "code that is written on a page that hides its code stays in sight" {
+    provide { blocks.FlatRuler } {
+        let ed = blocks.Editor.new([blocks.Block.new(.Title, "T"), blocks.Block.new(.R, "")])
+        let _ = blocks.dress(mut ed.blocks, 1, Map.new(), true)
+        ed.go(blocks.Pos { block: 1, at: 0 }, false)
+        ed.type_text("1 + 1")
+        let _ = blocks.dress(mut ed.blocks, 1, Map.new(), true)
+        assert ed.blocks[1].text == "1 + 1" && !ed.blocks[1].shut
+    }
+}
+
+priv fn with_hidden() -> blocks.Editor {
+    let ed = blocks.Editor.new([blocks.Block.new(.Title, "T"), blocks.Block.new(.Text, "a"), blocks.Block.new(.R, "x <- 1\nx"), blocks.Block.new(.Text, "b")])
+    let _ = blocks.dress(mut ed.blocks, 0, Map.new(), true)
+    move ed
+}
+
+test "nothing changes R code that is hidden" {
+    let end = blocks.Pos { block: 2, at: 8 }
+    // Keys go past it in one step.
+    let ed = with_hidden()
+    ed.go(blocks.Pos { block: 2, at: 3 }, false)
+    assert ed.caret == end
+    assert ed.left_of(end) == (blocks.Pos { block: 1, at: 1 }) && ed.word_left(end) == (blocks.Pos { block: 1, at: 1 })
+    assert ed.right_of(blocks.Pos { block: 2, at: 0 }) == (blocks.Pos { block: 3, at: 0 })
+    // What is typed comes under it.
+    ed.type_text("hi")
+    assert ed.blocks.len() == 5 && ed.blocks[2].text == "x <- 1\nx" && ed.blocks[3].text == "hi" && ed.blocks[3].kind is .Text
+    // So does what is pasted, and a new line.
+    let two = with_hidden()
+    two.go(end, false)
+    two.insert([blocks.Block.new(.Text, "p")])
+    assert two.blocks[2].text == "x <- 1\nx" && two.blocks[3].text == "p"
+    let three = with_hidden()
+    three.go(end, false)
+    three.enter()
+    assert three.blocks[2].text == "x <- 1\nx" && three.blocks[3].text.is_empty() && three.caret.block == 3
+    // Deleting beside it joins nothing to it.
+    let four = with_hidden()
+    four.go(end, false)
+    four.backspace(false)
+    four.go(blocks.Pos { block: 3, at: 0 }, false)
+    four.backspace(false)
+    four.go(blocks.Pos { block: 1, at: 1 }, false)
+    four.delete(false)
+    assert four.blocks.len() == 4 && four.blocks[2].text == "x <- 1\nx" && four.blocks[3].text == "b"
+    // A selection that ends at it leaves it as it is, and one around it takes all of it.
+    let five = with_hidden()
+    five.go(end, false)
+    five.go(blocks.Pos { block: 3, at: 1 }, true)
+    five.backspace(false)
+    assert five.blocks[2].text == "x <- 1\nx"
+    let six = with_hidden()
+    six.go(blocks.Pos { block: 1, at: 1 }, false)
+    six.go(blocks.Pos { block: 3, at: 0 }, true)
+    six.backspace(false)
+    assert six.blocks.len() == 2 && six.blocks[1].text == "ab"
+}
+
+test "the code of one block is shown and hidden" {
+    provide { std.sys.MemFs, blocks.FlatRuler } {
+        let s = blocks.State { dir: "/p", ed: with_hidden(), pages: [blocks.Page { file: "1.json", title: "T" }] }
+        let cmds: ui.Cmds<blocks.Msg> = ui.Cmds.new()
+        s.layout()
+        assert !s.ed.blocks[2].shut
+        // On other pages the document keeps it, and Cmd+Z takes it back.
+        s.ed.go(blocks.Pos { block: 2, at: 2 }, false)
+        s.flip_code(2, mut cmds)
+        assert s.ed.blocks[2].shut && s.ed.blocks[2].attrs.contains("\"folded\":true") && s.ed.caret.at == 8
+        s.flip_code(2, mut cmds)
+        assert !s.ed.blocks[2].shut && s.ed.blocks[2].attrs.contains("\"folded\":false")
+        s.ed.do_undo()
+        s.layout()
+        assert s.ed.blocks[2].shut
+        s.flip_code(2, mut cmds)
+        // On a page that hides its code it is only for now, and the document stays the same.
+        s.show_code(false)
+        s.layout()
+        assert s.ed.blocks[2].shut
+        let rev = s.ed.rev
+        s.flip_code(2, mut cmds)
+        assert !s.ed.blocks[2].shut && s.ed.rev == rev && s.ed.blocks[2].attrs.contains("\"folded\":false")
+        s.show_code(false)
+        s.layout()
+        assert s.ed.blocks[2].shut
+        // Words that are found in it open it.
+        assert s.reveal_code(2) && !s.reveal_code(2)
+        s.layout()
+        assert !s.ed.blocks[2].shut && s.ed.rev == rev
     }
 }

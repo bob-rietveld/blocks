@@ -398,9 +398,36 @@ pub fn State.quiet(s: State) -> bool { s.open < s.pages.len() && s.shelf.tree.is
 pub fn State.show_code(mut s: State, on: bool) needs { std.sys.Fs } {
     s.shelf.tree.set_quiet(s.pages[s.open].file.clone(), !on)
     s.save_tree()
-    // Out of the code, or the block the caret is in would stay as it is.
-    if !on && s.ed.blocks[s.ed.caret.block].kind is .R { s.ed.go(Pos {}, false) }
+    // Blocks that were opened one by one follow again.
+    for b in mut s.ed.blocks { b.opened = false }
     s.laid = 0
+}
+
+/// Shows or hides the code of one R block. On a page that hides all R code that is for now and for this
+/// Mac; on other pages it is a choice of the author, which goes to Substance with the document.
+pub fn State.flip_code(mut s: State, at: u64, mut cmds: ui.Cmds<Msg>) needs { Ruler } {
+    if at >= s.ed.blocks.len() || !(s.ed.blocks[at].kind is .R) { return }
+    let show = s.ed.blocks[at].shut
+    s.ed.blocks[at].opened = show && s.quiet()
+    if !s.quiet() && (s.ed.blocks[at].attr("folded") == "true") == show {
+        s.ed.run = .None
+        s.ed.keep(.None)
+        s.ed.blocks[at].put_attr("folded", if show { "false" } else { "true" })
+        s.save_soon(mut cmds)
+    }
+    s.laid = 0
+    s.layout()
+    // A caret or selection in code that is hidden now is on the whole block.
+    if !show && (s.ed.caret.block == at || s.ed.anchor.block == at) { s.ed.go(Pos { block: at, at: s.ed.blocks[at].text.len() }, false) }
+}
+
+/// Opens R code that is hidden, without changing the document. Answers whether it was hidden.
+pub fn State.reveal_code(mut s: State, at: u64) -> bool {
+    if at >= s.ed.blocks.len() || !s.ed.blocks[at].is_hidden() { return false }
+    s.ed.blocks[at].opened = true
+    s.ed.blocks[at].shut = false
+    s.laid = 0
+    true
 }
 
 /// Asks for the folders now and then, and sends one change at a time.

@@ -10,7 +10,7 @@ A small Mac app for writing in blocks, with Claude built in. It is the companion
 ## What it does
 
 - **Blocks:** headings, lists, to-dos, quotes, code, tables and pictures. Type `/` to choose one, or use Markdown.
-- **R:** type `/r` or ```` ```{r} ```` for a block of R code, and press Cmd+Enter to run it. Tables, plots and text show under the code. "Hide R code" under the three dots leaves only the results on that page; click a result to see its code. `library(tidyverse)` and other packages load by themselves.
+- **R:** type `/r` or ```` ```{r} ```` for a block of R code, and press Cmd+Enter to run it. Tables, plots and text show under the code. The arrow on a block hides its code and keeps the results, in Substance too, and "Hide R code" under the three dots does that for the whole page, only on this Mac. `library(tidyverse)` and other packages load by themselves.
 - **Data files:** "Data" at the top right has the CSV, TSV and Parquet files that the R code on the page reads. They work without internet.
 - **Claude:** press Cmd+J to ask for text or changes. You need your own Claude API key, which is kept in the Mac's keychain.
 - **Preview:** a window with the page as readers get it, which follows what you type. Nothing leaves your Mac.

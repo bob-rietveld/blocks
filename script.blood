@@ -675,7 +675,7 @@ pub fn carry_over(mut new: Vec<Block>, old: [Block]) {
             let was = old[j].clone()
             new[i].id = was.id.clone()
             match new[i].kind {
-                .R => { new[i].attrs = was.attrs.clone(); new[i].gave = was.gave.clone(); new[i].shut = was.shut }
+                .R => { new[i].attrs = was.attrs.clone(); new[i].gave = was.gave.clone(); new[i].shut = was.shut; new[i].opened = was.opened }
                 .Control => {}
                 .Part => {}
                 .Caption => {}

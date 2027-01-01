@@ -1,6 +1,16 @@
 {
   "news": [
     {
+      "version": "1.6.1",
+      "date": "2 January 2027",
+      "title": "Show or hide the code of one block",
+      "points": [
+        "The arrow on an R block hides its code and keeps what it gave. Click the line that is left to see the code again.",
+        "The choice goes to Substance with the document, and choices made there show here.",
+        "A page that hides its R code no longer shows the last block when you open it."
+      ]
+    },
+    {
       "version": "1.6.0",
       "date": "1 January 2027",
       "title": "A home page",

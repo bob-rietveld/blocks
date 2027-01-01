@@ -112,7 +112,15 @@ pub struct Block {
     pub lead: str = ""
     pub hid: bool = false
     pub shut: bool = false
+    /// R code that was opened while the page or the block hides it. That isn't kept.
+    pub opened: bool = false
 }
+
+/// Whether it is R code that is hidden. The block is then one thing, like a picture: nothing changes
+/// code that nobody sees.
+pub fn Block.is_hidden(b: Block) -> bool { b.kind is .R && b.shut && !b.text.is_empty() }
+
+priv fn Block.is_solid(b: Block) -> bool { b.kind.is_solid() || b.is_hidden() }
 
 /// Whether the picture file `name` is on the page for what R gave.
 pub fn Outcome.shows(g: Outcome, name: str, dark: bool) -> bool {
@@ -152,7 +160,7 @@ pub fn Block.new(kind: Kind, text: str) -> Block {
 /// and only the start of one is still that block.
 pub fn Block.part(b: Block, from: u64, to: u64) -> Block {
     Block { kind: b.kind, depth: b.depth, done: b.done, text: b.text[from..to].clone(), marks: b.marks.slice(from, to), urls: b.urls.clone(), src: b.src.clone(), px_w: b.px_w, px_h: b.px_h, wide: b.wide, gave: if from == 0 && to == b.text.len() { b.gave.clone() } else { .None }
-        id: if from == 0 { b.id.clone() } else { "" }, attrs: b.attrs.clone(), extras: b.extras.clone(), col: b.col.clone(), arts: b.arts.clone(), folded: b.folded && from == 0, clash: b.clash }
+        id: if from == 0 { b.id.clone() } else { "" }, attrs: b.attrs.clone(), extras: b.extras.clone(), col: b.col.clone(), arts: b.arts.clone(), folded: b.folded && from == 0, clash: b.clash, opened: b.opened }
 }
 
 pub fn Block.append(mut b: Block, other: Block) {
@@ -262,6 +270,7 @@ pub fn Block.cut(mut b: Block, from: u64, to: u64) {
 
 /// Gives the block another kind and drops what that kind can't hold.
 pub fn Block.become(mut b: Block, kind: Kind) {
+    let was = b.kind is .R
     if b.kind != kind { b.attrs = if b.kind.is_heading() && kind.is_heading() { b.attrs.clone() } else if kind.is_rich() { look_attrs(b.attrs) } else { "" } }
     if !kind.is_rich() { b.unpack() }
     b.kind = kind
@@ -269,6 +278,8 @@ pub fn Block.become(mut b: Block, kind: Kind) {
     if kind.is_bare() { b.text = ""; b.marks = [] }
     if !(kind is .Image) { b.src = "" }
     if !(kind is .R) { b.gave = .None; b.job = 0 }
+    // Code that somebody makes of text stays in sight, also on a page that hides its code.
+    b.opened = kind is .R && (b.opened || !was)
     if !(kind is .Table) && b.text.contains("\x1f") || b.text.contains("\x1e") && !(kind is .Table) { b.flatten() }
     if !kind.is_rich() { for i in 0..b.marks.len() { b.marks[i] = 0 }; b.extras = []; b.arts = [] }
 }
@@ -334,6 +345,7 @@ pub fn Editor.tidy(mut e: Editor) {
 pub fn Editor.clamp(e: Editor, p: Pos) -> Pos {
     if p.block >= e.blocks.len() { return e.last() }
     let text = e.blocks[p.block].text
+    if e.blocks[p.block].is_hidden() { return Pos { block: p.block, at: if p.at == 0 { 0 } else { text.len() } } }
     Pos { block: p.block, at: text.floor_char_boundary(std.num.min(p.at, text.len())) }
 }
 
@@ -431,14 +443,14 @@ pub fn Editor.select_all(mut e: Editor) {
 
 /// The place one character before `p`.
 pub fn Editor.left_of(e: Editor, p: Pos) -> Pos {
-    if p.at > 0 { return Pos { block: p.block, at: std.text.prev_grapheme(e.blocks[p.block].text, p.at) } }
+    if p.at > 0 && !e.blocks[p.block].is_hidden() { return Pos { block: p.block, at: std.text.prev_grapheme(e.blocks[p.block].text, p.at) } }
     if p.block == 0 { return p }
     Pos { block: p.block - 1, at: e.blocks[p.block - 1].text.len() }
 }
 
 pub fn Editor.right_of(e: Editor, p: Pos) -> Pos {
     let text = e.blocks[p.block].text
-    if p.at < text.len() { return Pos { block: p.block, at: std.text.next_grapheme(text, p.at) } }
+    if p.at < text.len() && !e.blocks[p.block].is_hidden() { return Pos { block: p.block, at: std.text.next_grapheme(text, p.at) } }
     if p.block + 1 >= e.blocks.len() { return p }
     Pos { block: p.block + 1, at: 0 }
 }
@@ -450,7 +462,7 @@ priv fn is_word(c: u8) -> bool {
 
 /// The start of the word before `p`, or the end of the block above.
 pub fn Editor.word_left(e: Editor, p: Pos) -> Pos {
-    if p.at == 0 { return e.left_of(p) }
+    if p.at == 0 || e.blocks[p.block].is_hidden() { return e.left_of(p) }
     let text = e.blocks[p.block].text
     let at = p.at
     while at > 0 && !is_word(text.byte(at - 1)) { at -= 1 }
@@ -460,7 +472,7 @@ pub fn Editor.word_left(e: Editor, p: Pos) -> Pos {
 
 pub fn Editor.word_right(e: Editor, p: Pos) -> Pos {
     let text = e.blocks[p.block].text
-    if p.at >= text.len() { return e.right_of(p) }
+    if p.at >= text.len() || e.blocks[p.block].is_hidden() { return e.right_of(p) }
     let at = p.at
     while at < text.len() && !is_word(text.byte(at)) { at += 1 }
     while at < text.len() && is_word(text.byte(at)) { at += 1 }
@@ -486,21 +498,21 @@ pub fn Editor.drop_range(mut e: Editor, from: Pos, to: Pos) {
     else {
         let size = e.blocks[from.block].text.len()
         let last = e.blocks[to.block].text.len()
-        let head = e.blocks[from.block].kind
-        let foot = e.blocks[to.block].kind
+        let head = e.blocks[from.block].is_solid()
+        let foot = e.blocks[to.block].is_solid()
         let tail = e.blocks[to.block].part(to.at, last)
         for _ in (from.block + 1)..to.block { let _ = e.take_out(from.block + 1) }
         let next = from.block + 1
-        if foot.is_solid() {
+        if foot {
             if to.at == last { let _ = e.take_out(next) } else { e.blocks[next].wipe(0, to.at) }
-        } else if head.is_solid() && from.at > 0 && !tail.text.is_empty() { e.blocks[next] = tail.clone() }
+        } else if head && from.at > 0 && !tail.text.is_empty() { e.blocks[next] = tail.clone() }
         else { let _ = e.take_out(next) }
-        if head.is_solid() && from.at == 0 {
+        if head && from.at == 0 {
             // All of it was selected; what is left of the last block takes its place.
-            e.blocks[from.block] = if foot.is_solid() { Block {} } else { tail.clone() }
+            e.blocks[from.block] = if foot { Block {} } else { tail.clone() }
         } else {
             e.blocks[from.block].wipe(from.at, size)
-            if !head.is_solid() && !foot.is_solid() { e.blocks[from.block].append(tail) }
+            if !head && !foot { e.blocks[from.block].append(tail) }
         }
     }
     e.caret = caret
@@ -550,6 +562,7 @@ pub fn Editor.mark_here(e: Editor) -> u32 {
 pub fn Editor.type_text(mut e: Editor, text: str) {
     let text = clean(text)
     if text.is_empty() { return }
+    e.leave_hidden()
     let mark = e.mark_here()
     if e.selecting() { e.run = .None }
     e.keep(.Typing)
@@ -679,9 +692,13 @@ pub fn Editor.add_divider(mut e: Editor) {
     e.go(Pos { block: at + 1, at: 0 }, false)
 }
 
+/// Starts a new line under R code that is hidden, for what comes in where the caret is.
+priv fn Editor.leave_hidden(mut e: Editor) { if !e.selecting() && e.blocks[e.caret.block].is_hidden() { let _ = e.new_below() } }
+
 /// The Return key.
 pub fn Editor.enter(mut e: Editor) {
     e.run = .None
+    if !e.selecting() && e.blocks[e.caret.block].is_hidden() { e.leave_hidden(); return }
     if e.blocks[e.range().0.block].kind is .Table && e.range().0.block == e.range().1.block { e.cell_below(); return }
     e.keep(.None)
     let (from, to) = e.range()
@@ -750,7 +767,7 @@ pub fn Editor.enter(mut e: Editor) {
 
 /// Shift+Return: a new line inside the same block.
 pub fn Editor.soft_break(mut e: Editor) {
-    if e.blocks[e.range().0.block].kind is .Title { e.enter(); return }
+    if e.blocks[e.range().0.block].kind is .Title || (!e.selecting() && e.blocks[e.caret.block].is_hidden()) { e.enter(); return }
     e.type_text("\n")
 }
 
@@ -764,7 +781,7 @@ priv fn Editor.erase(mut e: Editor, goal: Pos) {
         e.drop_range(from, end)
         return
     }
-    if to == e.caret { return }
+    if to == e.caret || e.blocks[e.caret.block].is_hidden() { return }
     let c = e.caret
     if e.blocks[c.block].kind is .Table {
         // A cell's edge stops the keys that delete.
@@ -792,7 +809,7 @@ pub fn Editor.backspace(mut e: Editor, word: bool) {
         if b.bare().is_empty() { e.run = .None; e.keep(.None); e.blocks[p.block].become(.Text) }
         return
     }
-    if !e.selecting() && p.at == 0 && p.block > 0 && b.kind is .Text && e.blocks[p.block - 1].kind.is_solid() && !(e.blocks[p.block - 1].kind is .Divider) {
+    if !e.selecting() && p.at == 0 && p.block > 0 && b.kind is .Text && e.blocks[p.block - 1].is_solid() && !(e.blocks[p.block - 1].kind is .Divider) {
         // Text can't join a table or a picture, so the caret goes there and only an empty line goes.
         if b.text.is_empty() && p.block + 1 < e.blocks.len() { e.run = .None; e.keep(.None); let _ = e.take_out(p.block); e.tidy() }
         e.go(Pos { block: p.block - 1, at: e.blocks[p.block - 1].text.len() }, false)
@@ -818,7 +835,7 @@ pub fn Editor.delete(mut e: Editor, word: bool) {
         e.tidy()
         return
     }
-    if !e.selecting() && p.at == e.blocks[p.block].text.len() && p.block + 1 < e.blocks.len() && (e.blocks[p.block].kind.is_solid() || e.blocks[p.block + 1].kind.is_solid()) {
+    if !e.selecting() && p.at == e.blocks[p.block].text.len() && p.block + 1 < e.blocks.len() && (e.blocks[p.block].is_solid() || e.blocks[p.block + 1].is_solid()) {
         if e.blocks[p.block].kind is .Text && e.blocks[p.block].text.is_empty() { e.run = .None; e.keep(.None); let _ = e.take_out(p.block); e.tidy() }
         return
     }
@@ -992,6 +1009,7 @@ pub fn Editor.insert(mut e: Editor, more: [Block]) {
     e.keep(.None)
     let (from, to) = e.range()
     if from != to { e.drop_range(from, to) }
+    e.leave_hidden()
     e.place(more)
 }
 

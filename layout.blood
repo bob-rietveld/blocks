@@ -30,6 +30,8 @@ pub const TEXT: f32 = 18.5
 pub const TEXT_LINE: f32 = 29.0
 /// Height of the strip over R code, with its button.
 pub const R_HEAD: f32 = 24.0
+/// The strip in place of R code that is hidden.
+pub const QUIET_H: f32 = 32.0
 pub const CELL_PAD: f32 = 10.0
 const CELL_PAD_Y: f32 = 7.0
 
@@ -64,7 +66,7 @@ pub struct Deco {
 
 /// Something in the page that can be clicked.
 @derive(Copy, Eq)
-pub enum Hit { Fold, Tab, Slide, Option { at: u64 }, Flip, Go, Settings, Mine, Theirs, Both, Drop }
+pub enum Hit { Fold, Code, Tab, Slide, Option { at: u64 }, Flip, Go, Settings, Mine, Theirs, Both, Drop }
 
 @derive(Copy, Eq)
 pub struct Knob { pub block: u64, pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub act: Hit }
@@ -468,6 +470,11 @@ priv fn Layout.lay_block(mut l: Layout, blocks: [Block], nums: [u64], old: [Unde
             y += h
         }
     }
+    if b.kind is .R {
+        let head = top - 12.0 - R_HEAD
+        l.front.push(Deco { block: i, shape: .Icon, x: f.left + 7.0, y: head + 6.0, w: 20.0, h: 20.0, text: "chevron.down", size: 10.5, tint: .Soft })
+        l.knobs.push(Knob { block: i, x: f.left, y: head, w: 48.0, h: R_HEAD + 6.0, act: .Code })
+    }
     if folds { l.arrow(i, f.left + 1.0, top + (look.line_h - 20.0) / 2.0, b.folded) }
     if part == "button" {
         let last = l.lines[l.lines.len() - 1]
@@ -556,13 +563,16 @@ priv fn Layout.lay_card(mut l: Layout, b: Block, i: u64, f: Room, start: f32) ->
     y + 6.0
 }
 
-/// R code that is hidden: what it gave, and a thin strip in its place when it gave nothing.
+/// R code that is hidden: a strip in its place, which opens it, and what it gave.
 priv fn Layout.lay_quiet(mut l: Layout, b: Block, i: u64, f: Room, start: f32, old: [Under]) -> f32 needs { Ruler } {
     let first = l.lines.len()
     let top = start + 10.0
-    let y = top
+    l.front.push(Deco { block: i, shape: .Icon, x: f.left + 7.0, y: top + 6.0, w: 20.0, h: 20.0, text: "chevron.right", size: 10.5, tint: .Soft })
+    l.knobs.push(Knob { block: i, x: f.left, y: top, w: f.wide - 78.0, h: QUIET_H, act: .Code })
+    let y = top + QUIET_H
     let told = b.gave is .Some(g) && !(g.text.is_empty() && g.plots.is_empty())
     if told && b.gave is .Some(g) {
+        y += 10.0
         let u = lay_outcome(g, f.wide, if f.set { f.wide } else { std.num.max(f.wide, l.page_w - f.left - 24.0) }, old)
         u.block = i
         u.top = y
@@ -571,13 +581,8 @@ priv fn Layout.lay_quiet(mut l: Layout, b: Block, i: u64, f: Room, start: f32, o
         l.under.push(move u)
     }
     if !b.lead.is_empty() { y = l.label(b.lead, i, f.left, f.wide, y + 6.0, 13.5, .Ink) }
-    if !told {
-        l.back.push(Deco { block: i, shape: .Fill, x: f.left, y, w: f.wide, h: 24.0, tint: .Surface })
-        l.front.push(Deco { block: i, shape: .Word, x: f.left + CODE_PAD, y, w: f.wide - CODE_PAD * 2.0, h: 24.0, text: if b.job != 0 { "R code, running…" } else { "R code" }, size: 12.0, tint: .Soft })
-        y += 24.0
-    }
     l.spots.push(Spot { x: f.left, y: top, h: y - top, first, lines: 1, number: 0, at: f })
-    l.lines.push(Line { block: i, start: 0, end: b.text.len(), x: f.left, y: top, h: y - top })
+    l.lines.push(Line { block: i, start: 0, end: b.text.len(), x: f.left, y: top, h: QUIET_H })
     y + 10.0
 }
 
@@ -743,10 +748,10 @@ pub fn Layout.grid_of(l: Layout, block: u64) -> Option<Grid> {
     .None
 }
 
-/// Where the button is that runs the R code of a block.
-pub fn Layout.run_box(l: Layout, block: u64) -> Shot {
+/// Where the button is that runs the R code of a block, which is in the same place when the code is hidden.
+pub fn Layout.run_box(l: Layout, block: u64, shut: bool) -> Shot {
     let spot = l.spots[block]
-    Shot { block, x: spot.at.left + spot.at.wide - 70.0, y: spot.y - 12.0 - R_HEAD + 6.0, w: 62.0, h: 20.0 }
+    Shot { block, x: spot.at.left + spot.at.wide - 70.0, y: (if shut { spot.y } else { spot.y - 12.0 - R_HEAD }) + 6.0, w: 62.0, h: 20.0 }
 }
 
 pub fn Layout.shot_at(l: Layout, block: u64) -> Option<Shot> {
