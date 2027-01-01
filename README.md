@@ -5,6 +5,7 @@
 A small Mac app for writing in blocks, with Claude built in. It is the companion app to [Substance](https://substance.page): write on your Mac, then publish the page as an article. It is written in [Blood](https://github.com/anomalyco/blood).
 
 ![A page in Blocks](docs/page.png)
+![Home in Blocks](docs/home.png)
 
 ## What it does
 
