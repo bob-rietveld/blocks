@@ -305,7 +305,8 @@ pub fn State.items(s: State) -> Vec<Item> {
             if here is .R {
                 out.push(Item { label: "Run", symbol: "play", hint: "⌘↩", act: .Run })
                 out.push(Item { label: "Run all R on this page", symbol: "forward", hint: "⇧⌘↩", act: .RunAll })
-                out.push(Item { label: if s.ed.blocks[std.num.min(block, s.ed.blocks.len() - 1)].attr("folded") == "true" { "Always show this code" } else { "Fold this code away" }, symbol: "eye.slash", hint: "", act: .FoldCode })
+                let shut = s.ed.blocks[std.num.min(block, s.ed.blocks.len() - 1)].shut
+                out.push(Item { label: if shut { "Show code" } else { "Hide code" }, symbol: if shut { "eye" } else { "eye.slash" }, hint: "", act: .FoldCode })
                 out.push(Item { label: "Remove output", symbol: "eraser", hint: "", act: .DropOutput })
                 out.push(Item { label: "Restart R", symbol: "arrow.counterclockwise", hint: "", act: .RestartR })
             }
@@ -326,7 +327,7 @@ pub fn State.offered(s: State) -> Vec<Offer> {
 }
 
 /// Whether the block shows something else than its text while the caret is elsewhere.
-priv fn Block.can_shut(b: Block) -> bool { b.kind is .Math || b.kind is .Diagram || b.kind is .Refs || b.kind is .Dash || b.kind is .R || b.is_tab() }
+priv fn Block.can_shut(b: Block) -> bool { b.kind is .Math || b.kind is .Diagram || b.kind is .Refs || b.kind is .Dash || b.is_tab() }
 
 pub fn State.layout(mut s: State) needs { Ruler } {
     let at = s.ed.caret.block
@@ -543,14 +544,9 @@ priv fn State.act(mut s: State, act: Act, mut cmds: ui.Cmds<Msg>) needs { Ruler 
         .RunAll => s.run_all(mut cmds)
         .RestartR => s.restart_r("R was restarted")
         .FoldCode => {
-            let at = s.ed.caret.block
-            s.ed.run = .None
-            s.ed.keep(.None)
-            s.ed.blocks[at].put_attr("folded", if s.ed.blocks[at].attr("folded") == "true" { "false" } else { "true" })
-            s.ed.rev += 1
-            // The caret leaves the block, or its code would still show.
-            s.ed.go(Pos {}, false)
-            s.laid = 0
+            s.flip_code(s.ed.caret.block, mut cmds)
+            cmds.focus(page_id())
+            return
         }
         .DropOutput => { s.ed.drop_output(s.ed.caret.block); s.laid = 0 }
         .Dictate => { s.edited(mut cmds); cmds.focus(page_id()); cmds.send(.Voice { press: .Talk { to: .Page } }); return }
@@ -565,6 +561,8 @@ pub fn State.open_ai(mut s: State) {
     if !(s.ai.phase is .Off) { return }
     s.menu = .None
     s.link_open = false
+    // What Claude is asked to change is in sight.
+    let _ = s.reveal_code(s.ed.caret.block)
     s.ai = Ai { phase: .Asking, base: .Some(s.ed.snap()), run: s.ai.run }
 }
 
@@ -1039,11 +1037,17 @@ priv fn State.on_key(mut s: State, key: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cm
             s.edited(mut cmds)
         }
         .Backspace => {
+            // The first press shows code that is hidden, and the next ones change it.
+            if !s.ed.selecting() && s.reveal_code(s.ed.caret.block) { s.reveal(40.0); return }
             if mods.cmd && !s.ed.selecting() { s.ed.erase_to(Pos { block: s.ed.caret.block, at: s.lay.lines[s.lay.line_of(s.ed.caret)].start }) }
             else { s.ed.backspace(mods.opt) }
             s.edited(mut cmds)
         }
-        .Delete => { s.ed.delete(mods.opt); s.edited(mut cmds) }
+        .Delete => {
+            if !s.ed.selecting() && s.reveal_code(s.ed.caret.block) { s.reveal(40.0); return }
+            s.ed.delete(mods.opt)
+            s.edited(mut cmds)
+        }
         .Space => { s.ed.space(); s.edited(mut cmds) }
         .Tab => { s.ed.indent(!mods.shift); s.edited(mut cmds) }
         .Escape => { if s.voice.active() || s.voice.reading { cmds.send(.Voice { press: .Stop }) } else if s.front.over is .Find { cmds.send(.Front { press: .Shut }) } else if s.ed.selecting() { let c = s.ed.caret; s.ed.go(c, false) } }

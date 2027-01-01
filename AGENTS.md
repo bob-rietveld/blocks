@@ -148,7 +148,8 @@ and pages go the old way.
 
 - `shelf.blood` has the folders. `meet` brings Substance's list and ours together from what both last agreed on (`was_name`,
   `was_up`, `was`), `next_deed` is the next change to send, `did` and `undo` take in the answer. They are in `folders/` beside
-  the pages, with which pages hide their R code; that choice isn't sent. A list without `folders` is from an older Substance.
+  the pages, with which pages hide their R code; that choice isn't sent. The code of one block is hidden by `folded` in its attributes, as in
+  Substance, and `opened` shows it for now. Hidden code is one thing for the editor, like a picture: nothing changes code that nobody sees. A list without `folders` is from an older Substance.
 - `settings.blood` has the two servers. Merges to `main` in Substance go to the dev server, and later to the real one. Each
   has its own keychain item. Pages and folders of both are in one list: `Sent.server` and `Folder.home` say which one they
   belong to, and nothing goes to another server (`State.away`). `turn_over` switches by starting a new `State`. `join_dev`

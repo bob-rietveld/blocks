@@ -198,6 +198,7 @@ pub fn State.press_knob(mut s: State, k: Knob, x: f32, mut cmds: ui.Cmds<Msg>) n
     if k.block >= s.ed.blocks.len() { return }
     match k.act {
         .Fold => { s.ed.blocks[k.block].folded = !s.ed.blocks[k.block].folded; s.touch(mut cmds) }
+        .Code => s.flip_code(k.block, mut cmds)
         .Tab => {
             let same = !s.ed.blocks[k.block].hid
             for t in tab_set(s.ed.blocks, k.block) { s.ed.blocks[t].folded = t != k.block }

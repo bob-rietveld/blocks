@@ -247,7 +247,7 @@ priv fn carry(old: [Block], mut new: Vec<Block>) {
         if b.id.is_empty() { continue }
         if at.lookup(b.id) is .Some(i) {
             let o = old[i]
-            if b.kind == o.kind { b.folded = o.folded; if b.kind is .R && b.text == o.text { b.job = o.job } }
+            if b.kind == o.kind { b.folded = o.folded; if b.kind is .R { b.opened = o.opened; if b.text == o.text { b.job = o.job } } }
         }
     }
 }

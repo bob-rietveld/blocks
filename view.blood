@@ -230,21 +230,32 @@ priv fn draw_r(s: State, l: Layout, mut v: ui.View<Msg>, i: u64) needs { Paint, 
     let b = s.ed.blocks[i]
     let spot = l.spots[i]
     let last = l.lines[spot.first + spot.lines - 1]
-    if b.shut { draw_gave(s, l, mut v, i); return }
     let y = spot.y - s.scroll
-    let top = y - 12.0 - R_HEAD
+    let top = if b.shut { y } else { y - 12.0 - R_HEAD }
     let (x0, w0) = (spot.at.left, spot.at.wide)
-    slab(mut v, "code", i, x0, top, w0, last.y + last.h - spot.y + 24.0 + R_HEAD, ui.Style { bg: .Some(surface()), border: .Some(border()), border_w: 1.0 })
+    slab(mut v, "code", i, x0, top, w0, if b.shut { QUIET_H } else { last.y + last.h - spot.y + 24.0 + R_HEAD }, ui.Style { bg: .Some(surface()), border: .Some(border()), border_w: 1.0 })
     let small = ui.Font.sized(12.0, SANS_MEDIUM)
     if top > -20.0 && top < s.page_h {
-        words(mut v, "rname", i, x0 + CODE_PAD, top + 7.0, 14.0, "R", ui.Font.sized(12.5, SANS_BOLD), magenta())
+        words(mut v, "rname", i, x0 + 30.0, top + 7.0, 14.0, "R", ui.Font.sized(12.5, SANS_BOLD), magenta())
         let status = s.r_status(b)
+        if status.is_empty() && b.shut {
+            // Which code is hidden, and how much of it.
+            let code = ui.Font.sized(12.0, CODE_FACE)
+            let plain = ui.Font.sized(12.0, SANS)
+            let (line, many) = b.code_in_short()
+            let tall = Ruler.width(many.clone(), plain)
+            let room = w0 - 48.0 - 82.0 - tall - 14.0
+            if room > 60.0 {
+                words(mut v, "rline", i, x0 + 48.0, top + 7.0, room, clip(mut v, line, code, room), code, soft())
+                words(mut v, "rmany", i, x0 + w0 - 82.0 - tall, top + 7.0, tall, many, plain, soft())
+            }
+        }
         if !status.is_empty() {
             let plain = ui.Font.sized(12.0, SANS)
-            let short = clip(mut v, status, plain, w0 - 130.0)
-            words(mut v, "rsay", i, x0 + CODE_PAD + 18.0, top + 7.0, Ruler.width(short.clone(), plain), short, plain, soft())
+            let short = clip(mut v, status, plain, w0 - 142.0)
+            words(mut v, "rsay", i, x0 + 48.0, top + 7.0, Ruler.width(short.clone(), plain), short, plain, soft())
         }
-        let r = l.run_box(i)
+        let r = l.run_box(i, b.shut)
         let over = s.over_run is .Some(k) && k == i
         slab(mut v, "runback", i, r.x, r.y - s.scroll, r.w, r.h, ui.Style { bg: .Some(if over { soft() } else { ink() }) })
         mark_icon(mut v, "runicon", i, r.x + 5.0, r.y - s.scroll - 1.0, if b.job == 0 { "play.fill" } else { "stop.fill" }, 9.0, paper())
@@ -322,7 +333,7 @@ priv fn draw_block(s: State, l: Layout, mut v: ui.View<Msg>, i: u64) needs { Pai
     if l.shot_at(i) is .Some(_) { draw_picture(s, l, mut v, i) }
     if b.kind.is_bare() && !(b.kind is .Divider) || (b.shut && !b.is_tab()) {
         let chosen = from.block <= i && to.block >= i && s.ai.phase is .Off && s.focused
-        if chosen { slab(mut v, "chosen", i, p.at.left - 2.0, y - 2.0, p.at.wide + 4.0, p.h + 2.0, ui.Style { border: .Some(accent().with_alpha(0.6)), border_w: 1.5 }) }
+        if chosen { slab(mut v, "chosen", i, p.at.left - 2.0, y - 2.0, p.at.wide + 4.0, if b.is_hidden() { QUIET_H + 4.0 } else { p.h + 2.0 }, ui.Style { border: .Some(accent().with_alpha(0.6)), border_w: 1.5 }) }
         return
     }
     if b.is_tab() && b.shut { return }
