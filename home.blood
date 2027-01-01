@@ -109,7 +109,7 @@ pub fn Msg.needs_page(m: Msg) -> bool {
 
 pub fn State.leave_home(mut s: State) { s.front.home = false; s.front.home_pick = .None }
 
-priv fn State.go_home(mut s: State) needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn State.go_home(mut s: State) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock } {
     // An answer of Claude that waits on the page has to be kept or not first.
     if s.is_covered() || s.front.home { return }
     if s.voice.active() && s.voice.to is .Page { s.stop_talk() }
