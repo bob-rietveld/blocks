@@ -74,7 +74,7 @@ test "Blocks looks by itself, unless that is off" {
         s.beat_update(2_000_000)
         assert s.update.asked
         s.update.asked = false
-        s.take_update(.Ready { version: "9.0.0" }, 2_000_000)
+        s.take_update(.Ready { version: "9.0.0", points: ["More"] }, 2_000_000)
         s.take_update(.Missed, 2_000_000)
         assert s.update.step is .Ready && s.update.version == "9.0.0"
         s.front.fresh = false

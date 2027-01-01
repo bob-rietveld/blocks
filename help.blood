@@ -38,7 +38,7 @@ const HELP_RULES: str = r##"You are the help chat of Blocks, a Mac app for writi
 
 const GUIDE_TOOL: str = r##"{"name":"read_guide","description":"Reads one page of Substance's guide. <guide> lists the pages.","input_schema":{"type":"object","properties":{"page":{"type":"string","description":"The name of the file, such as publishing.md"}},"required":["page"]},"eager_input_streaming":true}"##
 
-pub const HELP_IDEAS: [str; 4] = ["Import a document", "Add a data file and make a chart of it", "Put my pages in folders", "How do I publish this page?"]
+pub const HELP_IDEAS: [str; 4] = ["Import a document", "Add a data file and make a chart of it", "Put my pages in folders", "How do I publish a page?"]
 
 pub enum HelpPress { Open, Close, Send, Stop, New, Idea { at: u64 }, Roll { by: f32 }, Follow { url: str } }
 
@@ -260,6 +260,7 @@ pub fn State.help_room(s: State, left: f32, vw: f32) -> f32 { if s.help.open && 
 priv fn State.now_text(s: State) -> str needs { std.sys.Clock } {
     let out = "<now>\nOpen page: ${std.json.encode(title_of(s.ed.blocks))}, ${s.ed.word_count()} words"
     if s.sync.base is .Some(b) { out.push(if b.may_edit { ", the same as a document in Substance" } else { ", a document in Substance that they may only read" }) } else { out.push(", only on this Mac") }
+    if s.front.home { out.push(". They are on Home now, and the page is under it") }
     out.push("\nToday: ${today()}")
     out.push("\nSubstance: ${if s.desk.connected { "connected" } else { "not connected" }}${if s.set.dev { ", the dev server" } else { "" }}\nData files on the page: ${s.data.list.shown().len()}\nLook: ${if s.front.dark { "dark" } else { "light" }}\n${s.brief(s.ed.blocks)}\n</now>")
     out

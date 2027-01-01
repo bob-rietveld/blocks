@@ -118,6 +118,7 @@ pub fn main() -> u8 {
                     let s = State.start(main, server_of(dev), window)
                     s.set.dev = dev
                     s.front = Front.of(prefs)
+                    s.front.news = load_news(stuff)
                     s.voice.have = has_voice(voice_folder())
                     s.update.live = script.is_empty() || !update_trial().is_empty()
                     s.look_again()

@@ -36,6 +36,7 @@ pub enum Msg {
     KeySave
     KeyOpen
     KeyPage
+    Home { press: HomePress }
     Open { at: u64 }
     NewPage
     CopyAll
@@ -399,7 +400,9 @@ pub fn State.save(mut s: State) needs { std.sys.Fs } {
     let blocks = if s.ai.base is .Some(base) { base.blocks.clone() } else { s.ed.blocks.clone() }
     s.pages[s.open].title = title_of(blocks)
     s.pages[s.open].text = text_of(blocks)
-    if write_page(s.dir, s.pages[s.open].file, blocks, s.sent) { s.saved = rev; s.note = "Saved" } else { s.note = "Couldn't save" }
+    s.pages[s.open].lead = lead_of(blocks)
+    s.pages[s.open].article = !s.sent.article.is_empty() && !s.pages[s.open].away
+    if write_page(s.dir, s.pages[s.open].file, blocks, s.sent) { s.pages[s.open].changed = changed_at(s.dir, s.pages[s.open].file); s.saved = rev; s.note = "Saved" } else { s.note = "Couldn't save" }
 }
 
 /// Opens a page. Answers false, and stays where it was, when the file can't be read: showing an
@@ -414,6 +417,7 @@ pub fn State.show(mut s: State, at: u64) -> bool needs { std.sys.Fs, std.sys.Clo
     s.seed()
     s.laid = 0
     s.open = at
+    s.leave_home()
     s.scroll = 0.0
     s.menu = .None
     s.link_open = false
@@ -470,6 +474,7 @@ pub fn State.add_page_of(mut s: State, move blocks: Vec<Block>) needs { std.sys.
     while s.pages.len() > 0 && s.pages[0].file >= "$stamp.json" && s.pages[0].file.len() == "$stamp.json".len() { stamp += 1 }
     s.pages.insert(0, Page { file: "$stamp.json", title: "Untitled" }) catch { _ => return }
     s.open = 0
+    s.leave_home()
     s.ed = Editor.new(move blocks)
     s.seed()
     s.sent = Sent {}
@@ -1011,6 +1016,7 @@ priv fn State.chord(mut s: State, ch: u32, mods: ui.Mods, mut cmds: ui.Cmds<Msg>
         's' => { if mods.shift { s.ed.toggle_mark(STRIKE) } }
         'd' => { if mods.shift { cmds.send(.Voice { press: .Talk { to: .Page } }); return }; s.ed.duplicate() }
         'n' => { cmds.send(.NewPage); return }
+        'h' => { if mods.shift { cmds.send(.Home { press: .Go }) }; return }
         'j' => { s.open_ai(); s.ai_shown(mut cmds); return }
         'p' => { cmds.send(.Front { press: if mods.shift { .Look } else { .Quick } }); return }
         'f' => { cmds.send(.Front { press: .Find }); return }
@@ -1083,6 +1089,10 @@ priv fn State.on_text(mut s: State, text: str, mut cmds: ui.Cmds<Msg>) needs { R
 priv fn State.on_event(mut s: State, ev: ui.InputEvent, mut cmds: ui.Cmds<Msg>) needs { Ruler, ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Env } {
     s.page_w = ev.rect.w
     s.page_h = ev.rect.h
+    if s.front.home {
+        if ev.kind is .Focus { s.focused = true; s.look_again() } else if ev.kind is .Blur { s.focused = false }
+        return
+    }
     s.layout()
     let y = ev.y + s.scroll
     match ev.kind {
@@ -1121,7 +1131,7 @@ priv fn State.pointer(s: State, x: f32, y: f32, away: bool) needs { ui.WindowHos
 
 /// Tells macOS where the caret is, so accents and other input methods work.
 priv fn State.place_ime(s: State) needs { Ruler, ui.WindowHost } {
-    if !s.focused || !(s.ai.phase is .Off) || s.key_open || s.desk.open || s.data.open || s.set.open || s.shelf.asking.is_some() || s.voice.open || !(s.front.over is .None) { return }
+    if !s.focused || s.front.home || !(s.ai.phase is .Off) || s.key_open || s.desk.open || s.data.open || s.set.open || s.shelf.asking.is_some() || s.voice.open || !(s.front.over is .None) { return }
     let line = s.lay.lines[s.lay.line_of(s.ed.caret)]
     let x = s.lay.x_of(s.ed.blocks, s.ed.caret)
     let one: [ui.ImeCursor; 1] = [ui.ImeCursor.at(ui.Rect { x: s.front.side() + x, y: line.y - s.scroll, w: 2.0, h: line.h }, 0, 0)]
@@ -1144,6 +1154,7 @@ priv fn State.on_secret(mut s: State, ev: ui.InputEvent, mut cmds: ui.Cmds<Msg>)
 }
 
 pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler, ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    if s.front.home && msg.needs_page() { s.leave_home() }
     match move msg {
         .Ev(ev) => s.on_event(ev, mut cmds)
         .Blink(turn) => {
@@ -1201,7 +1212,9 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler
             cmd.args = ["https://platform.claude.com/settings/keys"]
             let _done: Option<std.sys.Output> = try std.sys.Process.run(cmd)
         }
-        .Open(at) => { if s.ai.phase is .Off && s.can_leave() { let _ = s.show(at); cmds.focus(page_id()) } }
+        .Home(press) => s.on_home(press, mut cmds)
+        // Under Home it is still open.
+        .Open(at) => { if s.front.home && at == s.open { s.leave_home(); cmds.focus(page_id()) } else if s.ai.phase is .Off && s.can_leave() { let _ = s.show(at); cmds.focus(page_id()) } }
         .NewPage => { if s.ai.phase is .Off && s.can_leave() { s.add_page(); cmds.focus(page_id()) } }
         .DropPage => { if s.ai.phase is .Off { s.drop_page(); cmds.focus(page_id()) } }
         .CopyAll => {
@@ -1214,6 +1227,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Ruler
             if turn != s.sync.beat { return }
             s.beat()
             s.beat_front()
+            if s.front.home { s.front.now = std.time.wall_ns() / 1_000_000 }
             s.beat_update(std.time.wall_ns() / 1_000_000)
             if turn == s.sync.beat { s.look_again() }
             if s.sync.next.is_some() || s.sync.busy || !s.data.jobs.is_empty() || !s.runs.is_empty() || s.update.busy { cmds.send(.Listen) }

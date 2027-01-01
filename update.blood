@@ -10,6 +10,7 @@ namespace blocks
 /// repository, which nobody can download from; this one has only the releases.
 const UPDATES: str = "https://github.com/bob-rietveld/blocks-releases/releases/latest/download/latest.json"
 pub const UPDATES_PAGE: str = "https://github.com/bob-rietveld/blocks-releases/releases/latest"
+pub const RELEASES: str = "https://github.com/bob-rietveld/blocks-releases/releases"
 
 /// How often Blocks looks, and when it tries again after that went wrong, in milliseconds.
 const LOOK_EVERY: i64 = 21_600_000
@@ -25,14 +26,16 @@ pub struct Release {
     pub size: u64 = 0
     /// The oldest macOS it runs on.
     pub macos: str = ""
+    /// What it brings, for Home.
+    pub news: Story = Story {}
 }
 
 pub enum UpdateNews {
     Latest
     /// It is here, checked, and goes in place when Blocks quits.
-    Ready { version: str }
+    Ready { version: str, points: Vec<str> }
     /// There is one, but Blocks can't put it in place.
-    ByHand { version: str, why: str }
+    ByHand { version: str, why: str, points: Vec<str> }
     /// This copy was built without a certificate.
     Homemade
     Missed
@@ -53,6 +56,8 @@ pub struct Update {
     pub step: UpdateStep = .None
     pub version: str = ""
     pub why: str = ""
+    /// What the version that waits brings.
+    pub points: Vec<str> = []
     /// Whether to open the new version after quitting.
     pub again: bool = false
 }
@@ -181,15 +186,16 @@ priv fn look_for(app: str, main: str, from: str, trial: bool) -> UpdateNews need
     let text = std.sys.Fs.read_text(note) catch { _ => return .Missed }
     let .Some(r) = release_in(text) else { return .Missed }
     if !is_newer(r.version, VERSION) { drop_all(dir); return .Latest }
+    let points = r.news.tamed().points
     let mac = told_by("/usr/bin/sw_vers", ["-productVersion"]) ?? ""
-    if !r.macos.is_empty() && !runs_on(mac, r.macos) { return .ByHand { version: r.version.clone(), why: "Blocks ${r.version} needs macOS ${r.macos} or later." } }
+    if !r.macos.is_empty() && !runs_on(mac, r.macos) { return .ByHand { version: r.version.clone(), why: "Blocks ${r.version} needs macOS ${r.macos} or later.", points: points.clone() } }
     // macOS runs an app from a hidden place, which can't be changed, until it is moved out of Downloads.
     let up = std.path.parent(app) catch { _ => return .Missed }
     if app.contains("/AppTranslocation/") || !did("/bin/test", ["-w", up]) || !did("/bin/test", ["-w", app.clone()]) {
-        return .ByHand { version: r.version.clone(), why: "Blocks can't change itself where it is now. Move it to Applications, or download the new version." }
+        return .ByHand { version: r.version.clone(), why: "Blocks can't change itself where it is now. Move it to Applications, or download the new version.", points: points.clone() }
     }
     let ready = "$dir/Blocks.app"
-    if is_ours(ready, rule, r.version) { return .Ready { version: r.version.clone() } }
+    if is_ours(ready, rule, r.version) { return .Ready { version: r.version.clone(), points: points.clone() } }
     let (zip, open) = ("$dir/new.zip", "$dir/new")
     for old in [zip.clone(), open.clone(), ready.clone()] { drop_all(old) }
     let base = from[0..(from.len() - "latest.json".len())].clone()
@@ -197,7 +203,7 @@ priv fn look_for(app: str, main: str, from: str, trial: bool) -> UpdateNews need
     if ok { ok = did("/usr/bin/ditto", ["-x", "-k", zip.clone(), open.clone()]) && is_ours("$open/Blocks.app", rule, r.version) }
     if ok { std.sys.Fs.rename("$open/Blocks.app", ready) catch { _ => { ok = false } } }
     for old in [move zip, move open] { drop_all(old) }
-    if ok { .Ready { version: r.version.clone() } } else { .Missed }
+    if ok { .Ready { version: r.version.clone(), points: move points } } else { .Missed }
 }
 
 /// Puts the version that waits in place of this one. The running program doesn't notice: its files stay
@@ -285,8 +291,8 @@ pub fn State.take_update(mut s: State, move n: UpdateNews, now: i64) {
     match move n {
         .Latest => { s.update.step = .Latest; s.update.version = "" }
         .Homemade => { s.update.step = .Homemade }
-        .Ready { version } => { s.update.step = .Ready; s.update.version = move version }
-        .ByHand { version, why } => { s.update.step = .ByHand; s.update.version = move version; s.update.why = move why }
+        .Ready { version, points } => { s.update.step = .Ready; s.update.version = move version; s.update.points = move points }
+        .ByHand { version, why, points } => { s.update.step = .ByHand; s.update.version = move version; s.update.why = move why; s.update.points = move points }
         // What was found before stays.
         .Missed => { if !(s.update.step is .Ready) && !(s.update.step is .ByHand) { s.update.step = .Missed }; s.update.look_at = now + LOOK_AGAIN }
     }

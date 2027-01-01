@@ -16,6 +16,7 @@ A small Mac app for writing in blocks, with Claude built in. It is the companion
 - **Help:** a chat that knows Substance's own guide and this app, and can do nearly everything in the app for you. It uses the same Claude key.
 - **Voice:** dictate on the page with Cmd+Shift+D, and ask Claude and the help chat out loud. It is off until you turn it on, and then downloads a speech model that runs on your Mac.
 - **Search:** Cmd+P finds pages by their title and by what is on them, and everything the app can do. Cmd+F finds words on the page.
+- **Home:** click the logo, or press Cmd+Shift+H, for the pages that were changed last and what is new in Blocks.
 - **Export:** Markdown, a web page in one file, or print and PDF.
 - **Import:** Word, Excel, PowerPoint, OpenDocument, RTF, EPUB, PDF (with its figures, and R code for its charts), web pages, CSV and Markdown.
 - **Folders:** put pages in folders, and folders in folders. They stay the same as the folders in Substance.
@@ -130,7 +131,7 @@ Run `tools/certificate.sh` once to make a certificate in your keychain that the 
 
 ### Releases
 
-`tools/release.sh` makes `Blocks-VERSION.zip`, about 4 MB, and `latest.json`, which tells the Blocks of other people that there is a new version. Both go in a release of [bob-rietveld/blocks-releases](https://github.com/bob-rietveld/blocks-releases), a public repository without the code, since this one is private; the script prints the command. The release has to be the latest one there, and not a draft or a pre-release.
+`tools/release.sh` makes `Blocks-VERSION.zip`, about 4 MB, and `latest.json`, which tells the Blocks of other people that there is a new version. Both go in a release of [bob-rietveld/blocks-releases](https://github.com/bob-rietveld/blocks-releases), a public repository without the code, since this one is private; the script prints the command. First put what is new at the top of `resources/news.json`: Home shows it, and so does an older Blocks that waits to update. The release has to be the latest one there, and not a draft or a pre-release.
 
 Blocks only updates to a version that is signed with the same certificate as itself. So every release has to be signed with that certificate, and the script stops when there is none. Without it, or with another one, people have to download the new version by hand, once.
 

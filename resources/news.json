@@ -1,0 +1,26 @@
+{
+  "news": [
+    {
+      "version": "1.6.0",
+      "date": "2 January 2027",
+      "title": "A home page",
+      "points": [
+        "Home has the pages you changed last. Click the logo or Home in the side bar, or press ⇧⌘H.",
+        "Each page there says when it was changed, and whether it is published.",
+        "When an update is waiting, Home says what it brings before you restart."
+      ]
+    },
+    {
+      "version": "1.5.0",
+      "date": "1 January 2027",
+      "title": "Figures from PDFs, and their charts as R code",
+      "points": ["A PDF that you import keeps its figures.", "Claude can turn a picture of a chart into R code."]
+    },
+    {
+      "version": "1.4.0",
+      "date": "31 December 2026",
+      "title": "Updates by itself, and help that does the work",
+      "points": ["Blocks keeps itself up to date.", "Help can do nearly everything in the app for you."]
+    }
+  ]
+}

@@ -437,7 +437,7 @@ pub fn State.on_side(mut s: State, act: SideAct, mut cmds: ui.Cmds<Msg>) needs {
         .Drop => {
             match thing {
                 .Folder { id } => { s.shelf.tree.drop(id); s.save_tree() }
-                .Page { file } => { for i in 0..s.pages.len() { if s.pages[i].file == file { if i == s.open || (s.can_leave() && s.show(i)) { s.drop_page() }; break } } }
+                .Page { file } => { for i in 0..s.pages.len() { if s.pages[i].file == file { let home = s.front.home; if i == s.open || (s.can_leave() && s.show(i)) { s.drop_page(); s.front.home = home }; break } } }
             }
             cmds.focus(page_id())
         }
