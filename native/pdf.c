@@ -14,7 +14,7 @@
 #include <unistd.h>
 
 /* As sharp as print on a page, but never more than this many dots along a side. */
-#define SHARP 3.0
+#define SHARP 4.0
 #define MOST 3000.0
 /* Seconds for all of a document. What is drawn by then is kept. */
 #define LONGEST 60

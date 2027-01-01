@@ -61,6 +61,8 @@ pub struct Pdf {
     /// The drawing that is being read, and how many there were.
     group: u64 = 0
     groups: u64 = 0
+    /// Whether the page itself writes words, and not only a form on it.
+    says: bool = false
     /// Letters that were read, and those of which only the shape is known.
     pub good: u64 = 0
     pub bad: u64 = 0
@@ -253,6 +255,7 @@ priv fn Pdf.page(mut p: Pdf, id: pdf.ObjId, res: Option<pdf.ObjId>, box: Option<
     }
     let means = p.get(id, "Resources")
     if means is .None { means = res }
+    p.says = false
     p.draw(content, means, Pen { m, x1: p.sheets[p.sheets.len() - 1].w, y1: p.sheets[p.sheets.len() - 1].h }, 0)
     // Where a click goes.
     if p.get(id, "Annots") is .Some(list) {
@@ -343,6 +346,7 @@ priv fn Pdf.paint(mut p: Pdf, pen: Pen, mut subs: Vec<Ink>, filled: bool, drawn:
 
 priv fn Pdf.draw(mut p: Pdf, b: [u8], res: Option<pdf.ObjId>, start: Pen, deep: u64) {
     if deep > 8 { return }
+    if !p.says { for i in 1..b.len { if b[i - 1] == 'T' && (b[i] == 'j' || b[i] == 'J') { p.says = true; break } } }
     let l = Lexer {}
     let pen = start
     let subs: Vec<Ink> = []
@@ -478,8 +482,9 @@ priv fn Pdf.thing(mut p: Pdf, res: Option<pdf.ObjId>, name: str, pen: Pen, deep:
         if means is .None { means = res }
         let next = pen
         next.m = times(own, m)
-        // A drawing that was put on the page whole, as LaTeX does, has a box of its own.
-        let was = p.group
+        // A drawing that was put on the page whole, as LaTeX does, has a box of its own. But macOS saves a page as one form
+        // with everything in it: then nothing was written outside it.
+        let (was, said) = (p.group, p.says)
         if p.get(x, "BBox") is .Some(bx) {
             let v = [p.num(i) for i in p.items(bx)]
             if v.len() == 4 {
@@ -492,26 +497,29 @@ priv fn Pdf.thing(mut p: Pdf, res: Option<pdf.ObjId>, name: str, pen: Pen, deep:
                 let (w, h) = (next.x1 - next.x0, next.y1 - next.y0)
                 let s = p.sheets.len() - 1
                 if w <= 0.0 || h <= 0.0 { return }
-                if was == 0 && w > 40.0 && h > 30.0 && w * h < p.sheets[s].w * p.sheets[s].h * 0.85 { p.groups += 1; p.group = p.groups; p.sheets[s].forms.push((p.group, Box { x0: next.x0, y0: next.y0, x1: next.x1, y1: next.y1 })) }
+                if was == 0 && said && w > 40.0 && h > 30.0 && w * h < p.sheets[s].w * p.sheets[s].h * 0.85 { p.groups += 1; p.group = p.groups; p.sheets[s].forms.push((p.group, Box { x0: next.x0, y0: next.y0, x1: next.x1, y1: next.y1 })) }
             }
         }
         p.draw(inside, means, next, deep + 1)
         p.group = was
+        p.says = said
     } else if kind == "Image" {
         p.dots(pen)
         let (w, h) = (p.num_of(x, "Width", 0.0), p.num_of(x, "Height", 0.0))
         // Lines, dots and icons are not worth a block.
         if w < 48.0 || h < 48.0 || w * h > 60_000_000.0 { return }
-        let (wide, tall) = (std.num.max(size_of_two(m.a, m.b), 1.0), std.num.max(size_of_two(m.c, m.d), 1.0))
+        let of = Ink {}
+        let square: [(f64, f64); 4] = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+        for (a, b) in square { of.to(m, a, b) }
+        let (left, low, wide, tall) = (of.x0, of.y0, of.x1 - of.x0, of.y1 - of.y0)
         if wide < 24.0 || tall < 24.0 { return }
         // The same picture on every page is a logo; it is shown once.
         if p.pics.contains(x) { return }
         p.pics.insert(x, p.pictures.len())
-        // Those in a form that isn't read here, or that are see-through, are cut out of the page.
-        let sheer = p.get(x, "SMask") is .Some(_) || p.get(x, "Mask") is .Some(_)
+        // Those in a form that isn't read here, that are see-through, or that lie turned or mirrored, are cut out of the page.
+        let turned = off(m.b, 0.0) + off(m.c, 0.0) > 0.02 * (wide + tall) || m.a < 0.0 || m.d < 0.0
+        let sheer = turned || p.get(x, "SMask") is .Some(_) || p.get(x, "Mask") is .Some(_)
         let bytes = if sheer { [] } else { p.picture_bytes(x, w.to_u64(), h.to_u64()) }
-        let left = std.num.min(m.e, std.num.min(m.e + m.a, m.e + m.c))
-        let low = std.num.min(m.f, std.num.min(m.f + m.d, m.f + m.b))
         let n = p.sheets.len() - 1
         if bytes.is_empty() { p.cut(n, std.num.max(left, pen.x0), std.num.max(low, pen.y0), std.num.min(left + wide, pen.x1), std.num.min(low + tall, pen.y1), ""); return }
         p.sheets[n].shots.push(Shot { x: left, y: low + tall, w: wide, h: tall, at: p.pictures.len() })

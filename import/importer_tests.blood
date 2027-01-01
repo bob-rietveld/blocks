@@ -93,21 +93,35 @@ test "e-book" {
 priv const PAGE: str = "BT /F 20 Tf 50 700 Td (Title) Tj /F 10 Tf 0 -40 Td (This line of the text goes on and is bro-) Tj 0 -12 Td [(ken off) -300 (here.)] TJ 0 -40 Td (\\225 One) Tj 0 -14 Td (\\225 Two) Tj ET BT /F 10 Tf 50 500 Td (Name) Tj 150 0 Td (Score) Tj -150 -14 Td (Ana) Tj 150 0 Td (12) Tj -150 -14 Td (Tom) Tj 150 0 Td (9) Tj ET"
 
 priv fn sheet(body: str, extra: str) -> str {
-    let out = "%PDF-1.4\n"
-    let places: Vec<u64> = []
-    for o in [
+    paper([
         "<</Type/Catalog/Pages 2 0 R$extra>>", "<</Type/Pages/Kids[3 0 R]/Count 1>>"
         "<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 800]/Contents 4 0 R/Resources<</Font<</F 5 0 R>>>>>>"
         "<</Length ${body.len()}>>stream\n$body\nendstream"
         "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>"
-    ] {
+    ])
+}
+
+/// The same page as macOS saves it: one form that holds all of it.
+priv fn wrapped(body: str) -> str {
+    paper([
+        "<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[3 0 R]/Count 1>>"
+        "<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 800]/Contents 6 0 R/Resources<</XObject<</Fm1 4 0 R>>>>>>"
+        "<</Type/XObject/Subtype/Form/BBox[40 190 420 770]/Resources<</Font<</F 5 0 R>>>>/Length ${body.len()}>>stream\n$body\nendstream"
+        "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>", "<</Length 11>>stream\nq /Fm1 Do Q\nendstream"
+    ])
+}
+
+priv fn paper(objects: [str]) -> str {
+    let out = "%PDF-1.4\n"
+    let places: Vec<u64> = []
+    for o in objects {
         places.push(out.len())
         out.push("${places.len()} 0 obj\n$o\nendobj\n")
     }
     let at = out.len()
-    out.push("xref\n0 6\n0000000000 65535 f \n")
+    out.push("xref\n0 ${places.len() + 1}\n0000000000 65535 f \n")
     for p in places { let n = "$p"; for _ in n.len()..10 { out.push("0") }; out.push("$n 00000 n \n") }
-    out.push("trailer\n<</Size 6/Root 1 0 R>>\nstartxref\n$at\n%%EOF\n")
+    out.push("trailer\n<</Size ${places.len() + 1}/Root 1 0 R>>\nstartxref\n$at\n%%EOF\n")
     out
 }
 
@@ -142,6 +156,12 @@ test "a chart in a PDF is a picture and R code" {
     assert c.page == 0 && c.wide == 600.0 && c.tall == 800.0
     assert c.x <= 80.0 && c.y <= 268.0 && c.x + c.w >= 400.0 && c.y + c.h >= 450.0 && c.y > 210.0 && c.y + c.h < 750.0
     assert blocks.figure_list(d).starts_with("0 1 ")
+}
+
+test "a PDF that macOS saved again is read the same" {
+    let body = chart(["(0) Tj", "(2) Tj", "(4) Tj", "(6) Tj"], "")
+    assert read(wrapped(body), "a.pdf") == read(sheet(body, ""), "a.pdf")
+    assert read(wrapped(PAGE), "a.pdf") == read(sheet(PAGE, ""), "a.pdf")
 }
 
 test "powers of ten along a chart" {

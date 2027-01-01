@@ -110,6 +110,7 @@ pub fn Pdf.find_figures(mut p: Pdf) {
     let (usual, face) = usual_of(p.sheets)
     for i in 0..p.sheets.len() {
         if p.sheets[i].inks.is_empty() { continue }
+        p.sheets[i].free_prose(usual, face)
         let found = drawings_of(p.sheets[i])
         for b in loose_of(p.sheets[i], usual, face) { found.push(b) }
         for b in found { p.take_figure(i, b) }
@@ -136,6 +137,15 @@ priv fn Pdf.take_figure(mut p: Pdf, i: u64, at: Box) {
     p.sheets[i].shots = move shots
     let wide = at.grown(3.0)
     p.cut(i, std.num.max(wide.x0, 0.0), std.num.max(wide.y0, 0.0), std.num.min(wide.x1, p.sheets[i].w), std.num.min(wide.y1, p.sheets[i].h), code)
+}
+
+/// A form with a lot of text like that of the document is a part of the page, and no figure.
+priv fn Sheet.free_prose(mut s: Sheet, usual: f64, face: u64) {
+    let many: Map<u64, u64> = Map.new()
+    for t in s.pieces { if t.group != 0 && t.face == face && off(t.size, usual) < 0.3 { let n = many.lookup(t.group) ?? 0; many.insert(t.group, n + t.text.len()) } }
+    for t in mut s.pieces { if (many.lookup(t.group) ?? 0) > 800 { t.group = 0 } }
+    for t in mut s.ups { if (many.lookup(t.group) ?? 0) > 800 { t.group = 0 } }
+    for k in mut s.inks { if (many.lookup(k.group) ?? 0) > 800 { k.group = 0 } }
 }
 
 /// The drawings that were put on the page whole.

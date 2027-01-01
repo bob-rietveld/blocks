@@ -465,6 +465,8 @@ priv fn frame_of(x: Scale, y: Scale, inks: [Ink]) -> Box {
         let c = k.box()
         // The line of an axis can stop at its first and last tick, with more of the chart past them.
         let stops = k.at.len() == 4 && (off(c.x0, x.from) < 1.0 && off(c.x1, x.to) < 1.0 || off(c.y0, y.from) < 1.0 && off(c.y1, y.to) < 1.0)
+        // But with the same line on the other side, or in a grid, it is as long as the chart.
+        if stops { for o in inks { if o.at.len() == 4 && off(o.x1 - o.x0, c.wide()) < 0.5 && off(o.y1 - o.y0, c.tall()) < 0.5 && off(o.x0, c.x0) + off(o.y0, c.y0) > 5.0 { stops = false; break } } }
         if stops { continue }
         if c.x0 <= x.from + 1.0 && c.x1 >= x.to - 1.0 && c.x0 > x.from - x.step * 1.2 && c.x1 < x.to + x.step * 1.2 && c.wide() > wide && c.y0 >= x.edge - 1.0 && c.y1 < y.to + y.step * 1.2 { wide = c.wide(); b.x0 = c.x0; b.x1 = c.x1 }
         if c.y0 <= y.from + 1.0 && c.y1 >= y.to - 1.0 && c.y0 > y.from - y.step * 1.2 && c.y1 < y.to + y.step * 1.2 && c.tall() > tall && c.x0 >= y.edge - 1.0 && c.x1 < x.to + x.step * 1.2 { tall = c.tall(); b.y0 = c.y0; b.y1 = c.y1 }
@@ -827,7 +829,7 @@ pub fn chart_code(pieces: [Piece], ups: [Piece], inks: [Ink]) -> str {
         }
     }
     // What is over a chart can belong to the one above it.
-    for i in 0..panels.len() { for j in 0..panels.len() { if i != j && panels[i].name == panels[j].xname { panels[i].name = "" } } }
+    for i in 0..panels.len() { for j in 0..panels.len() { if panels[i].name == panels[j].xname { panels[i].name = "" } } }
     name_grid(mut panels, places, sides)
     write_r(move panels)
 }
