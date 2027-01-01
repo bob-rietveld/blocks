@@ -158,7 +158,7 @@ priv fn drawings_of(s: Sheet) -> Vec<Box> {
         boxes.insert(k.group, old.with(k.box()))
         // A picture of dots by itself is read from the file, which is better than a picture of the page.
         let n = lines.lookup(k.group) ?? 0
-        lines.insert(k.group, n + if k.dots { 100 } else { 1 })
+        lines.insert(k.group, n + if k.dots { 1000000 } else { 1 })
     }
     for t in s.pieces { if boxes.lookup(t.group) is .Some(b) { boxes.insert(t.group, b.with(t.box())) } }
     for t in s.ups { if boxes.lookup(t.group) is .Some(b) { boxes.insert(t.group, b.with(up_box(t))) } }
@@ -166,7 +166,7 @@ priv fn drawings_of(s: Sheet) -> Vec<Box> {
     for g in boxes.keys_view() {
         let n = lines.lookup(g) ?? 0
         let .Some(b) = boxes.lookup(g) else { continue }
-        if n < 3 || n == 100 || b.wide() < 40.0 || b.tall() < 30.0 { continue }
+        if n < 3 || n == 1000000 || b.wide() < 40.0 || b.tall() < 30.0 { continue }
         // Its own box has the right edges, unless most of it is empty.
         for f in s.forms { if f.0 == g && f.1.wide() * f.1.tall() < b.wide() * b.tall() * 2.0 { b = f.1 } }
         out.push(b)
