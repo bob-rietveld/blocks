@@ -1,6 +1,16 @@
 {
   "news": [
     {
+      "version": "1.6.2",
+      "date": "2 January 2027",
+      "title": "See which pages are synced",
+      "points": [
+        "A dot beside each page says whether it is only on this Mac, synced with Substance, published, or still has changes to send.",
+        "Red means that a page was changed in both places, or that syncing didn't work.",
+        "The menu of a page in the side bar says it in words."
+      ]
+    },
+    {
       "version": "1.6.1",
       "date": "2 January 2027",
       "title": "Show or hide the code of one block",
