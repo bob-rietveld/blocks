@@ -91,6 +91,8 @@ pub fn edge() -> ui.Color needs { Paint } { either((211, 200, 191), (90, 79, 84)
 pub fn accent() -> ui.Color needs { Paint } { either((62, 112, 130), (147, 184, 194)) }
 /// Claude, and R.
 pub fn magenta() -> ui.Color needs { Paint } { either((165, 80, 106), (214, 160, 171)) }
+/// A page that is the same in Substance.
+pub fn green() -> ui.Color needs { Paint } { either((72, 138, 88), (134, 190, 142)) }
 pub fn orange() -> ui.Color { ui.Color.srgb(217, 141, 91, 1.0) }
 pub fn red() -> ui.Color needs { Paint } { either((184, 32, 28), (248, 113, 113)) }
 /// The page with some ink over it.

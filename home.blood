@@ -87,13 +87,6 @@ pub fn ago(now: i64, then: i64) -> str {
     day_text(then / 86_400_000)
 }
 
-/// What the list says about a page besides when it was changed.
-priv fn State.standing_of(s: State, at: u64) -> str {
-    let p = s.pages[at]
-    if at == s.open { return if !s.sent.article.is_empty() { "Published" } else if !p.doc.is_empty() { "In Substance" } else { "" } }
-    if p.article { "Published" } else if !p.doc.is_empty() { "In Substance" } else { "" }
-}
-
 // --- Going there --------------------------------------------------------------
 
 /// Whether a message is about the page, so that the page has to show for it.
@@ -246,9 +239,9 @@ priv fn page_row(s: State, mut v: ui.View<Msg>, i: u64, at: u64, wide: f32) need
     let back = v.style(ui.Style { bg: .Some(if on { surface() } else { paper() }), hover_bg: .Some(surface()), pad: ui.Insets.xy(INSET, 0.0) })
     let (name, lead, side) = (ui.Font.sized(15.0, SANS_MEDIUM), ui.Font.sized(13.0, SANS), ui.Font.sized(12.5, SANS))
     let when = ago(s.front.now, p.changed)
-    let standing = s.standing_of(at)
-    let end = if standing.is_empty() || when.is_empty() { "$standing$when" } else { "$standing · $when" }
-    let room = std.num.max(wide - v.measure_text(end, side) - 52.0, 60.0)
+    let light = s.light(at)
+    let end = if when.is_empty() { light.word() } else { "${light.word()} · $when" }
+    let room = std.num.max(wide - v.measure_text(end, side) - 72.0, 60.0)
     v.row_at("page", i, ui.Box { h: .Fixed(if p.lead.is_empty() { 42.0 } else { 54.0 }), align: .Center, gap: 24.0, style: back }) { mut v =>
         v.col("words", ui.Box { w: .Fixed(room), h: .Hug, gap: 2.0 }) { mut v =>
             let st = v.style(ui.Style { font: name, color: .Some(ink()) })
@@ -257,10 +250,10 @@ priv fn page_row(s: State, mut v: ui.View<Msg>, i: u64, at: u64, wide: f32) need
         }
         v.space()
         let quiet = v.style(ui.Style { font: side, color: .Some(soft()) })
-        if !end.is_empty() { v.text("e", end, quiet) }
+        v.row("how", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v => draw_light(mut v, light); v.text("e", end, quiet) }
     }
     v.on_click(.Open { at })
-    v.describe_click_label(p.title)
+    v.describe_click_label("${p.title}, ${light.word()}")
 }
 
 /// The points of a version, each with a dash before it.

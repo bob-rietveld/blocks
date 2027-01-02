@@ -26,6 +26,8 @@ pub struct Sync {
     /// After something went wrong: when to try again.
     pub try_at: i64 = 0
     pub say: str = ""
+    /// Whether the last request found no Substance, whatever page it was for.
+    pub cut: bool = false
     /// What the person asked for and is waiting for: publishing, or an answer about replacing.
     pub publish: bool = false
     pub waiting: Option<Base> = .None
@@ -66,7 +68,7 @@ pub fn State.follow(mut s: State) needs { std.sys.Fs } {
     let next: Option<Chore> = .None
     if move going is .Some(c) { if c is .Save { .. } { next = .Some(move c) } }
     let (sent, order) = (std.mem.replace(mut s.sync.sent, Map.new()), std.mem.replace(mut s.sync.order, []))
-    s.sync = Sync { next: move next, sent: move sent, order: move order, try_at, base: if s.sent.doc.is_empty() || s.away() { .None } else { read_base(s.dir, file) }, old, docs: move docs, picking, then_pick: s.sync.then_pick, busy, beat, rev: s.ed.rev, clean: s.ed.rev }
+    s.sync = Sync { next: move next, sent: move sent, order: move order, try_at, base: if s.sent.doc.is_empty() || s.away() { .None } else { read_base(s.dir, file) }, old, docs: move docs, picking, then_pick: s.sync.then_pick, busy, cut: s.sync.cut, beat, rev: s.ed.rev, clean: s.ed.rev }
     if s.sync.base is .Some(b) {
         // What was written while there was no connection still has to go.
         if !changes_of(b, s.ed.blocks).is_empty() { s.sync.clean = UNSENT }
@@ -147,6 +149,7 @@ pub fn State.is_open(s: State, file: str) -> bool { s.open < s.pages.len() && s.
 pub fn State.take_notice(mut s: State, move n: Notice, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
     s.sync.busy = false
     let now = clock_ms()
+    s.sync.cut = if n is .Failed { offline, .. } { offline } else { false }
     match move n {
         .Shelved { deed, id } => { s.shelf.tree.did(deed, id); s.save_tree() }
         .Unshelved { deed, why, old } => {
@@ -166,7 +169,11 @@ pub fn State.take_notice(mut s: State, move n: Notice, mut cmds: ui.Cmds<Msg>) n
             if !s.is_open(file) { return }
             s.take_list(data, base.doc)
             if !design.is_empty() && design != base.design { let b = base.clone(); b.design = design.clone(); let _ = write_base(s.dir, file, b); s.sync.base = .Some(move b); s.laid = 0 }
-            if version == base.version { return }
+            if version == base.version {
+                // It can be reached again, so what was said about that is over.
+                if s.sync.say.starts_with("Offline") || s.sync.say.starts_with("Couldn't") || s.sync.say.starts_with("Not found") { s.sync.say = "" }
+                return
+            }
             s.sync.next = .Some(.Fetch { file: move file, doc: base.doc.clone() })
             if s.sync.clean != s.ed.rev { s.sync.say = "A new version is available" }
         }
@@ -349,6 +356,7 @@ priv fn State.take_late_receipt(mut s: State, file: str, r: Receipt) needs { std
     if !write_page(s.dir, file, blocks, sent) { return }
     let _ = write_base(s.dir, file, next)
     for p in mut s.pages { if p.file == file { p.doc = r.doc.clone() } }
+    s.look_light(file)
 }
 
 priv fn State.take_receipt(mut s: State, file: str, r: Receipt) needs { std.sys.Fs, std.sys.Clock } {

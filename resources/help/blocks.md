@@ -6,7 +6,7 @@ Blocks is the companion of Substance on the Mac: write in blocks, run R, and pub
 
 - Click the logo or **Home** at the top of the side bar, or press Cmd+Shift+H. The page that was open stays open under it. Blocks itself opens on the newest page.
 - At the top are buttons to start with: **New page**, **Import a document**, **Open from Substance**, **Search** and **Ask for help**.
-- **Latest pages** are the five that were changed last, with when that was, and "Published" or "In Substance" for a page that is there. Click one to open it, or use the arrow keys and Return.
+- **Latest pages** are the five that were changed last, with how each stands with Substance (the dots under "With Substance") and when it was changed. Click one to open it, or use the arrow keys and Return.
 - **New in Blocks** says what the version in use brought. Click an older version to read about it in the browser. When an update is waiting, what it brings is above that, with **Restart to update**.
 
 ## Writing
@@ -77,6 +77,12 @@ Blocks is the companion of Substance on the Mac: write in blocks, run R, and pub
 ## With Substance
 
 - **Open from Substance** in the side bar lists the documents of the account. The page and the document stay the same from then on: changes go about three seconds after typing stops, and changes from elsewhere come in every 30 seconds while the page is open.
+- A dot beside each page in the side bar, on Home and at the top of the page says how it stands. Point at a page in the side bar and press the three dots that take its place: the menu says it in words.
+  - An open grey ring: only on this Mac, or its document is on the other server.
+  - Green: synced, the same as the document in Substance. With a ring around it: published too. Readers see new changes only after **Update the article**.
+  - Orange: changes that aren't in Substance yet. A page that isn't open sends them when it is opened again.
+  - Grey: not connected to Substance, or no internet. Nothing waits to be sent.
+  - Red: a block was changed in both places and waits for a choice, or syncing didn't work. Open the page to see which.
 - When a block changed in both places, both are shown to choose from.
 - Without internet the changes wait on this Mac.
 - Settings of an article such as its address, a password, sending it by email, comments, analytics, books, the look of the publication: those are in Substance itself, in the browser.
