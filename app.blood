@@ -437,6 +437,7 @@ pub fn State.can_leave(mut s: State) -> bool needs { std.sys.Fs, std.sys.Clock }
     s.save()
     if s.saved != s.ed.rev { return false }
     s.send_rest()
+    s.keep_light()
     true
 }
 

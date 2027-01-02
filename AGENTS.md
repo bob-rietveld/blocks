@@ -144,6 +144,8 @@ and pages go the old way.
 - A block changed on both sides gets `clash` 1 (ours), and 2 (theirs) right after it; 3 is ours where theirs was deleted.
   Blocks with a clash are never sent.
 - Every block needs an `id`: `tidy` gives them out. Without one a save would add the block again.
+- `light.blood` has the dot that says how a page stands. For the open page it follows `State.sync`; for the others it is in `Page.light`,
+  worked out by `disk_light` from the files, and has to be looked at again (`look_light`) when a closed page's files change.
 - Opening a page may never change it. Compare the stand-in's log: no `save` after a `read`.
 
 - `shelf.blood` has the folders. `meet` brings Substance's list and ours together from what both last agreed on (`was_name`,

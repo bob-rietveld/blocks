@@ -246,5 +246,10 @@ pub fn State.record(mut s: State, file: str, sent: Sent) needs { std.sys.Fs } {
     if next.article_print.is_empty() && !next.article.is_empty() && old.doc == next.doc { next.article_print = old.article_print.clone() }
     if !write_page(s.dir, file, blocks, next) { s.desk.note = "The page arrived in Substance, but this Mac couldn't note where it is." }
     for i in 0..s.pages.len() { if s.pages[i].file == file { s.pages[i].article = !next.article.is_empty() && !s.pages[i].away; break } }
-    if s.open < s.pages.len() && s.pages[s.open].file == file { s.sent = move next }
+    s.look_light(file)
+    if s.is_open(file) {
+        // What was typed while it was on its way still has to go.
+        if s.saved == s.ed.rev && s.sync.base.is_none() { s.sync.clean = s.ed.rev }
+        s.sent = move next
+    }
 }

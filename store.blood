@@ -124,6 +124,8 @@ pub struct Page {
     pub lead: str = ""
     /// Whether its document is published as an article.
     pub article: bool = false
+    /// How it stood with Substance when it was last open; see `light.blood`.
+    pub light: Light = .Local
 }
 
 /// The words on a page below its title.
@@ -156,7 +158,8 @@ pub fn list_pages(dir: str, home: str) -> Vec<Page> needs { std.sys.Fs } {
         let .Some((blocks, sent)) = read_page(dir, f.name) else { continue }
         let follows = std.sys.Fs.exists("$dir/substance/${f.name}") catch { _ => false }
         let away = sent.is_away(home)
-        out.push(Page { file: f.name.clone(), title: title_of(blocks), doc: if follows && !away { sent.doc.clone() } else { "" }, away, text: text_of(blocks), changed: changed_at(dir, f.name), lead: lead_of(blocks), article: !away && !sent.article.is_empty() })
+        out.push(Page { file: f.name.clone(), title: title_of(blocks), doc: if follows && !away { sent.doc.clone() } else { "" }, away, text: text_of(blocks), changed: changed_at(dir, f.name), lead: lead_of(blocks), article: !away && !sent.article.is_empty()
+            light: disk_light(blocks, sent, if sent.doc.is_empty() || away { .None } else { read_base(dir, f.name) }, away) })
     }
     out.sort_by { a, b => b.file.cmp(a.file) }
     out

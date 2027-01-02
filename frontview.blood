@@ -36,15 +36,17 @@ pub fn draw_bar(s: State, mut v: ui.View<Msg>, w: f32) needs { Paint } {
         let quiet = v.style(ui.Style { font: ui.Font.sized(12.5, SANS), color: .Some(faint()) })
         let busy = s.ed.rev != s.saved && s.note != "Couldn't save"
         let now = s.standing_now()
-        let note = if !now.is_empty() { move now } else if busy { "Editing…" } else { s.note.clone() }
+        let light = s.light(s.open)
+        let note = if !now.is_empty() { move now } else if busy { "Editing…" } else if s.note.is_empty() || s.note == "Saved" { light.meaning() } else { s.note.clone() }
         let n = s.ed.word_count()
         let count = "$n ${if n == 1 { "word" } else { "words" }}"
         let f = ui.Font.sized(12.5, SANS)
-        let left = w - (if s.front.side() > 0.0 { 396.0 } else { 464.0 }) - (if s.can_talk() { 30.0 } else { 0.0 }) - v.measure_text(note, f)
+        let left = w - (if s.front.side() > 0.0 { 396.0 } else { 464.0 }) - (if s.can_talk() { 30.0 } else { 0.0 }) - v.measure_text(note, f) - 20.0
         let wide = v.measure_text(count, f)
         let counted = left > wide + 170.0
         let room = std.num.max(left - (if counted { wide + 8.0 } else { 0.0 }), 0.0)
         if room > 30.0 { let title = clip(mut v, title_of(s.ed.blocks), ui.Font.sized(13.0, SANS), room); v.text("title", title, small) }
+        draw_light(mut v, light)
         v.text("note", note, quiet)
         v.space()
         if counted { v.text("count", count, quiet) }

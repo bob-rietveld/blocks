@@ -1,0 +1,70 @@
+/// The dot that says how a page stands with Substance.
+namespace blocks
+
+priv fn one(text: str, id: str) -> Block { let b = Block.new(.Text, text); b.id = id.clone(); b }
+priv fn page(text: str) -> Vec<Block> { [Block.new(.Title, "Doc"), one(text, "a")] }
+priv fn base_for(blocks: [Block]) -> Base { Base { doc: "d1", title: "Doc", version: 1, blocks: [Kept { id: t.id.clone(), print: "p", block: t.json.clone() } for t in tops(blocks)] } }
+
+test "the dot follows from the files of a page" {
+    let now = page("One")
+    let base = base_for(now)
+    let sent = Sent { server: SUBSTANCE, doc: "d1" }
+    assert disk_light(now, Sent {}, .None, false) == .Local
+    assert disk_light(now, sent, .Some(base.clone()), false) == .Synced
+    assert disk_light(now, sent, .Some(base.clone()), true) == .Away
+    assert disk_light(page("Two"), sent, .Some(base.clone()), false) == .Waiting
+    let public = Sent { server: SUBSTANCE, doc: "d1", article: "https://x.test/a" }
+    assert disk_light(now, public, .Some(base.clone()), false) == .Published
+    now[1].clash = 1
+    assert disk_light(now, sent, .Some(base.clone()), false) == .Torn
+}
+
+test "a page that was sent the old way has only a print" {
+    let now = page("One")
+    let sent = Sent { server: SUBSTANCE, doc: "d1", print: print_of(paper_of(now)) }
+    assert disk_light(now, sent, .None, false) == .Synced
+    assert disk_light(page("Two"), sent, .None, false) == .Waiting
+}
+
+test "the dot of an open page changes as it is written and sent, and stays when it is closed" {
+    provide { std.sys.Host, FlatRuler } {
+        let td = std.r#test.TempDir.with_prefix("blocks")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.join("pages")?
+        std.sys.Fs.make_dir_all(dir)?
+        let now = page("One")
+        assert write_page(dir, "1.json", now, Sent { server: SUBSTANCE, doc: "d1" }) && write_base(dir, "1.json", base_for(now))
+        assert write_page(dir, "2.json", page("Here"), Sent {})
+        let s = State.start(dir, SUBSTANCE, 0)
+        assert s.pages[0].file == "2.json" && s.light(0) == .Local
+        // Nobody signed in yet.
+        assert s.light(1) == .Offline
+        s.desk.connected = true
+        assert s.light(1) == .Synced
+        assert s.show(1) && s.light(1) == .Synced
+        s.ed.blocks[1].text = "Changed"
+        s.ed.rev += 1
+        assert s.light(1) == .Waiting
+        s.sync.say = "Couldn't save to Substance"
+        assert s.light(1) == .Trouble
+        s.desk.connected = false
+        assert s.light(1) == .Waiting
+        assert s.can_leave() && s.show(0)
+        s.desk.connected = true
+        assert s.light(1) == .Waiting && s.light(0) == .Local
+        // Without internet a page that is the same can't be known to be. It can again after any answer.
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        assert write_page(dir, "1.json", now, Sent { server: SUBSTANCE, doc: "d1" })
+        s.look_light("1.json")
+        assert s.light(1) == .Synced
+        s.take_notice(.Failed { file: "", why: "", offline: true }, mut cmds)
+        assert s.light(1) == .Offline && s.light(0) == .Local
+        assert s.show(1) && s.light(1) == .Offline
+        s.sync.say = "Offline. Saved on this Mac"
+        s.take_notice(.Version { file: "1.json", version: 1, data: .None, design: "" }, mut cmds)
+        assert s.light(1) == .Synced && s.standing_now().is_empty()
+        assert s.show(0) && write_page(dir, "1.json", page("Changed"), Sent { server: SUBSTANCE, doc: "d1" })
+        // Opened again it still has to go.
+        assert s.show(1) && s.light(1) == .Waiting
+    }
+}

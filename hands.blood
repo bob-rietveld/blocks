@@ -450,7 +450,7 @@ priv fn State.all_pages(s: State, words: str) -> str {
         n += 1
         if n > 400 { continue }
         let up = s.shelf.tree.up_of(p.file)
-        out.push("- page ${p.file}: ${std.json.encode(if i == s.open { title_of(s.ed.blocks) } else { p.title.clone() })}${if up.is_empty() { "" } else { ", in $up" }}${if p.doc.is_empty() { "" } else { ", also in Substance" }}${if i == s.open { ", open now" } else { "" }}\n")
+        out.push("- page ${p.file}: ${std.json.encode(if i == s.open { title_of(s.ed.blocks) } else { p.title.clone() })}${if up.is_empty() { "" } else { ", in $up" }}${if p.doc.is_empty() { "" } else { ", also in Substance" }}, sync status: ${s.light(i).word()}${if i == s.open { ", open now" } else { "" }}\n")
     }
     if n > 400 { out.push("and ${n - 400} more; look for words to find one\n") }
     if n == 0 { out.push("No page has these words.") }

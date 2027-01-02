@@ -1,0 +1,105 @@
+/// The dot beside a page that says whether it is only on this Mac, the same as its document in Substance, or something
+/// in between. What is known of a page that isn't open is worked out from its files, and `Page.light` keeps it.
+namespace blocks
+
+@derive(Copy, Eq, Show)
+pub enum Light {
+    /// Only on this Mac.
+    Local
+    /// The same as its document, which is private or published.
+    Synced
+    Published
+    /// Changes that Substance doesn't have yet.
+    Waiting
+    /// Substance has everything as far as is known, but can't be asked now.
+    Offline
+    /// Blocks that were changed on both sides wait for a choice.
+    Torn
+    /// Something went wrong.
+    Trouble
+    /// Its document is on the other server.
+    Away
+}
+
+/// In a list, after the name of a page.
+pub fn Light.word(l: Light) -> str {
+    match l {
+        .Local => "On this Mac"
+        .Synced => "Synced"
+        .Published => "Published"
+        .Waiting => "Not synced yet"
+        .Offline => "Not connected"
+        .Torn => "Changed in both places"
+        .Trouble => "Couldn't sync"
+        .Away => "On the other server"
+    }
+}
+
+/// The same with a few more words, for the menu of a page.
+pub fn Light.meaning(l: Light) -> str {
+    match l {
+        .Local => "Only on this Mac"
+        .Synced => "Synced with Substance"
+        .Published => "Published and synced"
+        .Waiting => "Changes not in Substance yet"
+        .Offline => "Not connected to Substance"
+        .Torn => "Changed in both places"
+        .Trouble => "Couldn't sync with Substance"
+        .Away => "On the other server"
+    }
+}
+
+/// How a page stands by what is in its files. `base` is its document as Substance last gave it.
+pub fn disk_light(blocks: [Block], sent: Sent, base: Option<Base>, away: bool) -> Light {
+    if away { return .Away }
+    if sent.doc.is_empty() { return .Local }
+    for b in blocks { if b.clash != 0 { return .Torn } }
+    // Without a base it was sent the old way, which keeps only a print of what went.
+    let same = if base is .Some(b) { changes_of(b, blocks).is_empty() } else { sent.print == print_of(paper_of(blocks)) }
+    if !same { .Waiting } else if sent.article.is_empty() { .Synced } else { .Published }
+}
+
+/// The open page, leaving out whether Substance can be reached.
+priv fn State.settled_light(s: State) -> Light {
+    if s.away() { return .Away }
+    if s.torn() { return .Torn }
+    let clean = s.sync.clean == s.ed.rev
+    if s.sync.base is .Some(_) { return if !clean { .Waiting } else if s.sent.article.is_empty() { .Synced } else { .Published } }
+    if s.sent.doc.is_empty() { return .Local }
+    if clean { s.pages[s.open].light } else { .Waiting }
+}
+
+/// Keeps how the open page stands, before another one is opened.
+pub fn State.keep_light(mut s: State) { if s.open < s.pages.len() { s.pages[s.open].light = s.settled_light() } }
+
+/// Works it out again for a page whose files were changed while it was closed.
+pub fn State.look_light(mut s: State, file: str) needs { std.sys.Fs } {
+    let .Some((blocks, sent)) = read_page(s.dir, file) else { return }
+    for p in mut s.pages { if p.file == file { p.light = disk_light(blocks, sent, read_base(s.dir, file), p.away) } }
+}
+
+/// The dot of the page at `at`.
+pub fn State.light(s: State, at: u64) -> Light {
+    let l = if at == s.open { s.settled_light() } else { s.pages[at].light }
+    if at == s.open && s.sync.base.is_some() && !(l is .Torn) && s.desk.connected && (s.sync.say.starts_with("Couldn't") || s.sync.say.starts_with("Not found")) { return .Trouble }
+    let cut = !s.desk.connected || s.sync.cut
+    if cut && (l is .Synced || l is .Published) { .Offline } else { l }
+}
+
+/// Draws the dot in a space of 12 by 12. Besides its colour its form differs: open for a page that is only here, and
+/// with a ring around it for one that has readers.
+pub fn draw_light(mut v: ui.View<Msg>, l: Light) needs { Paint } {
+    let open = l is .Local || l is .Away
+    let color = match l {
+        .Local | .Offline | .Away => faint()
+        .Synced | .Published => green()
+        .Waiting => orange()
+        .Torn | .Trouble => red()
+    }
+    let ring = v.style(if l is .Published { ui.Style { border: .Some(color), border_w: 1.0, radius: 6.0 } } else { ui.Style {} })
+    v.row("light", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), align: .Center, justify: .Center, style: ring }) { mut v =>
+        let size: f32 = if l is .Published { 6.0 } else { 7.0 }
+        let look = v.style(if open { ui.Style { border: .Some(color), border_w: 1.3, radius: size / 2.0 } } else { ui.Style { bg: .Some(color), radius: size / 2.0 } })
+        v.stack("d", ui.Box { w: .Fixed(size), h: .Fixed(size), style: look }) { mut _v => {} }
+    }
+}
